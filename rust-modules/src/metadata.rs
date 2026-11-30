@@ -625,7 +625,17 @@ impl Dovi {
         if !self.present {
             return false;
         }
+        if self.converts_to_p81() {
+            return false;      // eligible Profile 7: the feed keeps the HDR10 base and converts its RPUs
+        }
         self.el_present || self.profile == 5 || (self.profile > 0 && self.bl_compat == 0)
+    }
+
+    /// Eligible UHD Blu-ray Profile 7: the feed drops the enhancement layer and converts its RPUs to
+    /// single-layer 8.1 (`ff::DvP7Conversion`). Compatibility id 6 is Profile 7's HDR10 base; reserved
+    /// or contradictory ids stay refused. (Ported from sostk/native-jelly.)
+    pub(crate) fn converts_to_p81(&self) -> bool {
+        self.present && self.el_present && self.profile == 7 && self.bl_compat == 6
     }
 
     /// PURE: **how this stream will be presented** — the ONE predicate behind both halves of the
@@ -673,7 +683,9 @@ impl Dovi {
         if !self.present {
             return DvPresentation::NotDv;
         }
-        if self.el_present {
+        // An eligible Profile 7 is fed as single-layer 8.1 (HEVC only); every other dual layer is refused.
+        let converted = self.converts_to_p81() && video_is_hevc;
+        if self.el_present && !converted {
             return DvPresentation::Refuse("dual-layer");
         }
         // Presence of our node enables libpf's DV path even on a television which cannot display
@@ -690,11 +702,12 @@ impl Dovi {
             };
         }
         DvPresentation::Declare(DolbyHdrInfo {
-            profile_id: self.profile,
+            profile_id: if converted { 8 } else { self.profile },
             // Honest derivation, and unreachable as `"dual"` while the `el_present` arm above
             // returns first — written this way so that the day an interleaver exists, the payload
             // follows the refusal being relaxed instead of quietly lying about the track.
-            track_type: if self.el_present { "dual" } else { "single" },
+            // a converted Profile 7 reaches the pipeline as ONE layer (its enhancement layer is dropped)
+            track_type: if self.el_present && !converted { "dual" } else { "single" },
             // Never `"all"`: paired with `trackType: "dual"` that is what sets `dv-dual-svp`, the
             // secure-video-path flag, which this app cannot satisfy.
             encryption_type: "clear",

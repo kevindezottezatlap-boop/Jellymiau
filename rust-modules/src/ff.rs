@@ -3274,6 +3274,70 @@ fn harvest_inband_params(d: &[u8], nls: usize, blob: &mut Vec<u8>) -> bool {
 
 static SEI_STRIPPED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+// ---------- Dolby Vision Profile 7 -> 8.1 (ported from sostk/native-jelly, after PlxNative #825) ----------
+// A UHD Blu-ray remux carries Dolby Vision Profile 7: an HDR10 base layer, an enhancement layer and
+// Profile 7 RPUs. The TV's pipeline feeds ONE elementary stream, so the enhancement layer can never be
+// shown; what it CAN show is single-layer Profile 8.1. On an armed feed the enhancement layer is dropped
+// and every RPU is rewritten by quietvoid's `dolby_vision` crate (what `dovi_tool -m 2` does), so the
+// pipeline receives exactly the stream the Load payload declares (`DolbyHdrInfo profileId 8`). The HDR10
+// base survives; a full enhancement layer's extra detail does not.
+
+/// Per-feed state of the conversion, with counters for the log.
+#[derive(Default)]
+pub(crate) struct DvP7Conversion {
+    enabled: bool,
+    el_dropped: u64,
+    rpu_rewritten: u64,
+    rpu_failed: u64,
+}
+
+impl DvP7Conversion {
+    pub(crate) fn new(enabled: bool) -> Self { Self { enabled, ..Self::default() } }
+}
+
+/// HEVC `UNSPEC62`: the NAL type Dolby Vision carries its RPU (the dynamic metadata) in.
+const HEVC_NAL_DV_RPU: u8 = 62;
+/// HEVC `UNSPEC63`: the NAL type a single-track Dolby Vision dual layer wraps each enhancement-layer NAL
+/// in (what `dovi_tool demux` splits the enhancement layer out by).
+const HEVC_NAL_DV_EL: u8 = 63;
+
+/// `nuh_layer_id` of an HEVC NAL (`nal` starts at the 2-byte NAL header): bit 0 of byte 0 is the high
+/// bit, the top five bits of byte 1 the rest. Zero throughout a single-layer stream.
+fn hevc_layer_id(nal: &[u8]) -> u8 {
+    if nal.len() < 2 {
+        return 0;
+    }
+    ((nal[0] & 1) << 5) | (nal[1] >> 3)
+}
+
+/// True if this HEVC NAL belongs to a Dolby Vision enhancement layer: wrapped in `UNSPEC63`, or carried
+/// in a layer above the base (`nuh_layer_id > 0`), which a single-layer decoder never decodes either.
+fn is_dv_enhancement_layer(nal: &[u8]) -> bool {
+    nal.len() >= 2 && (((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_EL || hevc_layer_id(nal) > 0)
+}
+
+/// PURE: does the file's own configuration record describe a Profile 7 that is converted on the feed
+/// path: dual layer with an HDR10-compatible base (compatibility id 6) and RPUs? The demuxer-side twin of
+/// `crate::metadata::Dovi::converts_to_p81`, which decides the route and the Load payload from what the
+/// server reported; this one decides what is fed, from what the file carries.
+fn dovi_converts_to_p81(d: &AVDOVIDecoderConfigurationRecord) -> bool {
+    d.dv_profile == 7 && d.el_present_flag == 1 && d.bl_present_flag == 1
+        && d.rpu_present_flag == 1 && d.dv_bl_signal_compatibility_id == 6
+}
+
+/// Rewrite a Dolby Vision RPU NAL (`UNSPEC62`; 2-byte header + payload, emulation prevention in place)
+/// from Profile 7 to 8.1. An already-Profile-8 RPU comes back unchanged; any other profile, or an RPU
+/// that does not parse or convert, gives `None` and the caller DROPS it: a frame without an RPU keeps the
+/// previous frame's metadata, far better than a Profile 8 declaration followed by a Profile 7 RPU.
+fn rewrite_dv_rpu_p7_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
+    let mut rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
+    if rpu.dovi_profile != 7 {
+        return (rpu.dovi_profile == 8).then(|| nal.to_vec());
+    }
+    rpu.convert_with_mode(dolby_vision::rpu::ConversionMode::To81).ok()?;
+    rpu.write_hevc_unspec62_nalu().ok()
+}
+
 /// True if this HEVC NAL is an SEI (prefix=39 / suffix=40) carrying a user-data-registered
 /// ITU-T T.35 HDR10+ dynamic-metadata message (payloadType 4, country_code 0xB5, terminal
 /// provider 0x003C). webOS's HEVC decoder does NOT support per-frame HDR10+ metadata and
@@ -3367,6 +3431,7 @@ unsafe fn packet_to_annexb(
     size: usize,
     nls: usize,
     is_hevc: bool,
+    dv_p7: &mut DvP7Conversion,
     container_key: bool,
     param: &[u8],
     out: &mut Vec<u8>,
@@ -3421,6 +3486,44 @@ unsafe fn packet_to_annexb(
             break;
         };
         let nal = &d[i..end];
+        // A converted Dolby Vision Profile 7: the enhancement layer never reaches the pipeline and every
+        // RPU goes out as Profile 8.1 (see `DvP7Conversion`).
+        if is_hevc && dv_p7.enabled {
+            if is_dv_enhancement_layer(nal) {
+                dv_p7.el_dropped += 1;
+                let n = dv_p7.el_dropped;
+                if n <= 3 || n % 5000 == 0 {
+                    crate::player::log(&format!("ff: dropped DV enhancement-layer NAL #{n} ({nl} bytes)"));
+                }
+                i += nl;
+                continue;
+            }
+            if ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
+                match rewrite_dv_rpu_p7_to_p81(nal) {
+                    Some(rpu) => {
+                        dv_p7.rpu_rewritten += 1;
+                        let n = dv_p7.rpu_rewritten;
+                        if n <= 3 || n % 5000 == 0 {
+                            crate::player::log(&format!(
+                                "ff: rewrote DV RPU #{n} P7 -> P8.1 ({nl} -> {} bytes)",
+                                rpu.len()
+                            ));
+                        }
+                        out.extend_from_slice(&sc);
+                        out.extend_from_slice(&rpu);
+                    }
+                    None => {
+                        dv_p7.rpu_failed += 1;
+                        let n = dv_p7.rpu_failed;
+                        if n <= 3 || n % 500 == 0 {
+                            crate::player::log(&format!("ff: DV RPU #{n} could not be converted, dropped ({nl} bytes)"));
+                        }
+                    }
+                }
+                i += nl;
+                continue;
+            }
+        }
         if is_hevc && is_hdr10plus_sei(nal) {
             let n = SEI_STRIPPED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 3 || n % 500 == 0 {
@@ -8239,6 +8342,8 @@ pub(crate) fn demux(
     origin: crate::origin::Origin,
     path: String,
     acodec: String,
+    // the route declared a Profile 7 converted to 8.1 (`crate::metadata::Dovi::converts_to_p81`)
+    expected_p7: bool,
     abr: Option<(crate::route::HlsAbrControl, crate::route::WorkerTicket)>,
     auto_original: Option<crate::route::AutoOriginalWatch>,
     aq: SendPtr<AuQueue>,
@@ -8718,6 +8823,25 @@ pub(crate) fn demux(
                 // parameter sets on this 3.3 build (it leaves the keyframe starting with SEI), so we
                 // build the AU from the codecpar extradata; libavformat still owns demux + seeking.
                 let is_hevc = (*vcp).codec_id == AV_CODEC_ID_HEVC;
+                // Dolby Vision Profile 7 with an HDR10-compatible base is converted to Profile 8.1 while
+                // it is fed (`DvP7Conversion`), so the pipeline gets the single-layer stream the Load
+                // payload declares. Armed from the FILE's own record whether or not a node was sent:
+                // undeclared, what remains is still a correct HDR10 picture.
+                let file_dv = dovi_conf(vcp);
+                let dv_p7_on = is_hevc && file_dv.is_some_and(|d| dovi_converts_to_p81(&d));
+                // The route may have declared Profile 8 for a server-described Profile 7. A file whose own
+                // record is missing or disagrees must not feed an unconverted dual layer under that
+                // declaration: end the stream through the normal exit instead.
+                if expected_p7 && !dv_p7_on {
+                    crate::player::log("ff: refused P7 conversion: the file's Dolby Vision record disagrees with the route");
+                    avformat_close_input(&mut fmt);
+                    free_avio(avio);
+                    break;
+                }
+                if dv_p7_on {
+                    crate::player::log("ff: Dolby Vision P7 -> P8.1 conversion armed (EL dropped, RPUs rewritten)");
+                }
+                let mut dv_p7 = DvP7Conversion::new(dv_p7_on);
                 // `avc3` (no avcC box) carries its H.264 SPS/PPS IN the samples; the decoder still
                 // needs them prepended at keyframes, so harvest them from the samples instead of
                 // returning an empty parameter-set blob (which makes the decoder fail with
@@ -8831,6 +8955,7 @@ pub(crate) fn demux(
                             (*pkt).size.max(0) as usize,
                             nal_len_size,
                             is_hevc,
+                            &mut dv_p7,
                             (*pkt).flags & AV_PKT_FLAG_KEY != 0,
                             &param_blob,
                             &mut aubuf,

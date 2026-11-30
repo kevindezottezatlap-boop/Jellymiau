@@ -14,14 +14,14 @@ pub(super) fn avcc(nals: &[&[u8]]) -> Vec<u8> {
 
 pub(super) fn to_annexb(buf: &[u8], is_hevc: bool, param: &[u8]) -> (bool, Vec<u8>) {
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, is_hevc, false, param, &mut out) };
+    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, is_hevc, &mut DvP7Conversion::default(), false, param, &mut out) };
     (key, out)
 }
 
 /// [`to_annexb`] for an H.264 packet the container flags as a keyframe (`AV_PKT_FLAG_KEY`).
 pub(super) fn to_annexb_flagged(buf: &[u8], param: &[u8]) -> (bool, Vec<u8>) {
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, false, true, param, &mut out) };
+    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, false, &mut DvP7Conversion::default(), true, param, &mut out) };
     (key, out)
 }
 
@@ -197,3 +197,20 @@ pub(super) fn opened_curl_with_aborted_lane(port: u16) -> (Box<crate::curlio::Cu
     crate::aq::aq_abort(&mut *aq);
     (cs, aq)
 }
+
+/// [`to_annexb`] for an HEVC packet on a feed with the Profile 7 -> 8.1 conversion armed.
+pub(super) fn to_annexb_p7(buf: &[u8], param: &[u8]) -> (bool, Vec<u8>) {
+    let mut out = Vec::new();
+    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, true, &mut DvP7Conversion::new(true), false, param, &mut out) };
+    (key, out)
+}
+
+/// A `dovi_tool` RPU fixture as the NAL the feed sees: the asset is a start code followed by the RPU
+/// payload, without the 2-byte `UNSPEC62` NAL header, which is put back here.
+pub(super) fn rpu_fixture_nal(file: &[u8]) -> Vec<u8> {
+    assert_eq!(&file[..4], &[0, 0, 0, 1], "a dovi_tool RPU file starts with a start code");
+    let mut nal = vec![0x7C, 0x01];
+    nal.extend_from_slice(&file[4..]);
+    nal
+}
+

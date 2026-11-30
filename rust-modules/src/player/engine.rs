@@ -1322,10 +1322,12 @@ fn start_bufferfeed_inner(
             // `teardown(true) + start_bufferfeed()` (reload_at / reload_transcode /
             // switch_audio_native), which respawns this thread with the new value.
             let acodec = crate::route::stream_acodec(ps);
+            // a Profile 7 the route declared as 8.1: the demuxer refuses to feed it unconverted
+            let expected_p7 = crate::route::stream_dovi(ps).converts_to_p81();
             let abr = crate::route::hls_abr_control(ps);
             let auto_original = crate::route::auto_original_watch(ps);
             stream_th = crate::task::spawn("demux", move || {
-                crate::ff::demux(origin, path, acodec, abr, auto_original, aqp, aqap, hsp)
+                crate::ff::demux(origin, path, acodec, expected_p7, abr, auto_original, aqp, aqap, hsp)
             });
             if stream_th.is_none() {
                 // Nothing will ever fill the AU queues, so there is no session to start. `hs` is
@@ -3143,15 +3145,15 @@ mod payload_tests {
     }
 
     /// The three ways the node is NOT sent, each of which must leave the payload byte-identical:
-    /// a file with no Dolby Vision, a Dolby Vision file we refuse (the dual-layer P7 — declaring a
-    /// layer we cannot feed is worse than refusing it), and the disarmed trigger, which is what a
+    /// a file with no Dolby Vision, a Dolby Vision file we refuse (a dual-layer P7 without the HDR10
+    /// base, which cannot be converted — declaring a layer we cannot feed is worse than refusing it), and the disarmed trigger, which is what a
     /// `RELEASE=1` build compiles in and what every boot without `/tmp/butaca-dv` does today.
     #[test]
     fn nothing_is_spliced_unless_the_stream_is_declared() {
         let p7 = Dovi {
             present: true,
             profile: 7,
-            bl_compat: 6,
+            bl_compat: 0,
             el_present: true,
             ..Dovi::NONE
         };

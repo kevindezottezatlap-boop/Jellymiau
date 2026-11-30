@@ -468,19 +468,25 @@ fn fill_streams(it: &BaseItemDto, d: &mut Detail) {
 /// can be declared to the panel and plays as Dolby Vision; from the `VideoRangeType` string alone
 /// a P8.1 is only "DV with an HDR10 base layer" and plays as HDR10.
 ///
-/// A file with an enhancement layer (P7) deliberately keeps the string reading: the gate refuses
-/// `el_present` outright (there is no interleaver), while the string reading plays its HDR10 base
-/// layer — a correct picture, and what such a file did before this record was read.
+/// A file with an enhancement layer keeps the string reading (its HDR10 base layer plays, a correct
+/// picture), except an eligible Profile 7 with an HDR10-compatible base (id 6): that keeps its full
+/// record, the feed converts it to single-layer 8.1 (`ff::DvP7Conversion`) and the panel is told
+/// Profile 8.
 fn dovi_from_stream(st: &super::dto::MediaStreamDto) -> Dovi {
     let profile = st.dv_profile.unwrap_or(0);
-    if profile <= 0 || st.dv_el_present.unwrap_or(0) != 0 {
+    let el = st.dv_el_present.unwrap_or(0) != 0;
+    let bl_compat = st.dv_bl_compat.unwrap_or(0).max(0) as i64;
+    // A dual layer keeps the string reading (its HDR10 base plays), EXCEPT the one shape the feed can
+    // convert: Profile 7 with an HDR10-compatible base (id 6), which keeps its full record so
+    // `Dovi::converts_to_p81` sees it and the panel gets Profile 8.1.
+    if profile <= 0 || (el && !(profile == 7 && bl_compat == 6)) {
         return dovi_from_range(st.video_range_type.as_deref());
     }
     Dovi {
         present: true,
         profile: profile as i64,
-        bl_compat: st.dv_bl_compat.unwrap_or(0).max(0) as i64,
-        el_present: false,
+        bl_compat,
+        el_present: el,
         level: st.dv_level.unwrap_or(0).max(0) as i64,
         version: (
             st.dv_version_major.unwrap_or(0).max(0) as i64,
@@ -1080,19 +1086,40 @@ mod tests {
     }
 
     #[test]
-    fn a_dual_layer_record_keeps_playing_its_base_layer() {
+    fn a_profile_7_with_an_hdr10_base_is_declared_as_single_layer_8_1() {
         use crate::webos::caps::DvCapability::Supported;
-        // P7 with an enhancement layer: the gate refuses `el_present`, so the record must not be
-        // allowed to turn a file that played (as HDR10) into one that is refused.
+        // A UHD Blu-ray remux: the feed drops the enhancement layer and converts the RPUs, so the
+        // panel is told Profile 8, ONE layer (never "dual", which arms a secure path we cannot meet).
         let st = video_stream(
             r#"{"Type":"Video","Codec":"hevc","VideoRangeType":"DOVIWithEL",
                 "DvProfile":7,"ElPresentFlag":1,"BlPresentFlag":1,"RpuPresentFlag":1,
                 "DvBlSignalCompatibilityId":6}"#,
         );
         let dovi = dovi_from_stream(&st);
+        assert!(dovi.present && dovi.el_present);
+        assert_eq!((dovi.profile, dovi.bl_compat), (7, 6));
+        assert!(dovi.converts_to_p81());
+        assert!(!dovi.base_layer_unusable());
+        let declared = dovi.presentation(true, Supported, true).declared().expect("declared");
+        assert_eq!((declared.profile_id, declared.track_type), (8, "single"));
+        // not HEVC: nothing to convert, so the dual layer stays refused
+        assert_eq!(dovi.presentation(true, Supported, false).refusal(), Some("dual-layer"));
+    }
+
+    #[test]
+    fn any_other_dual_layer_keeps_playing_its_base_layer() {
+        use crate::webos::caps::DvCapability::Supported;
+        // Profile 7 whose base is not the HDR10 one (id 2): not convertible, so the record must not
+        // turn a file that played (as its base layer) into one that is refused.
+        let st = video_stream(
+            r#"{"Type":"Video","Codec":"hevc","VideoRangeType":"DOVIWithEL",
+                "DvProfile":7,"ElPresentFlag":1,"BlPresentFlag":1,"RpuPresentFlag":1,
+                "DvBlSignalCompatibilityId":2}"#,
+        );
+        let dovi = dovi_from_stream(&st);
         assert!(dovi.present && !dovi.el_present);
         assert_eq!(dovi.profile, 0);
-        assert_eq!(dovi.bl_compat, 1);
+        assert!(!dovi.converts_to_p81());
         assert_eq!(dovi.presentation(true, Supported, true).declared(), None);
     }
 

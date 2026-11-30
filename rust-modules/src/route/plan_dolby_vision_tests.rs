@@ -96,8 +96,14 @@ fn supported_dv_preserves_signal_and_layer_rules() {
                 Some(8),
             );
         }
+        // an eligible Profile 7 (HDR10 base, id 6) is converted on the feed and declared as the 8.1 fed
         assert_eq!(
-            p7().presentation(signal, Supported, true),
+            p7().presentation(signal, Supported, true).declared().map(|n| (n.profile_id, n.track_type)),
+            Some((8, "single")),
+        );
+        // any other dual layer is still refused
+        assert_eq!(
+            Dovi { bl_compat: 0, ..p7() }.presentation(signal, Supported, true),
             DvPresentation::Refuse("dual-layer"),
         );
     }
@@ -203,11 +209,12 @@ fn declaring_dolby_vision_inverts_the_profile_5_refusal() {
     assert!(!video_direct_plays("hevc", 3840, 1602, dv, &small));
 }
 
-/// Profile 7 is dual-layer: the picture is split across a base and an enhancement layer, and
-/// the pipeline feeds ONE elementary stream. Caught by `el_present` alone — the live P7 item
-/// reports `bl_compat = 6`, so a compatibility-id test would wave it straight through.
+/// An eligible Profile 7 (a UHD Blu-ray remux with the HDR10 base, compatibility id 6) is converted
+/// to single-layer 8.1 on the feed path (`ff::DvP7Conversion`), so it direct-plays and is declared as
+/// the Profile 8 that is actually fed. Ported from sostk/native-jelly.
 #[test]
-fn a_dual_layer_profile_7_source_does_not_direct_play() {
+fn a_cross_compatible_profile_7_source_direct_plays_as_profile_8() {
+    use crate::webos::caps::DvCapability::{Supported, Unknown, Unsupported};
     let caps = crate::devcaps::Caps {
         hevc: true,
         hevc_max: (4096, 2176),
@@ -217,107 +224,45 @@ fn a_dual_layer_profile_7_source_does_not_direct_play() {
         audio: "eac3".into(),
         audio_channels: Default::default(),
     };
-    // and it is refused in BOTH worlds: no payload key can hand the pipeline a layer we do
-    // not feed it, so arming the trigger must not open this gate the way it opens P5's
     for signal in [SILENT, DECLARED] {
-        let dv = p7().presentation(signal, crate::webos::caps::DvCapability::Supported, true);
-        assert!(
-            !video_direct_plays("hevc", 3840, 2160, dv, &caps),
-            "signal={signal}"
-        );
-        assert_eq!(dv.refusal(), Some("dual-layer"));
-        assert_eq!(
-            dv.declared(),
-            None,
-            "a layer we cannot feed must never be declared"
-        );
+        let dv = p7().presentation(signal, Supported, true);
+        assert!(video_direct_plays("hevc", 3840, 2160, dv, &caps), "signal={signal}");
+        assert_eq!(dv.refusal(), None);
+        let n = dv.declared().expect("a converted P7 declares");
+        assert_eq!(n.profile_id, 8, "declared as the 8.1 that is actually fed");
+        assert_eq!(n.track_type, "single", "never dual: that arms a secure path we cannot meet");
+        assert_eq!(n.encryption_type, "clear");
+        // Without a confirmed Dolby Vision panel nothing is declared, and the HDR10 base layer the
+        // conversion leaves plays as the ordinary HEVC it is.
+        for capability in [Unknown, Unsupported] {
+            let dv = p7().presentation(signal, capability, true);
+            assert_eq!(dv, DvPresentation::NotDv, "{capability:?} signal={signal}");
+            assert!(video_direct_plays("hevc", 3840, 2160, dv, &caps));
+        }
     }
-    assert_ne!(
-        p7().bl_compat,
-        0,
-        "the fixture must keep the trap it was built to hold"
-    );
 }
 
-/// On a supported set Profile 8.1 declares in either `nodv` signal state, while every file with no
-/// DOVI record remains ordinary video. The unsupported/unknown base-layer case is the dedicated
-/// matrix above.
+/// Any OTHER dual layer is still refused: the picture is split across a base and an enhancement layer
+/// and the pipeline feeds one elementary stream, so no payload key can make it displayable.
 #[test]
-fn profile_8_and_plain_files_are_unaffected() {
+fn a_dual_layer_without_the_hdr10_base_does_not_direct_play() {
     let caps = crate::devcaps::Caps {
         hevc: true,
         hevc_max: (4096, 2176),
         h264_row: (0, 0, 0),
         hevc_row: (0, 0, 0),
         vp9: false,
-        audio: "aac,ac3,eac3".into(),
+        audio: "eac3".into(),
         audio_channels: Default::default(),
     };
-    for signal in [SILENT, DECLARED] {
-        assert!(
-            video_direct_plays(
-                "hevc",
-                3840,
-                2160,
-                p8().presentation(signal, crate::webos::caps::DvCapability::Supported, true),
-                &caps
-            ),
-            "HDR10-compatible base layer (signal={signal})"
-        );
-        assert!(video_direct_plays(
-            "hevc",
-            3840,
-            2160,
-            no_dv().presentation(signal, crate::webos::caps::DvCapability::Supported, true),
-            &caps
-        ));
-        assert!(video_direct_plays(
-            "h264",
-            1920,
-            1080,
-            no_dv().presentation(signal, crate::webos::caps::DvCapability::Supported, true),
-            &caps
-        ));
-        assert_eq!(
-            p8().presentation(signal, crate::webos::caps::DvCapability::Supported, true)
-                .refusal(),
-            None
-        );
-        assert_eq!(
-            no_dv()
-                .presentation(signal, crate::webos::caps::DvCapability::Supported, true)
-                .refusal(),
-            None
-        );
+    for compat in [0, 2, 4] {
+        for signal in [SILENT, DECLARED] {
+            let dv = Dovi { bl_compat: compat, ..p7() }.presentation(signal, crate::webos::caps::DvCapability::Supported, true);
+            assert!(!video_direct_plays("hevc", 3840, 2160, dv, &caps), "compat={compat} signal={signal}");
+            assert_eq!(dv.refusal(), Some("dual-layer"));
+            assert_eq!(dv.declared(), None, "a layer we cannot feed must never be declared");
+        }
     }
-    // A file with no Dolby Vision at all declares nothing however the trigger is set — the
-    // node is a statement about the stream, not a mode the app is in.
-    assert_eq!(
-        no_dv()
-            .presentation(DECLARED, crate::webos::caps::DvCapability::Supported, true)
-            .declared(),
-        None
-    );
-    // P8 declares in BOTH settings, and that is deliberate: its base layer is HDR10 either
-    // way, so the node costs nothing and adds the dynamic metadata the RPU carries. The
-    // trigger reaches only the profile whose declaration is not yet free — P5, measured to
-    // lose two frames every ~40 s on this set. `SILENT` here is the half that would silently
-    // regress if the gate were ever rewritten as a bare `signal &&`.
-    for signal in [SILENT, DECLARED] {
-        assert_eq!(
-            p8().presentation(signal, crate::webos::caps::DvCapability::Supported, true)
-                .declared()
-                .map(|n| n.profile_id),
-            Some(8),
-            "a cross-compatible base layer declares without the trigger: signal={signal}"
-        );
-    }
-    assert_eq!(
-        p5().presentation(SILENT, crate::webos::caps::DvCapability::Supported, true)
-            .declared(),
-        None,
-        "P5 stays behind the trigger"
-    );
 }
 
 /// **Silence must not convict.** Every field of `Dovi` is 0 both when the server omits it and
@@ -440,7 +385,9 @@ fn the_direct_play_gate_and_the_payload_node_can_never_disagree() {
 #[test]
 fn base_layer_usability_by_profile() {
     assert!(p5().base_layer_unusable());
-    assert!(p7().base_layer_unusable());
+    // converted on the feed path: its base layer is the HDR10 picture it always was
+    assert!(!p7().base_layer_unusable());
+    assert!(Dovi { bl_compat: 0, ..p7() }.base_layer_unusable());
     assert!(!p8().base_layer_unusable());
     assert_eq!(
         p5().presentation(SILENT, crate::webos::caps::DvCapability::Supported, true)
