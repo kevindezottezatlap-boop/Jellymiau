@@ -255,6 +255,7 @@ pub(crate) unsafe fn run(app: &mut App) {
         crate::dev::scenarios::advance_content_boot(app, fr);
         loop_requests(app);
         land_server_switch(app);
+        super::play_on::pump(app, fr.now);
         app.instr.mark(crate::diag::heartbeat::Phase::NavCommit); // navcommit
         update(app, fr);
         app.rec.content_results();
@@ -1987,9 +1988,6 @@ fn loop_requests(app: &mut App) {
             crate::screens::registry::LoopReq::AccountSignIn => {
                 super::bridge::nav_root(&mut app.pages, AppArg::Login);
             }
-            crate::screens::registry::LoopReq::AccountSignOut => {
-                jellyfin_disconnect_server(app);
-            }
             // The host route does NOT move: Settings is a surface presented over the same page,
             // and its Privacy, Legal and Favourite-libraries children are pages of that surface's
             // own inner stack. The account sheet's dismissal and this presentation are two parked
@@ -2023,6 +2021,15 @@ fn loop_requests(app: &mut App) {
             }
             crate::screens::registry::LoopReq::JfDisconnectServer => {
                 jellyfin_disconnect_server(app);
+            }
+            // A bar-wearing surface's textual destination (Detail, Settings): the same door the
+            // top pages use, so a pill from Detail teleports exactly as one from Home does.
+            crate::screens::registry::LoopReq::ChromeTab(tab) => {
+                super::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
+            }
+            // A bar-wearing surface's profile chip: open the account menu over it.
+            crate::screens::registry::LoopReq::ChromeAccount => {
+                super::bridge::open_account_menu(&mut app.pages);
             }
         }
     }
@@ -2178,14 +2185,12 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // All six drive the SAME screens through the same door the remote does: a synthesised
         // `InputEvent` with `Source::Script`, queued on `app.inputs` for the dispatcher's next
         // frame. **Every interval is unchanged**, because these scenes' gates are read against a
-        // cadence (`fps:modal-ramp`, `legal-document`, `decision-alert`, `settings-*`): 1500 ms
+        // cadence (`fps:modal-ramp`, `settings-*`): 1500 ms
         // for the modal ramp, 520 ms for the three focus sweeps. Bodies live in
         // `crate::dev::scenarios` now; this frame still runs them at the same phase boundary.
         crate::dev::scenarios::modal_osc_tick(app, fr.now);
         // dev: /tmp/butaca-modalbench — `crate::dev::scenarios::modal_bench_tick`.
         crate::dev::scenarios::modal_bench_tick(app, fr.now);
-        crate::dev::scenarios::legal_doc_tick(app, fr.now, fr.dt);
-        crate::dev::scenarios::alert_tick(app, fr.now, fr.dt);
         crate::dev::scenarios::settings_osc_tick(app, fr.now, fr.dt);
         crate::dev::scenarios::onboard_osc_tick(app, fr.now, fr.dt);
         // (`legal::update` / `consent::update` / `settings::update` stood here, self-gated on
@@ -2898,12 +2903,14 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
         }
 }
 
-/// Teardown after the loop: abandon the pending report, stop the feed, wait for the stop
+/// Teardown after the loop: close Play On, abandon the pending report, stop the feed, wait for the stop
 /// scrobble, close the capture stream and the poster workers, quit SDL.
 pub(crate) unsafe fn shutdown(
     ps: &mut crate::route::PlaybackSession,
     pa: &mut crate::player::adapter::PlayerAdapter,
+    play_on: &mut crate::jellyfin::play_on::PlayOnAdapter,
 ) {
+    play_on.shutdown();
     if is_started() {
         crate::player::stop_bufferfeed(ps, pa);
     }

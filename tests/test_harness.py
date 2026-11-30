@@ -864,10 +864,9 @@ class FpsIdentity(unittest.TestCase):
 
     def test_settings_scenes_carry_the_50_fps_contract_and_idle_inverse(self):
         scenes = {s["name"]: s for s in _manifest()["fps_scenes"]}
-        # settings-privacy went with the Privacy & data page itself (replaced by the
-        # delete-all-local-data row); only root and legal scenes remain.
-        for name, overlay in (("settings-root", "settings"),
-                              ("settings-legal", "legal")):
+        # settings-privacy went with the Privacy & data page itself, and the legal scenes went
+        # with the Legal index and its documents; only the settled root remains.
+        for name, overlay in (("settings-root", "settings"),):
             with self.subTest(scene=name):
                 scene = scenes[name]
                 self.assertEqual(scene["route"], "home")
@@ -1057,7 +1056,7 @@ class ColdOpenGate(unittest.TestCase):
 class FrameCeilingsManifest(unittest.TestCase):
     def test_the_new_scenes_declare_a_ceiling_and_a_known_route_word(self):
         scenes = {s["name"]: s for s in _manifest()["fps_scenes"]}
-        for name in ("modal-ramp", "legal-document", "page-panel", "decision-alert", "cold-open"):
+        for name in ("modal-ramp", "page-panel", "cold-open"):
             s = scenes[name]
             self.assertIsNotNone(run.frame_ceiling_threshold(s), name)
         self.assertEqual(scenes["cold-open"].get("warmup_s"), 0,
@@ -1598,6 +1597,13 @@ class PipelineTier(unittest.TestCase):
         stale = ["stream: 10.0.0.2:53923 path=/library/parts/9/1/file.mkv?X-Plex-Token=x"]
         self.assertFalse(run.a_stream_path(stale, "pipe_h264_aac_mp4.mp4", hls_entry=True)[0],
                          "a stale butaca-play library item is what this assertion is FOR")
+
+    def test_video_bound_accepts_acb_or_a_successful_exported_window(self):
+        self.assertTrue(run.a_video_bound(["setMediaVideoData sent -> window+PLAYING"])[0])
+        exported = ["vplane: exported window placed src=1920x1080 rv=1"]
+        self.assertTrue(run.a_video_bound(exported)[0])
+        self.assertFalse(run.a_video_bound(["vplane: exported window placed src=1920x1080 rv=0"])[0])
+        self.assertFalse(run.a_video_bound([])[0])
 
     def test_the_audio_lane_assertion_reads_the_fed_index(self):
         ln = ["ff: v=#0 codec=h264 codec_id=27 1920x1080 trc=1 pri=1 spc=1 a=#2 dur_ns=60000000000"]

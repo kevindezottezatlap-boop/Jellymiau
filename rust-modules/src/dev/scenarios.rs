@@ -54,10 +54,9 @@ pub(crate) struct DevFlags {
     pub(crate) lib_switch: bool,
     pub(crate) search_osc: bool,
     pub(crate) settings_boot: Option<String>,
+    pub(crate) settingspicker_boot: Option<String>,
     pub(crate) settings_osc: bool,
     pub(crate) modal_osc: bool,
-    pub(crate) legal_doc: bool,
-    pub(crate) alert_boot: bool,
     pub(crate) account_osc: bool,
     pub(crate) onboard_osc: bool,
     pub(crate) nav_osc: bool,
@@ -85,10 +84,6 @@ pub(crate) struct Scenarios {
     pub(crate) settings_osc_last: u32,
     pub(crate) settings_osc_down: bool,
     pub(crate) modal_osc_last: u32,
-    pub(crate) legal_doc_tried: bool,
-    pub(crate) alert_tried: bool,
-    /// how many DOWN presses `butaca-alert` has spent walking to the delete row.
-    pub(crate) alert_step: u8,
     pub(crate) account_osc_last: u32,
     pub(crate) account_osc_down: bool,
     pub(crate) onboard_osc_last: u32,
@@ -105,6 +100,13 @@ pub(crate) struct Scenarios {
     pub(crate) replay_left: u32,
     pub(crate) grid_tried: bool,
     pub(crate) settings_tried: bool,
+    /// `/tmp/butaca-settingspicker`'s one-shot latch, and how many DOWN presses it has spent
+    /// walking the Settings root's column to the named picker's row.
+    pub(crate) settingspicker_tried: bool,
+    pub(crate) settingspicker_step: u8,
+    /// When the previous D-pad press was delivered, so the capture walk waits for one frame's
+    /// navigation commit before the next rather than spending every press in one frame.
+    pub(crate) settingspicker_last_ms: u32,
     pub(crate) seek_tried: bool,
     pub(crate) seek_script: Vec<String>,
     pub(crate) seek_script_at: u32,
@@ -360,6 +362,11 @@ pub(crate) fn searchosc_armed() -> bool {
 pub(crate) fn settings_boot_value() -> Option<String> {
     crate::dev::read("settings")
 }
+/// `/tmp/butaca-settingspicker=<quality|subtitle-size>` — open that picker on the Settings root
+/// through the real D-pad/OK path, for the 1920x1080 capture of the anchored selector.
+pub(crate) fn settingspicker_boot_value() -> Option<String> {
+    crate::dev::read("settingspicker")
+}
 /// `/tmp/butaca-settingsosc`.
 pub(crate) fn settingsosc_armed() -> bool {
     crate::dev::flag("settingsosc")
@@ -367,14 +374,6 @@ pub(crate) fn settingsosc_armed() -> bool {
 /// `/tmp/butaca-modalosc`.
 pub(crate) fn modalosc_armed() -> bool {
     crate::dev::flag("modalosc")
-}
-/// `/tmp/butaca-legaldoc`.
-pub(crate) fn legaldoc_armed() -> bool {
-    crate::dev::flag("legaldoc")
-}
-/// `/tmp/butaca-alert`.
-pub(crate) fn alert_armed() -> bool {
-    crate::dev::flag("alert")
 }
 /// `/tmp/butaca-acctosc`.
 pub(crate) fn acctosc_armed() -> bool {
@@ -923,9 +922,6 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
             let page = match app.scenarios.dev.settings_boot.as_deref().map(str::trim).unwrap_or("root") {
                 "" | "root" => crate::screens::family::SettingsPage::Root,
                 "home" => crate::screens::family::SettingsPage::Favourites,
-                "legal" => crate::screens::family::SettingsPage::Legal,
-                "language" => crate::screens::family::SettingsPage::Language,
-                "contribute" => crate::screens::family::SettingsPage::Contribute,
                 // The playback knobs moved onto the Settings root itself, so the old
                 // `settings-boot=playback` target opens that page rather than a page of its own.
                 "playback" => crate::screens::family::SettingsPage::Root,
@@ -940,6 +936,64 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
             app.scenarios.settings_tried = true;
             crate::log("settings: boot target timed out before Home became available");
         }
+    }
+}
+
+/// `/tmp/butaca-settingspicker` — open a named Settings picker through the real D-pad/OK path, so
+/// the 1920x1080 capture shows the ANCHORED selector, not one pushed programmatically. It opens the
+/// root (the same door `settings_boot_arm` uses), then walks the root's column DOWN to the picker's
+/// row one press per frame, then OK. The row depths are the root's flat column order: the three
+/// *Servidor* rows, then the *Reproducción* knobs (Quality third), then the *Audio* knobs
+/// (Subtitle size first).
+fn settingspicker_arm(app: &mut App, fr: &mut Frame) {
+    if app.scenarios.settingspicker_tried {
+        return;
+    }
+    let Some(target) = app.scenarios.dev.settingspicker_boot.clone() else {
+        app.scenarios.settingspicker_tried = true;
+        return;
+    };
+    let steps: u8 = match target.trim() {
+        "quality" => 2,
+        "subtitle-size" => 6,
+        _other => {
+            #[cfg(feature = "devtriggers")]
+            crate::log(&format!("BADTRIGGER settingspicker target {_other:?} unknown"));
+            app.scenarios.settingspicker_tried = true;
+            return;
+        }
+    };
+    // Settings is a ModalStack SURFACE, so `app.route()` stays Home while it is open. This arm
+    // owns both the open and the walk: wait for Home, open once, give the surface a beat to mount,
+    // then send one real DOWN per navigation frame and finally the OK.
+    if app.scenarios.settingspicker_last_ms == 0 {
+        if fr.now.wrapping_sub(app.t0) > 800 {
+            crate::app::bridge::open_settings(&mut app.pages);
+            app.scenarios.settingspicker_last_ms = fr.now.max(1);
+        }
+        return;
+    }
+    if fr.now.wrapping_sub(app.scenarios.settingspicker_last_ms) < 500 {
+        return;
+    }
+    if app.scenarios.settingspicker_step < steps {
+        if fr.now.wrapping_sub(app.scenarios.settingspicker_last_ms) < 140 {
+            return;
+        }
+        app.scenarios.settingspicker_step += 1;
+        app.scenarios.settingspicker_last_ms = fr.now.max(1);
+        for ev in crate::app::bridge::script_key(Key::Down, Tick { ms: fr.now, dt_us: 0 }) {
+            app.inputs.push(ev);
+        }
+    } else if !app.scenarios.settingspicker_tried
+        && fr.now.wrapping_sub(app.scenarios.settingspicker_last_ms) >= 320
+    {
+        app.scenarios.settingspicker_tried = true;
+        for ev in crate::app::bridge::script_key(Key::Ok, Tick { ms: fr.now, dt_us: 0 }) {
+            app.inputs.push(ev);
+        }
+        #[cfg(feature = "devtriggers")]
+        crate::log(&format!("settingspicker: opened {}", target.trim()));
     }
 }
 
@@ -1695,6 +1749,7 @@ pub(crate) unsafe fn each_frame(app: &mut App, fr: &mut Frame) -> bool {
     autoplay_arm(app, fr);
     grid_library_search_heroidx_arm(app, fr);
     settings_boot_arm(app, fr);
+    settingspicker_arm(app, fr);
     press_arm(app, fr);
     itemmenu_arm(app, fr);
     acct_arm(app, fr);
@@ -2247,37 +2302,6 @@ pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
             crate::log(&format!("bench: kind=deep done cycles={n} rss_root_kb={}", read_rss_kb()));
             app.scenarios.deep_bench = None;
         }
-    }
-}
-
-/// `/tmp/butaca-legaldoc` (with `butaca-settings=legal`) — one OK on the Legal index.
-pub(crate) fn legal_doc_tick(app: &mut App, now: u32, dt: f32) {
-    if app.scenarios.dev.legal_doc
-        && !app.scenarios.legal_doc_tried
-        && crate::app::bridge::surface_word(&app.pages) == Some(crate::screens::registry::word::LEGAL)
-    {
-        app.scenarios.legal_doc_tried = true;
-        let tick = Tick { ms: now, dt_us: (dt * 1_000_000.0) as u32 };
-        app.inputs.extend(crate::app::bridge::script_key(Key::Ok, tick));
-    }
-}
-
-/// `/tmp/butaca-alert` (with `butaca-settings=privacy`) — walk to and open the decision alert.
-pub(crate) fn alert_tick(app: &mut App, now: u32, dt: f32) {
-    if app.scenarios.dev.alert_boot
-        && !app.scenarios.alert_tried
-        && crate::app::bridge::surface_word(&app.pages) == Some(crate::screens::registry::word::PRIVACY)
-    {
-        const ALERT_WALK: u8 = 16;
-        let key = if app.scenarios.alert_step < ALERT_WALK {
-            app.scenarios.alert_step += 1;
-            Key::Down
-        } else {
-            app.scenarios.alert_tried = true;
-            Key::Ok
-        };
-        let tick = Tick { ms: now, dt_us: (dt * 1_000_000.0) as u32 };
-        app.inputs.extend(crate::app::bridge::script_key(key, tick));
     }
 }
 

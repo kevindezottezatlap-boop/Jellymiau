@@ -359,21 +359,6 @@
       "comment": "The shared Home-source picker opened as a Settings editor. Filters on route=home overlay=onboard rather than the old route=onboard: the picker is now a PAGE of the Settings family surface (`SettingsPage::Favourites`), not its own route, so `app.route` never leaves Home. Until 2026-09-07 this scene selected on overlay=settings — the family's ROOT word — because `bridge::overlay_word` prints whatever the topmost page's `Screen::name` answers, and the Home-sources editor answered the SAME `settings` word the root page does; the scene's heartbeat was therefore BYTE-IDENTICAL to settings-root/settings-idle, so a boot-target regression that left this run stuck on the root (a renamed `butaca-settings=home` value, or a future bug in the boot-target match in `app/run.rs`) still produced >=5 matching samples and PASSED, at the wrong screen. `OnboardScreen::name` now answers its own `onboard` word while mounted inside the family (word chosen to match the FIRST-RUN mounting of the identical screen, which already prints route=onboard with no overlay — one screen, two positions, one name) and `bridge::overlay_word` maps it, so this scene can no longer be satisfied by any other page of the family. settingsosc moves the real source TableView and grades the clean BACK composition over Settings rather than treating the visually similar first-run route as sufficient coverage; the dirty Done replacement is a pure state contract covered by the onboard unit suite."
     },
     {
-      "name": "settings-legal",
-      "tier": "ui",
-      "route": "home",
-      "overlay": "legal",
-      "loop_floor": 50,
-      "fps_floor": 50,
-      "run_secs": 18,
-      "warmup_s": 5,
-      "triggers": {
-        "butaca-settings": "legal",
-        "butaca-settingsosc": true
-      },
-      "comment": "The Legal index route opened through Settings. Focus alternates in the real document list while continuous invalidation exposes the cost of the shared route composition and frozen ambient underlay; actual fps=, not merely loop=, is required to remain at least 50/s."
-    },
-    {
       "name": "settings-idle",
       "tier": "ui",
       "route": "home",
@@ -505,22 +490,6 @@
       "_ceiling_note": "bench_missed_max=0 for push-100's reason. The RSS gates are absolute and end-state because a growth figure measured from step 10 moves with whatever step 10 happened to hold: two runs read 68104 and 81732 kB there against 86856/86296 kB at the root. bench_depth_rss_kb=16384 bounds maxdepth minus the unwound root. bench_root_rss_kb=98304 is the measured ~86.5 MB root plus a margin a little over one 8.3 MB FrameCache, well inside the package's requiredMemory of 160 MB. MEASURED 2026-09-28 on the television, panel off: depth rss 176 kB (87156 at max depth, 86980 at root); 18 missed refreshes in 13 of 200 steps (worst_ms p50 17.6, p95 28.1), the same held-image GPU waits push-100 records. Unfixed, and left failing."
     },
     {
-      "name": "legal-document",
-      "tier": "ui",
-      "route": "home",
-      "overlay": "legal",
-      "loop_floor": 30,
-      "run_secs": 18,
-      "warmup_s": 5,
-      "fps_ceiling": 5,
-      "worst_ceiling_ms": 33,
-      "comment": "A pushed legal DOCUMENT (the reader over the frozen ground), reached by one OK on the index (butaca-legaldoc). It must settle (fps_ceiling) and no settled-screen frame may exceed a vsync pair. BASELINE 2026-09-06 panel-ON (TV session 1): worst robust_max=2.3 ms; the ceiling stands.",
-      "triggers": {
-        "butaca-settings": "legal",
-        "butaca-legaldoc": true
-      }
-    },
-    {
       "name": "page-panel",
       "tier": "ui",
       "route": "detail",
@@ -571,22 +540,6 @@
         "butaca-detailok": true,
         "butaca-personbio": "The biography this scene reads, seeded because the account service refuses an injected server token. It is deliberately long enough to page: a sheet with one screenful of prose draws no rail and no feather, which is not the frame this scene is grading. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.",
         "butaca-bio": true
-      }
-    },
-    {
-      "name": "decision-alert",
-      "tier": "ui",
-      "route": "home",
-      "overlay": "privacy",
-      "loop_floor": 30,
-      "run_secs": 18,
-      "warmup_s": 5,
-      "fps_ceiling": 5,
-      "worst_ceiling_ms": 40,
-      "comment": "The shared yes/no alert (Delete all local data?, butaca-alert) over the privacy panel over Settings over Home — three modal layers, the deepest composition a bar page carries. Opening it deletes nothing. BASELINE 2026-09-06 panel-ON (TV session 1): worst robust_max=3.0 ms (max=3.7); the ceiling stands.",
-      "triggers": {
-        "butaca-settings": "privacy",
-        "butaca-alert": true
       }
     },
     {
@@ -2464,6 +2417,58 @@
         "no_playing_error": true,
         "server_opens_min": 1
       }
+    },
+    {
+      "name": "pipe_original_progressive_rebuffer",
+      "fixture": "pipe_h264_aac_mp4.mp4",
+      "title": "Pipeline Original: a starved progressive stream pauses, refills, and resumes without changing route",
+      "covers": [
+        "progressive-original-rebuffer",
+        "native-clock-debt",
+        "queue-refill-resume",
+        "mid-transfer-network-profile"
+      ],
+      "declare": {
+        "vcodec": "h264",
+        "acodec": "aac",
+        "fps": 24.0
+      },
+      "triggers": {
+        "quality": "original"
+      },
+      "network_profile": [
+        {
+          "until_s": 1.5,
+          "kbps": 40000
+        },
+        {
+          "until_s": 16.5,
+          "kbps": 2000
+        },
+        {
+          "until_s": 50.0,
+          "kbps": 40000
+        }
+      ],
+      "run_secs": 50,
+      "operations": [
+        {
+          "op": "play"
+        }
+      ],
+      "expect": {
+        "codec": "h264",
+        "min_video_width": 1900,
+        "load_video": "H264",
+        "load_audio": "AAC",
+        "load_dovi": "none",
+        "min_pos_climb_s": 8,
+        "require_video_bound": true,
+        "no_playing_error": true,
+        "load_count_exact": 1,
+        "server_opens_min": 1
+      },
+      "_validation_note": "The generic gates prove the route stays on one Original Load with no playback error. Device acceptance additionally requires at least one `feed: progressive rebuffer hold arm=debt|silence` and one `feed: progressive rebuffer resume reason=full|eof` in the event log. The unshaped `pipe_h264_aac_mp4` control must produce neither line."
     },
     {
       "name": "pipe_auto_original_slow_recover",
