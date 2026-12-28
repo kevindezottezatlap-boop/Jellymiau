@@ -699,7 +699,7 @@ impl<H: AppLike> Screen<H> for JfLoginScreen {
             p.tex(self.logo_tex, Rect::new(nar.x, y, w, h), 0.0, theme::CONTROL_IDLE_INK);
             y += h + theme::space::XL;
         } else {
-            TextView::new("butaca", theme::size::DISPLAY, theme::TEXT_HEADING)
+            TextView::new("jellymiau", theme::size::DISPLAY, theme::TEXT_HEADING)
                 .bold()
                 .draw(p, Rect::new(nar.x, y, nar.w, theme::size::DISPLAY as f32 * 1.3));
             y += theme::size::DISPLAY as f32 * 1.6;

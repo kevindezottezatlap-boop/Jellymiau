@@ -6,7 +6,7 @@ Three builds of this app live on one television: `stable` is what users install
 `debug` is the day-to-day developer build beside it (`com.butaca.debug`), with its own
 launcher tile, its own sign-in and its own `/tmp` root, and `nightly` (`com.butaca.nightly`)
 is a third install beside both — always a `RELEASE=1` build (no dev triggers, ever), with its own
-tile ("Butaca Nightly"), its own sign-in and its own `/tmp` root, that additionally carries a
+tile ("Jellymiau"), its own sign-in and its own `/tmp` root, that additionally carries a
 PACKAGE version ahead of the tracked one (see `appinfo_for`'s nightly arm) and a dated REPORTED
 version (`rust-modules/build.rs::emit_version`'s `BUTACA_CHANNEL=nightly` arm). The Makefile's FLAVOR
 block is the account of why; this file is the part that has to be identical in three places at
@@ -48,6 +48,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # schema and lookups from this same data: adding an install must also reach both storage peers.
 INSTALL_IDENTITIES = json.loads((ROOT / "ci/install-identities.json").read_text())
 FLAVORS = tuple(identity["name"] for identity in INSTALL_IDENTITIES)
+# The launcher title of the nightly install: the fork's own name, not "Butaca <suffix>".
+NIGHTLY_TITLE = "Jellymiau"
 STABLE_ID = next(identity["app_id"] for identity in INSTALL_IDENTITIES
                  if identity["name"] == "stable")
 
@@ -85,11 +87,10 @@ def appinfo_for(flavor: str) -> dict:
     a["id"] = app_id(flavor)
     # The launcher shows this under the tile. Two tiles reading `Butaca` would be a coin flip
     # every time, and the badged icon only helps someone who is looking at the artwork rather than
-    # at a list — `dev/listApps` and SAM's own dialogs show the title, not the icon. Nightly's own
-    # title is a product decision ("Butaca Nightly", capitalised) rather than the bare lowercase
-    # suffix debug uses, so it is spelled out rather than titlecased generically.
-    suffix = "Nightly" if flavor == "nightly" else flavor
-    a["title"] = f"{a['title']} {suffix}"
+    # at a list — `dev/listApps` and SAM's own dialogs show the title, not the icon.
+    # THIS FORK's nightly is the one that gets installed, and it goes by the fork's own name
+    # (TRADEMARKS.md asks forks not to ship as Butaca).
+    a["title"] = NIGHTLY_TITLE if flavor == "nightly" else f"{a['title']} {flavor}"
     # NIGHTLY ONLY: the package version itself moves to the next minor (or next patch, on a
     # maintenance line) — the SAME arithmetic `rust-modules/build.rs::emit_version` uses for a
     # `-dev` build's REPORTED version, reused here via `ci/version_rule.py` rather than
@@ -168,8 +169,8 @@ def _selftest() -> int:
     nightly = appinfo_for("nightly")
     check(nightly["id"] == f"{STABLE_ID}.nightly",
           f'nightly appinfo id == {STABLE_ID}.nightly (got {nightly["id"]})')
-    check(nightly["title"] == f'{tracked_appinfo["title"]} Nightly',
-          f'nightly appinfo title is "{tracked_appinfo["title"]} Nightly" (got {nightly["title"]!r})')
+    check(nightly["title"] == NIGHTLY_TITLE != tracked_appinfo["title"],
+          f'nightly appinfo title is "{NIGHTLY_TITLE}" (got {nightly["title"]!r})')
     _tracked_major, _tracked_minor, _ = (int(x) for x in tracked_appinfo["version"].split("."))
     check(nightly["version"] == f"{_tracked_major}.{_tracked_minor + 1}.0",
           f'nightly appinfo version is the next minor on trunk (got {nightly["version"]!r})')

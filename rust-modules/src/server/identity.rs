@@ -31,12 +31,12 @@
 //! once from `/dev/urandom` and persisted by [`session`](super::session).
 
 /// The product name. Unique, and no name the vendor's own app answers to.
-pub(crate) const PRODUCT: &str = "Butaca";
+pub(crate) const PRODUCT: &str = "Jellymiau";
 
 /// The display name this build shows servers (`Client="..."` and the dashboard's session list):
-/// the fork's own build says Butaca there (issue #35), the identity keeps the product name.
+/// this fork's build says Jellymiau there (issue #35), the identity keeps the product name.
 pub(crate) fn display_name() -> &'static str {
-    "Butaca"
+    "Jellymiau"
 }
 
 /// The app version, derived from `Cargo.toml` rather than written as a literal — `pkg/appinfo.json`
@@ -97,8 +97,8 @@ pub(crate) const VENDOR: &str = "LG";
 pub(crate) fn device_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| match crate::paths::flavour() {
-        None => "Butaca (LG TV)".to_string(),
-        Some(f) => format!("Butaca {f} (LG TV)"),
+        None => "Jellymiau (LG TV)".to_string(),
+        Some(f) => format!("Jellymiau {f} (LG TV)"),
     })
 }
 
@@ -249,10 +249,10 @@ mod tests {
     fn only_a_flavoured_install_renames_the_device() {
         let name = super::device_name();
         match crate::paths::flavour() {
-            None => assert_eq!(name, "Butaca (LG TV)"),
+            None => assert_eq!(name, "Jellymiau (LG TV)"),
             Some(f) => assert!(name.contains(f), "{name:?} does not name the {f} install"),
         }
-        assert!(name.starts_with("Butaca"));
+        assert!(name.starts_with("Jellymiau"));
     }
 
     /// On the host there is no `/var/run/nyx/os_info.json`, so this exercises exactly the

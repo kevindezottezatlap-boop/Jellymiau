@@ -217,15 +217,11 @@ def stage_resources(repo: Path, data: Path, app: dict) -> list:
     `appDescription` belong in one — `ci/check-package.py` gates that, because a full copy would put
     the version and the id in a file `ci/bump-version.py` has never heard of.
 
-    THE FLAVOUR SUFFIX IS REAPPLIED HERE, and it is the whole reason this is a transform rather than
-    a copy. `flavor.appinfo_for` renames a flavoured install's tile `Butaca debug` precisely so
-    two tiles are not a coin flip; a localized descriptor carrying the bare tracked title would
-    override that back to `Butaca` the moment the set was switched to Korean — restoring the
-    ambiguity in exactly the locale nobody developing this app is looking at.
-
-    The suffix is read off the transform's OUTPUT rather than re-derived from `flavor.FLAVORS`,
-    so there is still only one place that decides what a flavoured title looks like. If that rule
-    ever stops being a suffix, the assertion below fails loudly instead of silently mislabelling.
+    THE FLAVOUR'S TITLE IS REAPPLIED HERE, and it is the whole reason this is a transform rather than
+    a copy. `flavor.appinfo_for` renames a flavoured install's tile precisely so two tiles are not a
+    coin flip; a localized descriptor carrying the bare tracked title would override that back to
+    `Butaca` the moment the set was switched to Korean. The title is a brand and never translated
+    (`ci/check-package.py` gates that), so every locale simply gets the flavour's own title.
     """
     src = repo / "pkg" / "resources"
     dest = data / "usr" / "palm" / "applications" / app["id"] / "resources"
@@ -235,11 +231,6 @@ def stage_resources(repo: Path, data: Path, app: dict) -> list:
         shutil.rmtree(dest)
     if not src.is_dir():
         return []
-    base_title = json.loads((repo / "pkg" / "appinfo.json").read_text())["title"]
-    if not app["title"].startswith(base_title):
-        raise SystemExit(f"flavour title {app['title']!r} is not {base_title!r} plus a suffix — "
-                         "stage_resources can no longer reapply it; see ci/flavor.py")
-    suffix = app["title"][len(base_title):]
     locales = []
     for loc_dir in sorted(p for p in src.iterdir() if p.is_dir()):
         f = loc_dir / "appinfo.json"
@@ -256,7 +247,7 @@ def stage_resources(repo: Path, data: Path, app: dict) -> list:
         # Rewritten rather than copied, so the staged bytes are this script's output on every host:
         # `ensure_ascii=False` keeps the translations readable in the archive, UTF-8 with no BOM is
         # LG's stated requirement for non-Latin text, and the key order is the input file's.
-        body = json.dumps({**loc, "title": loc["title"] + suffix},
+        body = json.dumps({**loc, "title": app["title"]},
                           ensure_ascii=False, indent=2) + "\n"
         (out_dir / "appinfo.json").write_bytes(body.encode("utf-8"))
         locales.append(loc_dir.name)
