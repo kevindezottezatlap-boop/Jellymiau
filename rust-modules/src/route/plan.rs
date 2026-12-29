@@ -1755,7 +1755,6 @@ fn build_stream_jellyfin(
             .unwrap_or(0.0);
         plan.vcodec = vcodec.clone();
         plan.acodec = audio_declaration(aidx, &achosen, &acodec);
-        plan.set_direct_dv(dovi, dv_decision);
         plan.immersive = if aidx >= 0 {
             tracks.get(aidx as usize)
         } else {
@@ -1798,6 +1797,8 @@ fn build_stream_jellyfin(
             plan.sub_sid = ssid;
             plan.sub_render_ordinal = Some(ord);
         }
+        // Down here because it takes the whole plan, and `tracks`/`subs` borrow from it until now.
+        plan.set_direct_dv(dovi, dv_decision);
         // `part` carries the MediaSource id — but `convert` falls back to the ITEM id when a row
         // has no MediaSources, and passing that back as MediaSourceId would 404 the stream.
         let msid = crate::route::media_source_id_for(rk, &part);
