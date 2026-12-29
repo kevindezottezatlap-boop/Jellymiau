@@ -3360,13 +3360,54 @@ fn dovi_converts_to_p81(d: &AVDOVIDecoderConfigurationRecord) -> bool {
 /// from Profile 7 to 8.1. An already-Profile-8 RPU comes back unchanged; any other profile, or an RPU
 /// that does not parse or convert, gives `None` and the caller DROPS it: a frame without an RPU keeps the
 /// previous frame's metadata, far better than a Profile 8 declaration followed by a Profile 7 RPU.
+///
+/// **A damaged RPU must not reach the parser.** `dolby_vision` verifies the checksum only AFTER it has
+/// parsed the payload, and its parser panics on a syntax element it does not implement, which flipped
+/// bits can spell. So the checksum is asked first ([`rpu_checksum_holds`]), and an intact RPU using
+/// that element is contained here instead of ending the demuxer.
 fn rewrite_dv_rpu_p7_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
-    let mut rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
-    if rpu.dovi_profile != 7 {
-        return (rpu.dovi_profile == 8).then(|| nal.to_vec());
+    if !rpu_checksum_holds(nal) {
+        return None;
     }
-    rpu.convert_with_mode(dolby_vision::rpu::ConversionMode::To81).ok()?;
-    rpu.write_hevc_unspec62_nalu().ok()
+    std::panic::catch_unwind(|| {
+        let mut rpu = dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal).ok()?;
+        if rpu.dovi_profile != 7 {
+            return (rpu.dovi_profile == 8).then(|| nal.to_vec());
+        }
+        rpu.convert_with_mode(dolby_vision::rpu::ConversionMode::To81).ok()?;
+        rpu.write_hevc_unspec62_nalu().ok()
+    })
+    .unwrap_or(None)
+}
+
+/// PURE: does an RPU NAL's trailing CRC-32/MPEG-2 match its payload? Layout after the 2-byte NAL header,
+/// with emulation prevention removed: prefix byte, payload, 4 checksum bytes, the 0x80 final byte, then
+/// optional zero padding. The checksum covers the payload only.
+fn rpu_checksum_holds(nal: &[u8]) -> bool {
+    let Some(escaped) = nal.get(2..) else {
+        return false;
+    };
+    let mut rpu: Vec<u8> = Vec::with_capacity(escaped.len());
+    for (i, &b) in escaped.iter().enumerate() {
+        if !(i >= 2 && b == 3 && escaped[i - 1] == 0 && escaped[i - 2] == 0) {
+            rpu.push(b);
+        }
+    }
+    while rpu.last() == Some(&0) {
+        rpu.pop();
+    }
+    if rpu.len() < 7 || rpu.last() != Some(&0x80) {
+        return false;
+    }
+    let (payload, tail) = rpu.split_at(rpu.len() - 5);
+    let mut crc = u32::MAX;
+    for &b in &payload[1..] {
+        crc ^= u32::from(b) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+        }
+    }
+    crc.to_be_bytes() == tail[..4]
 }
 
 /// True if this HEVC NAL is an SEI (prefix=39 / suffix=40) carrying a user-data-registered

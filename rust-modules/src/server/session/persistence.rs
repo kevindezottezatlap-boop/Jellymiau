@@ -187,11 +187,21 @@ pub(crate) fn load_helper_with(transport: &mut dyn client::Transport) -> Canonic
                         Err(()) => CanonicalRead::Blocked(StoreError::InvalidSchema),
                     }
                 }
-                AuthLoad::Locked { .. } => CanonicalRead::Locked {
-                    revision: snapshot.state.revision,
-                    public: super::public_session(&snapshot.state.public),
-                    protection: snapshot.protection,
-                },
+                AuthLoad::Locked { code } => {
+                    // Once per run: a locked record is re-read about every second.
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        crate::log(&format!(
+                            "session: protected half is locked code={code:?} detail={:?}",
+                            crate::storage::wire::failure::last()
+                        ));
+                    });
+                    CanonicalRead::Locked {
+                        revision: snapshot.state.revision,
+                        public: super::public_session(&snapshot.state.public),
+                        protection: snapshot.protection,
+                    }
+                }
                 AuthLoad::None => CanonicalRead::Blocked(StoreError::InvalidSchema),
             }
         }

@@ -77,6 +77,20 @@ static mut PHASE: Phase = Phase::Editing;
 /// follower consumes the success.
 static ADD_SERVER: AtomicBool = AtomicBool::new(false);
 
+/// The attempt in flight is [`start_stored`]'s: nobody at the form asked for it, so the form stays
+/// usable while it runs.
+static STORED: AtomicBool = AtomicBool::new(false);
+
+/// How often, and how many times, [`start_stored`] asks again: about a minute in all when the address
+/// refuses at once, longer when each try has to time out.
+const STORED_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+const STORED_TRIES: u32 = 20;
+
+/// Whether the attempt in flight owns the form. False for a background resume.
+pub(crate) fn blocks_form() -> bool {
+    phase() == Phase::Working && !STORED.load(Ordering::SeqCst)
+}
+
 pub(crate) fn phase() -> Phase {
     unsafe { std::ptr::addr_of!(PHASE).read() }
 }
@@ -152,6 +166,7 @@ pub(crate) fn start(url_raw: &str, user: &str, password: &str) -> Result<(), Fai
     }
     let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     let (user, password) = (user.to_string(), password.to_string());
+    STORED.store(false, Ordering::SeqCst);
     set_phase(Phase::Working);
     let spawned = crate::task::spawn_small("jf-signin", move || {
         let outcome = std::panic::catch_unwind(move || {
@@ -186,6 +201,55 @@ pub(crate) fn start(url_raw: &str, user: &str, password: &str) -> Result<(), Fai
     Ok(())
 }
 
+/// Resume with the token already on file, asking until the server answers, a newer attempt or
+/// [`reset`] retires this one, or [`STORED_TRIES`] runs out. The landing is an ordinary sign-in's.
+pub(crate) fn start_stored(entry: super::boot::ServerEntry) {
+    let (Some(token), Some(origin)) = (entry.token, crate::origin::Origin::parse(&entry.url)) else {
+        return;
+    };
+    #[cfg(test)]
+    crate::testlock::assert_held("the jellyfin sign-in store (start_stored)");
+    let (url, user, device_id) = (entry.url, entry.user, entry.device_id);
+    let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    STORED.store(true, Ordering::SeqCst);
+    set_phase(Phase::Working);
+    crate::log("jellyfin: server did not answer in time - still trying behind the form");
+    let spawned = crate::task::spawn_small("jf-resume", move || {
+        let outcome = std::panic::catch_unwind(move || {
+            let device_id = device_id.unwrap_or_else(super::boot::device_id_persistent);
+            let client = JfClient::new(origin, device_id.clone());
+            for attempt in 0..STORED_TRIES {
+                if attempt > 0 {
+                    std::thread::sleep(STORED_RETRY);
+                }
+                if epoch != EPOCH.load(Ordering::SeqCst) {
+                    return Err(Fail::Unreachable); // retired: nobody reads this answer
+                }
+                match client.adopt_token(&token) {
+                    Ok(_) => {
+                        crate::log("jellyfin: signed in - stored token, after the form came up");
+                        client.learn_server_version(&url);
+                        return Ok(SignedIn { client, url, user, token, device_id });
+                    }
+                    Err(AuthError::Unauthorized) => return Err(Fail::Refused),
+                    Err(AuthError::Unreachable) => {}
+                }
+            }
+            Err(Fail::Unreachable)
+        })
+        .unwrap_or(Err(Fail::Unreachable));
+        if let Ok(mut slot) = MAIL.lock() {
+            if epoch == EPOCH.load(Ordering::SeqCst) {
+                *slot = Some(Outcome { epoch, result: outcome });
+            }
+        }
+    });
+    if !spawned {
+        STORED.store(false, Ordering::SeqCst);
+        set_phase(Phase::Editing);
+    }
+}
+
 /// The main thread's read of the mailbox: the LATEST attempt's outcome, once. A stale epoch (a
 /// slow attempt answered after a retry) is discarded without touching the phase.
 fn take_outcome() -> Option<Result<SignedIn, Fail>> {
@@ -194,6 +258,7 @@ fn take_outcome() -> Option<Result<SignedIn, Fail>> {
         crate::log("jellyfin: a superseded sign-in attempt answered — discarded");
         return None;
     }
+    STORED.store(false, Ordering::SeqCst);
     Some(out.result)
 }
 
@@ -230,6 +295,7 @@ pub(crate) fn reset() {
     if let Ok(mut slot) = MAIL.lock() {
         *slot = None;
     }
+    STORED.store(false, Ordering::SeqCst);
     set_phase(Phase::Editing);
 }
 
@@ -245,6 +311,20 @@ mod tests {
             normalize_url("https://jellyfin.example.com/"),
             "https://jellyfin.example.com"
         );
+    }
+
+    /// A background resume shows as Working but leaves the form usable, and a reset retires it.
+    #[test]
+    fn a_background_resume_never_blocks_the_form() {
+        let _guard = crate::testlock::serial();
+        reset();
+        set_phase(Phase::Working);
+        assert!(blocks_form(), "an attempt the viewer started owns the form");
+        STORED.store(true, Ordering::SeqCst);
+        assert!(!blocks_form(), "one nobody asked for does not");
+        reset();
+        assert!(!STORED.load(Ordering::SeqCst));
+        assert_eq!(phase(), Phase::Editing);
     }
 
     #[test]

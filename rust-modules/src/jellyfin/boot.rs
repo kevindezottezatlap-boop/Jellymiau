@@ -108,15 +108,33 @@ pub(crate) fn try_boot() -> bool {
     let Some(cfg) = active_server() else {
         return false;
     };
-    match within(BOOT_PROBE_BUDGET, "jf-boot-probe", move || sign_in(&cfg)) {
+    let named = cfg.clone();
+    match within(BOOT_PROBE_BUDGET, "jf-boot-probe", move || authenticate(&cfg)) {
         Some(client) => {
             super::install(client);
+            // Cosmetic (the version beside the server's address), so it must not spend the probe's
+            // budget: a signed-in boot used to fall to the form when only this answer was slow.
+            crate::task::spawn_small("jf-boot-version", move || {
+                if let Some(origin) = crate::origin::Origin::parse(&named.url) {
+                    JfClient::new(origin, named.device_id.unwrap_or_default())
+                        .learn_server_version(&named.url);
+                }
+            });
             true
         }
         None => {
             crate::log("jellyfin: boot probe did not sign in - starting at the sign-in gate");
             false
         }
+    }
+}
+
+/// The boot probe did not get an answer in time, and the sign-in form is coming up with a stored token
+/// still on file: keep asking behind the form, and land on Home when the server answers. A television
+/// waking from standby is regularly up before its own network is.
+pub(crate) fn resume_stored() {
+    if let Some(entry) = active_server() {
+        super::signin::start_stored(entry);
     }
 }
 
@@ -153,6 +171,13 @@ fn within<T: Send + 'static>(
 /// It touches no global: every caller decides on its own thread what to do with the answer, which
 /// is what lets the boot probe and the Settings "switch server" action run it on a worker.
 pub(crate) fn sign_in(entry: &ServerEntry) -> Option<JfClient> {
+    let client = authenticate(entry)?;
+    client.learn_server_version(&entry.url);
+    Some(client)
+}
+
+/// [`sign_in`] without the server-version question that follows it.
+fn authenticate(entry: &ServerEntry) -> Option<JfClient> {
     let Some(origin) = crate::origin::Origin::parse(&entry.url) else {
         crate::log("jellyfin: config ignored — url is not a parseable http(s) origin");
         return None;
@@ -166,7 +191,6 @@ pub(crate) fn sign_in(entry: &ServerEntry) -> Option<JfClient> {
                     "jellyfin: signed in as {} — stored token",
                     user.user_name
                 ));
-                client.learn_server_version(&entry.url);
                 return Some(client);
             }
             Err(AuthError::Unauthorized) => {
@@ -189,7 +213,6 @@ pub(crate) fn sign_in(entry: &ServerEntry) -> Option<JfClient> {
                 ok.user_name, ok.server_id
             ));
             remember_token(entry, &ok.token);
-            client.learn_server_version(&entry.url);
             Some(client)
         }
         Err(AuthError::Unauthorized) => {

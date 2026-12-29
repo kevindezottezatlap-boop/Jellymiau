@@ -795,6 +795,12 @@ impl Native {
             "appfont-thai.ttf",
             "appfont-devanagari.ttf",
         ] {
+            // The fallback face is libass's own to open, by path, the first time a glyph needs it.
+            // Handing it over here as well kept a second 21 MB copy of the CJK face in memory for
+            // every styled track, and read it again on every seek.
+            if name == fallback_name {
+                continue;
+            }
             let bytes = std::fs::read(asset_dir().join(name))
                 .map_err(|_| Fault::FontsUnavailable)?;
             if bytes.len() > MAX_FONT_BYTES {

@@ -335,6 +335,21 @@ fn a_profile_8_rpu_is_left_as_it_was() {
     assert_eq!(rewrite_dv_rpu_p7_to_p81(&p8).as_deref(), Some(&p8[..]));
 }
 
+/// Flipped bits anywhere in an RPU fail its checksum, so the parser (which panics on syntax it does not
+/// implement, before it looks at the checksum) never sees them. Every single-byte corruption is tried.
+#[test]
+fn a_damaged_rpu_is_refused_before_it_is_parsed() {
+    let good = rpu_fixture_nal(include_bytes!("../../tests/fixtures/dovi-p7-mel-rpu.bin"));
+    assert!(rpu_checksum_holds(&good));
+    for at in 3..good.len() {
+        let mut bad = good.clone();
+        bad[at] ^= 0x55;
+        assert_eq!(rewrite_dv_rpu_p7_to_p81(&bad), None, "byte {at}");
+    }
+    assert!(!rpu_checksum_holds(&[]));
+    assert!(!rpu_checksum_holds(&[0x7C, 0x01, 0x19]));
+}
+
 /// An RPU the converter cannot parse is DROPPED, never forwarded as-is: a Profile 8 declaration followed
 /// by a Profile 7 RPU is worse than a frame with no RPU at all.
 #[test]

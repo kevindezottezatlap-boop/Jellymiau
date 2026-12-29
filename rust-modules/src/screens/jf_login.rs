@@ -210,7 +210,7 @@ impl JfLoginScreen {
         if in_quick_connect() {
             return self.build_rows_qc();
         }
-        let working = signin::phase() == Phase::Working;
+        let working = signin::blocks_form();
         let mut fields = Section::new("");
         for (i, label) in labels().iter().enumerate() {
             let empty = self.fields[i].is_empty();
@@ -337,7 +337,7 @@ impl JfLoginScreen {
             self.activate_qc(elem, fx);
             return;
         }
-        if signin::phase() == Phase::Working {
+        if signin::blocks_form() {
             return; // an attempt is out; the form is inert until it answers
         }
         if elem == ROW_CONNECT {
@@ -358,6 +358,8 @@ impl JfLoginScreen {
             // The code flow without the detour through Settings. Add mode is what makes this
             // screen draw the Quick Connect form. On a first boot the server list is empty, so
             // landing writes the single entry a sign-in would have written.
+            // A resume still trying behind the form is retired: two flows must not both land.
+            signin::reset();
             qc::set_add_mode(true);
             self.qc_fail = None;
             self.dirty = true;

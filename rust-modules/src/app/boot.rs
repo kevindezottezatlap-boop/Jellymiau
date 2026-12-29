@@ -1068,6 +1068,7 @@ pub(crate) unsafe fn construct(
         BootTo::Home
     } else {
         log("boot: no Jellyfin session - starting sign-in");
+        crate::jellyfin::boot::resume_stored();
         BootTo::Login
     }
     };

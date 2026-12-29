@@ -1228,6 +1228,36 @@ fn fallback_never_outranks_present_or_untrusted_canonical_state() {
         "the authoritative read retired the old fallback before canonical disappeared");
 }
 
+/// One Locked answer may be a hiccup and is left alone; the fifth in a row is acted on, and a repair
+/// that keeps failing is not retried on every read.
+#[test]
+fn a_locked_record_is_repaired_only_once_it_has_outlasted_a_hiccup() {
+    let due: Vec<u32> = (1..=180).filter(|&n| locked_repair_due(n)).collect();
+    assert_eq!(due, [5, 60, 120, 180]);
+}
+
+/// Without a sign-in kept elsewhere the protected half may be the only copy of a credential, so no
+/// number of Locked reads may replace it.
+#[test]
+fn a_locked_record_is_never_repaired_without_a_sign_in_kept_elsewhere() {
+    let _serial = crate::testlock::serial();
+    let (_paths, candidates) = TempCandidates::new("locked-no-repair");
+    redirect_for_test(None);
+    redirect_candidates_for_test(Some(candidates));
+    let _helper = CanonicalReadOverride::unavailable();
+    persistence::READ_FOR_TEST.with(|hook| {
+        hook.set(Some(|| persistence::CanonicalRead::Locked {
+            revision: 1,
+            public: Session { client_id: "install".into(), ..Default::default() },
+            protection: None,
+        }))
+    });
+    assert!(!sign_in_lives_elsewhere(), "the fixture has no Jellyfin config");
+    for _ in 0..10 {
+        assert!(matches!(read_live_locked(), ReadState::Locked));
+    }
+}
+
 #[test]
 fn legacy_unmarked_file_requires_missing_canonical_and_marked_sealed_stays_locked() {
     let _serial = crate::testlock::serial();

@@ -3455,7 +3455,81 @@ fn read_live_locked() -> ReadState {
                 _ => ReadState::Blocked,
             }
         }
-        canonical => read_locked(canonical),
+        persistence::CanonicalRead::Locked { public, .. } => {
+            let reads = locked_reads_in_a_row();
+            if locked_repair_due(reads) && !cache_revoked() && sign_in_lives_elsewhere() {
+                repair_locked(public)
+            } else {
+                ReadState::Locked
+            }
+        }
+        canonical => {
+            LOCKED_READS.with_count(|n| n.store(0, std::sync::atomic::Ordering::Relaxed));
+            read_locked(canonical)
+        }
+    }
+}
+
+/// Consecutive reads that found the canonical record Locked. Per thread under test, so one test's
+/// locked fixture cannot make another's look persistent.
+struct LockedReads;
+static LOCKED_READS: LockedReads = LockedReads;
+impl LockedReads {
+    #[cfg(not(test))]
+    fn with_count<T>(&self, f: impl FnOnce(&std::sync::atomic::AtomicU32) -> T) -> T {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        f(&COUNT)
+    }
+    #[cfg(test)]
+    fn with_count<T>(&self, f: impl FnOnce(&std::sync::atomic::AtomicU32) -> T) -> T {
+        std::thread_local! {
+            static COUNT: std::sync::atomic::AtomicU32 = const { std::sync::atomic::AtomicU32::new(0) };
+        }
+        COUNT.with(f)
+    }
+}
+fn locked_reads_in_a_row() -> u32 {
+    LOCKED_READS.with_count(|n| n.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1))
+}
+
+/// A single Locked answer can be a keymanager hiccup, and rewriting over one would be wrong. Reads of
+/// a Locked record are about [`LOCKED_RETRY`] apart, so the fifth in a row has outlasted a hiccup; a
+/// repair that fails is tried again only about once a minute.
+fn locked_repair_due(reads: u32) -> bool {
+    reads == 5 || (reads > 5 && reads % 60 == 0)
+}
+
+/// The record's protected half holds credentials of the retired account service. A Jellyfin sign-in
+/// is kept in its own file (`jellyfin::boot`), so with one of those present there is no credential
+/// left in here to lose.
+fn sign_in_lives_elsewhere() -> bool {
+    crate::jellyfin::boot::active_server().is_some_and(|server| server.token.is_some())
+}
+
+/// **Give a record whose protected half will not open a protected half that does.** The public half
+/// (the install id and every preference) is readable, and is written back unchanged; without this a
+/// lost device key left the record Locked for good, and [`update`] silently dropped every preference
+/// change from then on. The write goes through the re-authentication door because that is the one
+/// allowed to replace a Locked record. If it fails the record is as it was, still Locked.
+fn repair_locked(public: Session) -> ReadState {
+    let mut session = public;
+    if session.client_id.is_empty() {
+        session.client_id = new_client_id();
+    }
+    match persistence::write_session(&session, SaveAuthority::FreshReauthentication) {
+        persistence::CanonicalCommit::Durable { protection, .. } => {
+            crate::log("session: locked record repaired, preferences kept");
+            LOCKED_READS.with_count(|n| n.store(0, std::sync::atomic::Ordering::Relaxed));
+            ReadState::Ready {
+                session: std::sync::Arc::new(session),
+                plaintext: protection.is_none(),
+                retry_canonical: false,
+            }
+        }
+        failed => {
+            crate::log(&format!("session: locked record could not be repaired: {failed:?}"));
+            ReadState::Locked
+        }
     }
 }
 
