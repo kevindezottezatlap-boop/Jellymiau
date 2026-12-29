@@ -127,6 +127,10 @@ pub(crate) struct PlaybackSession {
     /// refusal).  Unlike `play_verdict`, this is OUR failure rather than a server sentence; it makes
     /// an empty plan terminal and retryable instead of falling back to an idle black frame.
     resolve_failed: bool,
+    /// The typed reason, when the failure was the PlaybackInfo request having nothing to answer
+    /// with. `None` for every other way `resolve_failed` becomes true (no client, worker panic, a
+    /// refused spawn), which is still reported, just without an HTTP status to show.
+    resolve_failure: Option<crate::jellyfin::client::PlaybackInfoFailure>,
     /// This playback's encode shape — flavor, delivery, the no-copy switch, the fixed quality
     /// ceiling and (issue #266) the audio-DSP flags. A seek or retranscode rebuilds the stream
     /// from (`cur_rk`, `sess`, the `cur_*_sid` pair, this contract). On the old backend it was
@@ -227,6 +231,12 @@ pub(crate) struct PlaybackSession {
     /// ratingKey of the currently-playing item (movie or episode), so an audio-track
     /// switch can force a fresh transcode of the same item.
     cur_rk: String,
+    /// The MediaSource id this playback plays — the item's chosen VERSION (issue #453), which is
+    /// what the server's own URLs and per-version stream lists are addressed by. Empty when the plan
+    /// never resolved one. A version's streams have their own index space, so the subtitle
+    /// provider's AFTER read (`client::subtitle_stream_indices`) must name it rather than let the
+    /// server fall back to the item's first source.
+    cur_source: String,
     /// The SERVER the currently-playing item came from — the other half of its identity.
     ///
     /// A ratingKey names an item only within one server: `1` is a real item on our own server and a
@@ -328,6 +338,8 @@ pub(crate) struct PlaybackSession {
     /// that failed). Installed by [`apply_plan`]; [`request_play`] retires it the moment a new item
     /// resolves. Read through [`up_next`], which lends a `&'static`.
     up_next: Option<UpNext>,
+    /// The viewer's sleep timer. It outlives the item: only leaving the player turns it off.
+    pub(crate) sleep: super::SleepTimer,
     /// **This frame's millisecond stamp, mirrored from [`crate::player::machine::Player::now_ms`]**
     /// (spec §4.1), whose `set_now` is its ONLY writer — the loop calls it once per iteration from
     /// the same `fr.now` every other phase of the frame reads.
@@ -383,6 +395,7 @@ impl PlaybackSession {
         tsession: String::new(),
         play_verdict: None,
         resolve_failed: false,
+        resolve_failure: None,
         cur_contract: crate::playback::EncodeContract::original(false, crate::playback::AudioEnhancements::NONE),
         cur_enhancement: EnhancementOutcome::Off,
         cur_src: (0, 0, 0),
@@ -397,6 +410,7 @@ impl PlaybackSession {
         auto_bootstrap_rung: None,
         cur_rk: String::new(),
         cur_sid: ServerId::UNSET,
+        cur_source: String::new(),
         cur_audio: None,
         cur_sub_sid: 0,
         cur_sub_pref_lang: None,
@@ -414,6 +428,7 @@ impl PlaybackSession {
         title: [0; 128],
         ctxline: [0; 96],
         up_next: None,
+        sleep: super::SleepTimer::OFF,
         now_ms: 0,
         preview: false,
         resolved_as_preview: false,
@@ -447,6 +462,7 @@ impl PlaybackSession {
             tsession,
             play_verdict,
             resolve_failed,
+            resolve_failure,
             cur_contract,
             cur_enhancement,
             cur_src,
@@ -461,6 +477,7 @@ impl PlaybackSession {
             auto_bootstrap_rung,
             cur_rk,
             cur_sid,
+            cur_source,
             cur_audio,
             cur_sub_sid,
             cur_sub_pref_lang,
@@ -478,6 +495,7 @@ impl PlaybackSession {
             title,
             ctxline,
             up_next,
+            sleep,
             now_ms,
             preview: _,
             resolved_as_preview,
@@ -492,6 +510,7 @@ impl PlaybackSession {
             tsession: tsession.clone(),
             play_verdict: play_verdict.clone(),
             resolve_failed: *resolve_failed,
+            resolve_failure: *resolve_failure,
             cur_contract: *cur_contract,
             cur_enhancement: *cur_enhancement,
             cur_src: *cur_src,
@@ -506,6 +525,7 @@ impl PlaybackSession {
             auto_bootstrap_rung: *auto_bootstrap_rung,
             cur_rk: cur_rk.clone(),
             cur_sid: *cur_sid,
+            cur_source: cur_source.clone(),
             cur_audio: cur_audio.clone(),
             cur_sub_sid: *cur_sub_sid,
             cur_sub_pref_lang: cur_sub_pref_lang.clone(),
@@ -523,6 +543,7 @@ impl PlaybackSession {
             title: *title,
             ctxline: *ctxline,
             up_next: up_next.clone(),
+            sleep: *sleep,
             now_ms: *now_ms,
             // A screen copy is not the live preview. The loop reads the real session.
             preview: false,
@@ -3569,6 +3590,14 @@ pub(crate) fn play_refused(ps: &PlaybackSession) -> bool {
 pub(crate) fn play_resolution_failed(ps: &PlaybackSession) -> bool {
     ps.resolve_failed
 }
+/// The typed reason, when [`play_resolution_failed`] is true because the PlaybackInfo request had
+/// nothing to answer with. `None` for every other way a resolve fails (no client, a worker panic,
+/// a refused spawn), which `player::error_now` still reports — just without an HTTP status.
+pub(crate) fn play_resolution_failure(
+    ps: &PlaybackSession,
+) -> Option<crate::jellyfin::client::PlaybackInfoFailure> {
+    ps.resolve_failure
+}
 /// The refusal's own sentence for the read-out to quote — `None` when the server did not refuse,
 /// `Some("")` when it refused without saying why. MAIN THREAD (see [`PlaybackSession::play_verdict`]).
 ///
@@ -3591,6 +3620,7 @@ fn clear_play_verdict(ps: &mut PlaybackSession) {
         s.play_verdict = None;
         s.jail_load_blocked = false;
         s.resolve_failed = false;
+        s.resolve_failure = None;
         s.requested_resume_ns = 0;
     } }
 }
@@ -3621,6 +3651,13 @@ pub(crate) fn cur_sub_pref_lang(ps: &PlaybackSession) -> Option<&str> {
 /// ratingKey of the currently-playing item (for /:/timeline progress reports).
 pub(crate) fn cur_rk(ps: &PlaybackSession) -> String {
     ps.cur_rk.clone()
+}
+/// The MediaSource id of the currently-playing VERSION (empty when the plan never resolved one).
+/// The subtitle provider's AFTER read pins its stream list with this: one item's versions carry
+/// separate stream lists and separate index spaces, so reading the first source's list would
+/// attribute a downloaded track to a different file. MAIN THREAD, handed to a worker by value.
+pub(crate) fn cur_media_source(ps: &PlaybackSession) -> &str {
+    &ps.cur_source
 }
 /// The server the currently-playing item came from — see [`PlaybackSession::cur_sid`]. MAIN THREAD.
 ///
@@ -4302,20 +4339,28 @@ fn jellyfin_transcode_seek(
         reject_preparation();
         return None;
     }
-    // The MediaSource id the route was resolved under. `build_stream_jellyfin` derives it the
-    // same way (`msid = ""` when the part IS the item id — a GUID item with no separate source).
+    // The MediaSource id the route was resolved under, by the shared rule (#469): the picked
+    // version's id, else the item's own — never empty, because the server ignores the track indices
+    // without it and a re-cut would come back on the default language.
     let part = ps
         .request
         .as_ref()
         .map(|request| request.part.clone())
         .unwrap_or_default();
-    let msid = if part == rk { String::new() } else { part };
+    let msid = crate::route::media_source_id_for(&rk, &part).to_string();
     // 1 Jellyfin tick = 100 ns, so 1 second is 10^7 ticks (the profile's units rule, outbound half).
-    let body = crate::jellyfin::profile::playback_info_body(
+    //
+    // **The re-cut carries the track in use**, not just the offset: this is the same body a
+    // mid-playback switch sends, so the viewer's audio stays chosen across a seek instead of
+    // snapping back to the server's default.
+    let body = crate::jellyfin::profile::playback_info_body_for(
         cur_ceiling(ps),
         offset_secs.saturating_mul(10_000_000),
+        &msid,
+        chosen_audio_index(ps),
+        None, // the client draws every subtitle itself (`player::sidecar`), so none is named
     );
-    let Some(info) = c.playback_info(rk, &msid, &body) else {
+    let Ok(info) = c.playback_info(rk, &msid, &body) else {
         reject_preparation();
         return None;
     };
@@ -4576,11 +4621,19 @@ static SUBTITLE_SCALE_STEP: AtomicU8 = AtomicU8::new(0);
 static SUBTITLE_POSITION_STEP: AtomicU8 = AtomicU8::new(0);
 static SUBTITLE_BACKGROUND_STEP: AtomicU8 = AtomicU8::new(0);
 
-/// What each picker offers, as the count of steps. Step 0 is the factory appearance, so an absent
-/// preference and an explicit factory pick draw the same thing.
+/// What each picker offers, as the count of steps.
 pub(crate) const SUBTITLE_SCALE_STEPS: u8 = 5;
 pub(crate) const SUBTITLE_POSITION_STEPS: u8 = 5;
 pub(crate) const SUBTITLE_BACKGROUND_STEPS: u8 = 3;
+
+/// The size step that draws what the app shipped before the picker existed: the composed header's
+/// Inter 24. It sits in the middle of the ladder, so the picker's `Normal` is the factory look and
+/// an absent preference (0 was the old factory step, now `smaller`'s neighbour) lands here.
+pub(crate) const SUBTITLE_SCALE_FACTORY: u8 = 2;
+
+/// One font size per size step, strictly increasing so the picker's labels walk the ladder in
+/// order: smaller, small, normal, large, larger.
+const SUBTITLE_FONT_SIZES: [u32; SUBTITLE_SCALE_STEPS as usize] = [18, 21, 24, 30, 38];
 
 pub(crate) fn subtitle_scale_step() -> u8 {
     SUBTITLE_SCALE_STEP.load(Ordering::Relaxed)
@@ -4663,17 +4716,152 @@ pub(crate) fn set_subtitle_background_step(step: u8) -> bool {
 pub(crate) fn subtitle_style_overrides() -> String {
     let (scale, position, background) =
         (subtitle_scale_step(), subtitle_position_step(), subtitle_background_step());
-    if scale == 0 && position == 0 && background == 0 {
+    if scale == SUBTITLE_SCALE_FACTORY && position == 0 && background == 0 {
         return String::new();
     }
-    let font_size = [24u32, 18, 21, 30, 38][usize::from(scale)];
+    let font_size = SUBTITLE_FONT_SIZES[usize::from(scale)];
     let margin_v = [0u32, 20, 45, 70, 90][usize::from(position)];
+    // BorderStyle 4 is the box libass fills with BackColour. Style 3 fills it with the OUTLINE
+    // colour, so both steps drew the same opaque box. An ASS alpha counts transparency: 00 is solid.
     let (border_style, back_colour) = match background {
-        1 => (3, "&H80000000"),
-        2 => (3, "&HC0000000"),
+        1 => (4, "&H80000000"),
+        2 => (4, "&H00000000"),
         _ => (1, "&H00000000"),
     };
     format!("FontSize={font_size}\nMarginV={margin_v}\nBorderStyle={border_style}\nBackColour={back_colour}")
+}
+
+/// **The install's appearance switches** (2026-12-14, the Ajustes mockup): the UI text size
+/// (0 small, 1 normal, 2 large), the card-label mode (0 title and year, 1 title only, 2 hidden),
+/// whether the focused item's backdrop is blurred, and whether the bar shows the wall clock.
+/// Process-wide atomics beside the other preferences the draw path reads, restored at boot.
+static TEXT_SCALE: AtomicU8 = AtomicU8::new(1);
+static CARD_LABELS: AtomicU8 = AtomicU8::new(0);
+static BACKDROP_BLUR: AtomicU8 = AtomicU8::new(1);
+static SHOW_CLOCK: AtomicU8 = AtomicU8::new(1);
+/// **Whether the library shows its Colecciones tab** (owner, #545). Absence is on: the tab the
+/// library has always worn. A process copy beside the other preferences the bar reads while
+/// building its strip.
+static COLLECTIONS: AtomicU8 = AtomicU8::new(1);
+
+pub(crate) fn text_scale() -> u8 {
+    TEXT_SCALE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn restore_text_scale(step: u8) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the text-size preference (restore_text_scale)");
+    TEXT_SCALE.store(step.min(2), Ordering::Relaxed);
+    // #594: a change used to have no visible effect until the app restarted — every face size
+    // already drawn once stayed open at its old pixel size for the rest of the session. This bump
+    // is a single atomic store, safe from whatever thread a user's own click runs on; the actual
+    // close-and-reopen happens later, lazily, on the render thread (`text::flush_stale_faces`).
+    crate::text::bump_text_scale_generation();
+}
+
+pub(crate) fn set_text_scale(step: u8) -> bool {
+    let step = step.min(2);
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_text_scale(step)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_text_scale(step); }
+    saved
+}
+
+pub(crate) fn card_labels() -> u8 {
+    CARD_LABELS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn restore_card_labels(mode: u8) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the card-label preference (restore_card_labels)");
+    CARD_LABELS.store(mode.min(2), Ordering::Relaxed);
+}
+
+pub(crate) fn set_card_labels(mode: u8) -> bool {
+    let mode = mode.min(2);
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_card_labels(mode)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_card_labels(mode); }
+    saved
+}
+
+pub(crate) fn blurred_backdrop() -> bool {
+    BACKDROP_BLUR.load(Ordering::Relaxed) != 0
+}
+
+pub(crate) fn restore_backdrop_blur(on: bool) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the backdrop-blur preference (restore_backdrop_blur)");
+    BACKDROP_BLUR.store(on as u8, Ordering::Relaxed);
+}
+
+pub(crate) fn set_backdrop_blur(on: bool) -> bool {
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_backdrop_blur(on)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_backdrop_blur(on); }
+    saved
+}
+
+pub(crate) fn show_clock() -> bool {
+    SHOW_CLOCK.load(Ordering::Relaxed) != 0
+}
+
+pub(crate) fn restore_show_clock(on: bool) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the clock preference (restore_show_clock)");
+    SHOW_CLOCK.store(on as u8, Ordering::Relaxed);
+}
+
+pub(crate) fn set_show_clock(on: bool) -> bool {
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_show_clock(on)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_show_clock(on); }
+    saved
+}
+
+pub(crate) fn collections() -> bool {
+    COLLECTIONS.load(Ordering::Relaxed) != 0
+}
+
+pub(crate) fn restore_collections(on: bool) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the collections preference (restore_collections)");
+    COLLECTIONS.store(on as u8, Ordering::Relaxed);
+}
+
+
+/// **The install's look, persisted**: the background theme and the accent, applied to the live
+/// tables as soon as the write is durable (the settings mockup's Apariencia section).
+pub(crate) fn set_theme_index(index: u8) -> bool {
+    let index = index % crate::ui::theme::THEME_GROUNDS.len() as u8;
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_theme_index(index)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { crate::ui::theme::set_theme_index(index); }
+    saved
+}
+
+pub(crate) fn set_accent_index(index: u8) -> bool {
+    let index = index % crate::ui::theme::ACCENTS.len() as u8;
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_accent_index(index)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { crate::ui::theme::set_accent_index(index); }
+    saved
+}
+
+pub(crate) fn trailer_autoplay() -> bool {
+    crate::server::session::peek().trailer_autoplay()
+}
+
+pub(crate) fn set_trailer_autoplay(on: bool) -> bool {
+    crate::server::session::update_with_outcome(|s| Some(s.with_trailer_autoplay(on)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)))
 }
 
 /// What an episode ending does. A process-wide atomic beside [`LIP_SYNC_OFFSET_MS`] for the same
@@ -4684,6 +4872,29 @@ static UP_NEXT_POLICY: AtomicU8 = AtomicU8::new(0);
 /// Seconds before the end at which the Up Next card appears where the server marks no credits.
 static UP_NEXT_WINDOW_S: AtomicI64 =
     AtomicI64::new(crate::server::session::UP_NEXT_WINDOW_DEFAULT_S);
+
+/// Episodes that may start by themselves with nobody at the remote. 0 = never ask.
+static STILL_WATCHING: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn still_watching() -> u8 {
+    STILL_WATCHING.load(Ordering::Relaxed)
+}
+
+/// Restore the persisted step without writing it back, exactly as [`restore_up_next_policy`].
+pub(crate) fn restore_still_watching(episodes: u8) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the still-watching limit (restore_still_watching)");
+    STILL_WATCHING.store(episodes, Ordering::Relaxed);
+}
+
+/// Blocking persistence seam; Settings dispatches it on the storage worker.
+pub(crate) fn set_still_watching(episodes: u8) -> bool {
+    let saved = crate::server::session::update_with_outcome(|s| Some(s.with_still_watching(episodes)))
+        .is_some_and(|write| matches!(write.classify(),
+            crate::server::session::async_persistence::CompletionOutcome::Durable(_)));
+    if saved { restore_still_watching(episodes); }
+    saved
+}
 
 pub(crate) fn up_next_policy() -> crate::server::session::UpNextPolicy {
     match UP_NEXT_POLICY.load(Ordering::Relaxed) {
@@ -4696,6 +4907,15 @@ pub(crate) fn up_next_policy() -> crate::server::session::UpNextPolicy {
 /// Whether the countdown may arm: `Ask` leaves the card up and waits, `Off` never shows it.
 pub(crate) fn up_next_auto_advances() -> bool {
     matches!(up_next_policy(), crate::server::session::UpNextPolicy::Auto)
+}
+/// Does the end of the item `ps` plays start the next one by itself? Never while the sleep timer is
+/// set to the end of the video.
+pub(crate) fn goes_on_by_itself(ps: &PlaybackSession) -> bool {
+    up_next_auto_advances() && ps.sleep.choice() != super::SleepChoice::EndOfVideo
+}
+/// Would "End of current video" stop anything? Only where the end of this item starts another.
+pub(crate) fn sleep_at_end_offered(ps: &PlaybackSession) -> bool {
+    up_next(ps).is_some() && up_next_auto_advances()
 }
 /// Whether the card is offered at all. Reads the policy once so the draw, the hit map and the
 /// countdown cannot disagree within a frame.
@@ -4801,42 +5021,6 @@ pub(crate) fn set_up_next_window_s(seconds: i64) -> bool {
     saved
 }
 
-/// **Whether the Library leads with the section's Recently Added shelf** — opt-in, off by
-/// default (#297). A process-wide atomic beside the other preferences the Library reads while
-/// building its document: the filter runs per landing, and a lock in that path would be a lock in
-/// a screen's sync.
-static SHOW_RECENTLY_ADDED: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn show_recently_added() -> bool {
-    SHOW_RECENTLY_ADDED.load(Ordering::Relaxed)
-}
-
-/// Restore the persisted preference without writing it back, exactly as
-/// [`restore_up_next_policy`]. The `#[cfg(test)]` lock guard is that function's: the atomic is a
-/// process global read without a lock, so a test writing it mid another test's read flakes.
-pub(crate) fn restore_show_recently_added(on: bool) {
-    #[cfg(test)]
-    crate::testlock::assert_held("the recently-added preference (restore_show_recently_added)");
-    SHOW_RECENTLY_ADDED.store(on, Ordering::Relaxed);
-}
-
-/// **Whether the OLED idle screen may take the panel** — opt-in, off by default. A process copy
-/// for the same reason as the switch above: the frame loop reads it every frame and a session
-/// read there would be file I/O on the frame thread.
-static IDLE_SCREEN: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn idle_screen() -> bool {
-    IDLE_SCREEN.load(Ordering::Relaxed)
-}
-
-/// Restore the persisted preference without writing it back, exactly as
-/// [`restore_show_recently_added`].
-pub(crate) fn restore_idle_screen(on: bool) {
-    #[cfg(test)]
-    crate::testlock::assert_held("the idle-screen preference (restore_idle_screen)");
-    IDLE_SCREEN.store(on, Ordering::Relaxed);
-}
-
 /// **What each series was last watched with**, held as the process copy the resolve worker reads.
 ///
 /// A `Mutex<Vec<_>>` rather than a session read for the reason every preference here has a process
@@ -4885,6 +5069,68 @@ pub(crate) fn remember_series_tracks(entry: crate::server::session::SeriesTracks
         let _ = crate::server::session::update_with_outcome(|s| Some(s.with_series_tracks(entry)));
     });
     true
+}
+
+/// **The poster wall's view mode per library** — the process copy the Library screen reads while
+/// building its document. A `Mutex<Vec<_>>` for [`SERIES_TRACKS`]' reason: the read runs in a
+/// screen's sync (every frame), and `server::session::peek` would put session file I/O in that
+/// path. Restored once at boot, written through [`remember_library_view_mode`] on the frame thread.
+static LIBRARY_VIEW_MODES: Mutex<Vec<crate::server::session::LibraryViewModes>> = Mutex::new(Vec::new());
+
+/// The current profile's remembered view mode for one library (section key), if not the default.
+pub(crate) fn library_view_mode(key: i64) -> Option<u8> {
+    let user = crate::server::session::current_profile_key();
+    let table = LIBRARY_VIEW_MODES.lock().unwrap_or_else(|e| e.into_inner());
+    table.iter().find(|modes| modes.user == user).and_then(|modes| modes.get(key))
+}
+
+/// Restore the persisted table without writing it back, exactly as [`restore_series_tracks`].
+pub(crate) fn restore_library_view_modes(entries: &[crate::server::session::LibraryViewModes]) {
+    #[cfg(test)]
+    crate::testlock::assert_held("the library view-mode table (restore_library_view_modes)");
+    let mut table = LIBRARY_VIEW_MODES.lock().unwrap_or_else(|e| e.into_inner());
+    table.clear();
+    table.extend_from_slice(entries);
+}
+
+/// Record one library's view mode for the current profile. Called from the Library screen on the
+/// frame thread: publish the process copy here so the next sync sees it, and hand the durable
+/// write to the storage worker (session I/O never runs on the frame).
+pub(crate) fn remember_library_view_mode(key: i64, mode: u8) {
+    let user = crate::server::session::current_profile_key();
+    {
+        let mut table = LIBRARY_VIEW_MODES.lock().unwrap_or_else(|e| e.into_inner());
+        match table.iter_mut().find(|modes| modes.user == user) {
+            Some(slot) => slot.set(key, Some(mode)),
+            None => {
+                let mut fresh = crate::server::session::LibraryViewModes {
+                    user: user.clone(), ..Default::default()
+                };
+                fresh.set(key, Some(mode));
+                table.push(fresh);
+            }
+        }
+        table.retain(|modes| !modes.libs.is_empty());
+    }
+    crate::server::session::queue_update(move |current| {
+        let mut next = current.clone();
+        next.set_view_mode_for(&user, key, Some(mode));
+        Some(next)
+    });
+}
+
+/// **The search scope a Library page asks for** — `Some(kind)` when the magnifying glass is
+/// pressed over a library (search only that kind), `None` for the account-wide search. A process
+/// global beside the marker policy: the Library sets it in the same frame it emits the
+/// Search request, and the search store reads it when it spawns its first fetch.
+static SEARCH_SCOPE: Mutex<Option<crate::browse::SecKind>> = Mutex::new(None);
+
+pub(crate) fn set_search_scope(kind: Option<crate::browse::SecKind>) {
+    *SEARCH_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) = kind;
+}
+
+pub(crate) fn search_scope() -> Option<crate::browse::SecKind> {
+    *SEARCH_SCOPE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn set_default_quality(q: Quality) -> bool {
@@ -5555,6 +5801,7 @@ fn request_play_inner(
         s.play_verdict = None;
         s.jail_load_blocked = false;
         s.resolve_failed = false;
+        s.resolve_failure = None;
     } };
     // …and the outgoing item's track/marker/chapter store, for exactly the reason above: it stays
     // the PREVIOUS leaf's until this resolve lands. See `metadata::retire_playing_item`.
@@ -5632,7 +5879,9 @@ fn request_play_inner(
         // there is no worker, so nothing will ever land: releasing this is what keeps the screen
         // from wedging on a spinner that can never resolve
         PLAY_BUSY.store(false, Ordering::SeqCst);
-        { let s = &mut *ps; s.resolve_failed = true };
+        // No typed reason here: this is a worker that never ran at all (no client, a refused
+        // spawn), never a PlaybackInfo request that got as far as answering.
+        { let s = &mut *ps; { s.resolve_failed = true; s.resolve_failure = None; } };
         let mut resume = PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner());
         if resume.as_ref().is_some_and(|(owner, _)| *owner == gen) {
             *resume = None;
@@ -5933,6 +6182,10 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
         String::new()
     };
     let resolve_failed = plan.url.is_empty() && plan.verdict.is_none();
+    // `no_answer` is only ever `Some` on a plan already url-less and verdict-less by construction
+    // (`plan::resolve`'s transcode branch returns immediately on the PlaybackInfo failure, before
+    // either could be filled), so this never disagrees with `resolve_failed` above.
+    let resolve_failure = plan.no_answer;
     meta.run(crate::stores::metadata::MetadataCmd::InstallPlaying(
         plan.playing,
     ));
@@ -5976,6 +6229,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             (plan.vcodec, plan.acodec, plan.src_vcodec, plan.src_acodec)
         };
         let now_ms = s.now_ms;
+        let sleep = s.sleep;
         let preview = request.as_ref().is_some_and(|r| r.preview);
         *s = PlaybackSession {
             direct_play_mode: plan.direct_play_mode,
@@ -5990,6 +6244,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             // makes that true without a second clear anyone can forget.
             play_verdict: plan.verdict,
             resolve_failed,
+            resolve_failure,
             // The APPLIED enhancement (I9): `contract.audio` is what the server's decision accepted
             // (a refused ask was rebuilt with `NONE`), and `enhancement` grades it.
             cur_contract: plan.contract,
@@ -6012,6 +6267,9 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             // the 10 s progress reporter engine.rs is about to spawn) resolves its server from it.
             cur_rk: rk.to_string(),
             cur_sid: plan.sid,
+            // The chosen version's own id (#453): the id the server's URLs were built for, and the
+            // version whose stream list a later subtitle download changes.
+            cur_source: plan.part,
             // The carried track, as `build_stream` froze it from the fetched stream. `None` = the
             // plan names the server default, or its track list was never fetched.
             cur_audio: plan.audio,
@@ -6033,6 +6291,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             title,
             ctxline,
             up_next: plan.up_next,
+            sleep,
             // The frame tick is the MACHINE's, not the plan's: a landing replaces the session's
             // contents and must not rewind the stamp `Player::set_now` wrote this iteration.
             now_ms,
@@ -6076,6 +6335,12 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut crate::stores::metadata::Meta
             plan.sub_sid
         ));
         crate::player::request_subtitle(ord);
+        // The same track as a file, for the day this playback becomes a transcode.
+        if let Some(s) = meta.view().playing().and_then(|item| item.subs.iter().find(|s| s.id == plan.sub_sid)) {
+            if s.text_fetchable() {
+                crate::player::sidecar::select(cur_sid(ps), s.id, s.key.clone(), s.codec.clone(), true);
+            }
+        }
     }
     // A retry carried its subtitle offset through the reset (`reset_track_selection`); hold it to
     // the range of the subtitle that actually landed, so an advance never outlives its sidecar.
@@ -6111,6 +6376,17 @@ pub(crate) fn retranscode_for(ps: &mut PlaybackSession, expected: &WorkerTicket,
     jellyfin_retranscode_as(ps, expected, offset_secs)
 }
 
+/// The audio track to name in a re-cut. `None` when nothing was chosen (the unset id is 0).
+fn chosen_audio_index(ps: &PlaybackSession) -> Option<i32> {
+    crate::metadata::stream_index_of(cur_audio_sid(ps))
+}
+
+/// The `MediaSource` being played: the picked version's id, else the item's own.
+pub(crate) fn cur_media_source_id(ps: &PlaybackSession) -> String {
+    let part = ps.request.as_ref().map(|request| request.part.as_str()).unwrap_or_default();
+    crate::route::media_source_id_for(&cur_rk(ps), part).to_string()
+}
+
 /// Rebuild the current item under `contract` (issue #266: the whole encode shape, enhancement
 /// included). Publishes `cur_contract` and `cur_enhancement` only after server accepted it — the
 /// applied enhancement is never written at the selection (I9).
@@ -6127,25 +6403,27 @@ fn jellyfin_retranscode_as(
         return None;
     }
     let c = crate::jellyfin::client()?;
-    // The MediaSource id, derived exactly as `build_stream_jellyfin` does (`""` when the part IS
-    // the item id — a GUID item with no separate source).
+    // The MediaSource id. **An item whose only source is its own id still sends that id**: the
+    // server ignores `AudioStreamIndex`/`SubtitleStreamIndex` when `MediaSourceId` is absent, so
+    // the old `""`-when-`part == rk` rule silently dropped the track contract on every single-source
+    // film — the viewer picked a language and got the default (#469). Jellyfin's own clients send
+    // the id in exactly this case.
     let part = ps
         .request
         .as_ref()
         .map(|request| request.part.clone())
         .unwrap_or_default();
-    let msid = if part == rk { String::new() } else { part };
+    let msid = crate::route::media_source_id_for(&rk, &part).to_string();
     // The chosen track, by the stream INDEX the server selects on (`convert_stream` mirrors
     // Jellyfin's `Index` into `Stream.id`, and `cur_audio_sid` holds the user's pick).
-    let audio_index = cur_audio_sid(ps) as i32;
     let body = crate::jellyfin::profile::playback_info_body_for(
         cur_ceiling(ps),
         offset_secs.max(0).saturating_mul(10_000_000),
         &msid,
-        Some(audio_index),
-        None,
+        chosen_audio_index(ps),
+        None, // the client draws every subtitle itself (`player::sidecar`), so none is named
     );
-    let info = c.playback_info(&rk, &msid, &body)?;
+    let info = c.playback_info(&rk, &msid, &body).ok()?;
     if let Some(code) = info.error_code.as_deref() {
         crate::player::log(&format!("jellyfin retranscode: refused ({code})"));
         return None;
@@ -6205,7 +6483,8 @@ fn jellyfin_retranscode_as(
     // NEVER log the URL (it ends in `api_key=…`). The rk, the track and the offset are the whole
     // diagnostic value here.
     crate::player::log(&format!(
-        "retranscode rk={rk} audio={audio_index} offset={offset_secs} -> jellyfin transcode start"
+        "retranscode rk={rk} audio={:?} offset={offset_secs} -> jellyfin transcode start",
+        chosen_audio_index(ps)
     ));
     Some(url)
 }

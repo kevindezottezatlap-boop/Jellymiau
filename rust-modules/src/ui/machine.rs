@@ -111,6 +111,10 @@ pub enum Leave {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Chrome {
     TabBar,
+    /// **No bar, but the current time** — the reference's Detail and Series pages, which strip
+    /// the whole top bar and keep only the clock in its corner. The clock is the APP's (the bridge
+    /// reads `localtime_r`); a page never reads a wall clock of its own.
+    Clock,
     None,
 }
 

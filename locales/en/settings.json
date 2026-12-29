@@ -3,6 +3,22 @@
   "value": "Settings",
   "description": "Settings, account, onboarding or privacy UI: settings.title"
  },
+ "settings.rail.account": {
+  "value": "Account & server",
+  "description": "Settings section rail: the account (profiles) this television is signed in with."
+ },
+ "settings.rail.home": {
+  "value": "Home screen",
+  "description": "Settings section rail: what the Home screen leads with."
+ },
+ "settings.rail.playback": {
+  "value": "Playback",
+  "description": "Settings section rail: quality, direct play and the playback knobs."
+ },
+ "settings.rail.subtitles": {
+  "value": "Subtitles",
+  "description": "Settings section rail: the size, position and background of the subtitle tracks the app composes."
+ },
  "settings.libraries.section": {
   "value": "Libraries",
   "description": "Settings, account, onboarding or privacy UI: settings.libraries.section"
@@ -329,21 +345,13 @@
   "value": "Preferences",
   "description": "Settings, consent or sign-in UI: settings.preferences.section"
  },
- "settings.library.recently_added": {
-  "value": "Show recently added",
-  "description": "Settings, consent or sign-in UI: the switch that leads a library with its recently added shelf."
+ "settings.library.collections": {
+  "value": "Show collections",
+  "description": "Settings, consent or sign-in UI: the switch that shows the Collections tab in libraries."
  },
- "settings.library.recently_added.detail": {
-  "value": "Lead Movies and TV Shows with new arrivals.",
-  "description": "Settings, consent or sign-in UI: the show-recently-added switch's detail line."
- },
- "settings.playback.idle_screen": {
-  "value": "Screensaver",
-  "description": "Settings, consent or sign-in UI: the switch that lets the OLED idle screen appear when nothing is playing."
- },
- "settings.playback.idle_screen.detail": {
-  "value": "Dim clock when nothing plays.",
-  "description": "Settings, consent or sign-in UI: the screensaver row's detail line."
+ "settings.library.collections.detail": {
+  "value": "Shows the Collections tab in libraries.",
+  "description": "Settings, consent or sign-in UI: the show-collections switch's detail line."
  },
  "settings.playback.title": {
   "value": "Video & playback",
@@ -384,6 +392,22 @@
  "settings.playback.up_next_off": {
   "value": "Do not offer",
   "description": "Settings, consent or sign-in UI: settings.playback.up_next_off"
+ },
+ "settings.playback.still_watching": {
+  "value": "Still watching?",
+  "description": "Settings, Playback: title of the row that sets when the player asks whether anybody is still there."
+ },
+ "settings.playback.still_watching_off": {
+  "value": "Off",
+  "description": "Still watching? picker: never ask."
+ },
+ "settings.playback.still_watching_limit": {
+  "value": "{episodes} episodes or {minutes} min",
+  "description": "Still watching? picker: ask after this many episodes or minutes without input, whichever comes first. episodes is 2, 3, 5 or 8.",
+  "args": {
+   "episodes": "i64",
+   "minutes": "i64"
+  }
  },
  "settings.playback.up_next_window": {
   "value": "Up Next card timing",
@@ -943,6 +967,10 @@
   "value": "What to do when it ends.",
   "description": "Settings root: the next-episode row's detail line."
  },
+ "settings.playback.still_watching.detail": {
+  "value": "Asks before going on when nobody touches the remote.",
+  "description": "Settings root: the still-watching row's detail line."
+ },
  "settings.playback.up_next_window.detail": {
   "value": "How long before the card appears.",
   "description": "Settings root: the up-next-window row's detail line."
@@ -974,5 +1002,181 @@
  "settings.servers.change.detail": {
   "value": "The screens show the active server. Each one keeps its own sign-in.",
   "description": "Settings: the account dialog's line under its title."
+ },
+ "settings.servers.switch": {
+  "value": "Switch server or profile",
+  "description": "Account menu and Settings: the row that opens the one page listing every server and profile on this TV."
+ },
+ "settings.servers.manage": {
+  "value": "Profile and server",
+  "description": "Settings root: the single row that gathers profile switching and server management."
+ },
+ "settings.servers.switch.detail": {
+  "value": "Every server and profile on this TV",
+  "description": "Account menu: the line under the Switch server or profile row."
+ },
+ "settings.servers.switch_copy": {
+  "value": "Choose who is watching and on which server. Each server keeps its own profiles and sign-ins.",
+  "description": "Settings: the Switch server or profile page's subtitle."
+ },
+ "settings.servers.offline": {
+  "value": "Not connected",
+  "description": "Settings: the server/profile page's server line when the server is not reachable."
+ },
+ "settings.servers.quick_code": {
+  "value": "code",
+  "description": "Settings: the Quick Connect button's suffix before the pairing code."
+ },
+ "settings.servers.disconnect_question": {
+  "value": "Disconnect from this server?",
+  "description": "Settings: the confirmation alert's question before signing out of the current server."
+ },
+ "settings.servers.disconnect_body": {
+  "value": "This TV will forget its sign-in on this server. You can add it again from Switch server or profile.",
+  "description": "Settings: the confirmation alert's body before signing out of the current server."
+ },
+ "settings.rail.appearance": {
+  "value": "Appearance",
+  "description": "Settings section rail: the look of the interface."
+ },
+ "settings.appearance.title": {
+  "value": "Appearance",
+  "description": "Settings section: theme, accent, text size, card labels and switches."
+ },
+ "settings.appearance.theme": {
+  "value": "Theme",
+  "description": "The background theme picker's heading."
+ },
+ "settings.appearance.theme.jellyfin_dark": {
+  "value": "Jellyfin dark",
+  "description": "Theme card: Jellyfin's own grey."
+ },
+ "settings.appearance.theme.jellyfin_dark.detail": {
+  "value": "Jellyfin's #101010 grey",
+  "description": "Theme card description."
+ },
+ "settings.appearance.theme.black": {
+  "value": "Pure black",
+  "description": "Theme card: OLED black."
+ },
+ "settings.appearance.theme.black.detail": {
+  "value": "OLED black, no backlight",
+  "description": "Theme card description."
+ },
+ "settings.appearance.theme.tinted": {
+  "value": "Tinted",
+  "description": "Theme card: tinted with the accent."
+ },
+ "settings.appearance.theme.tinted.detail": {
+  "value": "Background tinted with the accent",
+  "description": "Theme card description."
+ },
+ "settings.appearance.theme.ambient": {
+  "value": "Ambient",
+  "description": "Theme card: takes the artwork's colour."
+ },
+ "settings.appearance.theme.ambient.detail": {
+  "value": "Takes the artwork's colour",
+  "description": "Theme card description."
+ },
+ "settings.appearance.accent": {
+  "value": "Accent colour",
+  "description": "The accent disc picker's heading."
+ },
+ "settings.appearance.accent.blue": {
+  "value": "Jellyfin blue",
+  "description": "Accent disc name."
+ },
+ "settings.appearance.accent.purple": {
+  "value": "Jellyfin purple",
+  "description": "Accent disc name."
+ },
+ "settings.appearance.accent.lime": {
+  "value": "Lime",
+  "description": "Accent disc name."
+ },
+ "settings.appearance.accent.pink": {
+  "value": "Pink",
+  "description": "Accent disc name."
+ },
+ "settings.appearance.accent.amber": {
+  "value": "Amber",
+  "description": "Accent disc name."
+ },
+ "settings.appearance.accent.red": {
+  "value": "Red",
+  "description": "Accent disc name."
+ },
+ "settings.appearance.text_size": {
+  "value": "Text size",
+  "description": "Segmented control label."
+ },
+ "settings.appearance.text_size.small": {
+  "value": "Small",
+  "description": "Text size option."
+ },
+ "settings.appearance.text_size.normal": {
+  "value": "Normal",
+  "description": "Text size option."
+ },
+ "settings.appearance.text_size.large": {
+  "value": "Large",
+  "description": "Text size option."
+ },
+ "settings.appearance.card_labels": {
+  "value": "Card labels",
+  "description": "Segmented control label."
+ },
+ "settings.appearance.card_labels.title_year": {
+  "value": "Title and year",
+  "description": "Card label option."
+ },
+ "settings.appearance.card_labels.title_only": {
+  "value": "Title only",
+  "description": "Card label option."
+ },
+ "settings.appearance.card_labels.hidden": {
+  "value": "Hidden",
+  "description": "Card label option."
+ },
+ "settings.appearance.trailer": {
+  "value": "Trailer autoplay",
+  "description": "Switch label."
+ },
+ "settings.appearance.trailer.detail": {
+  "value": "Plays the trailer on Detail after 3 s",
+  "description": "Switch description."
+ },
+ "settings.appearance.clock": {
+  "value": "Clock on screen",
+  "description": "Switch label."
+ },
+ "settings.appearance.clock.detail": {
+  "value": "Shows the time at the top right",
+  "description": "Switch description."
+ },
+ "settings.appearance.blur": {
+  "value": "Blurred backdrop",
+  "description": "Switch label."
+ },
+ "settings.appearance.blur.detail": {
+  "value": "Uses the focused item's artwork as the background",
+  "description": "Switch description."
+ },
+ "settings.rail.server": {
+  "value": "Server",
+  "description": "Settings section rail: the server this television is signed in with."
+ },
+ "settings.rail.about": {
+  "value": "About",
+  "description": "Settings section rail: application version."
+ },
+ "settings.about.version": {
+  "value": "Version",
+  "description": "About section: the app version."
+ },
+ "settings.about.app": {
+  "value": "Butaca",
+  "description": "About section: the application's name."
  }
 }

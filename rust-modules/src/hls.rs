@@ -220,12 +220,14 @@ impl Resource {
             if !(reference.starts_with("http://") || reference.starts_with("https://")) {
                 return Err(Error::InvalidUri("unsupported URI scheme"));
             }
-            let child_origin =
-                Origin::parse(reference).ok_or(Error::InvalidUri("malformed absolute URI"))?;
-            if child_origin != self.origin {
+            // `split`, not `parse`: a media URL names a resource, and its own path (the server's
+            // subpath prefix included) is returned separately. Comparing with `same_server`
+            // ignores the prefix the playing origin may carry, which the resource's path already
+            // spells out.
+            let (child_origin, path) = origin::split(reference);
+            if !child_origin.same_server(&self.origin) {
                 return Err(Error::CrossOrigin);
             }
-            let (_, path) = origin::split(reference);
             return Resource::new(child_origin, if path.is_empty() { "/" } else { path });
         }
 
@@ -317,6 +319,36 @@ impl MediaPlaylist {
             }
         }
         Ok(self.segments.len())
+    }
+
+    /// The segment a play request must START at to cover `offset_ns`, and where that segment
+    /// begins on this playlist's own timeline.
+    ///
+    /// HLS cannot start in the middle of a segment: the encoder is asked for a segment boundary.
+    /// Jellyfin 12.4.0 (measured against a live server) honours that and nothing else — a
+    /// `PlaybackInfo` carrying `StartTimeTicks` comes back as a URL without it, and the encode
+    /// still starts at zero. So a seek lands at the boundary at or BEFORE the target, never past
+    /// it, and the caller reports the boundary time rather than the requested one.
+    pub(crate) fn segment_at(&self, offset_ns: i64) -> Result<(usize, i64), Error> {
+        let target = u128::try_from(offset_ns.max(0)).map_err(|_| Error::DurationOverflow)?;
+        let mut elapsed: u128 = 0;
+        let mut last_start: u128 = 0;
+        for (index, segment) in self.segments.iter().enumerate() {
+            let end = elapsed
+                .checked_add(segment.duration.as_nanos())
+                .ok_or(Error::DurationOverflow)?;
+            if end > target {
+                return Ok((index, i64::try_from(elapsed).unwrap_or(i64::MAX)));
+            }
+            last_start = elapsed;
+            elapsed = end;
+        }
+        // A target at or past the end: the last segment is the only honest answer. An index one
+        // past it would wait for media this playlist is never going to add.
+        Ok((
+            self.segments.len().saturating_sub(1),
+            i64::try_from(last_start).unwrap_or(i64::MAX),
+        ))
     }
 }
 
@@ -482,6 +514,7 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
     let mut version = None;
     let mut independent_segments = false;
     let mut pending_bandwidth = None;
+    let mut pending_image_uri = false;
     let mut variant = None;
 
     for (line_no, line) in lines.into_iter().skip(1) {
@@ -502,6 +535,15 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
                     "variant URI must immediately follow EXT-X-STREAM-INF",
                 );
             }
+            // **Jellyfin's trickplay image playlists.** When the item has trickplay data the
+            // server appends `#EXT-X-IMAGE-STREAM-INF` lines, each followed by the URI of its
+            // image playlist, to the master (issue #537). They describe thumbnails, not a
+            // variant: the tag and its URI are skipped, and the variant beside them still plays.
+            if line.starts_with("#EXT-X-IMAGE-STREAM-INF") {
+                pending_image_uri = true;
+                continue;
+            }
+            pending_image_uri = false;
             if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
                 if variant.is_some() {
                     return Err(Error::MultipleVariants);
@@ -532,6 +574,10 @@ pub(crate) fn parse_master(source: &Resource, text: &str) -> Result<MasterPlayli
             continue;
         }
 
+        if pending_image_uri {
+            pending_image_uri = false;
+            continue;
+        }
         let bandwidth = pending_bandwidth.take().ok_or(Error::Malformed {
             line: line_no,
             reason: "URI has no EXT-X-STREAM-INF",
@@ -1099,6 +1145,30 @@ mod tests {
     }
 
     #[test]
+    fn jellyfin_trickplay_image_streams_are_skipped_and_the_variant_still_parses() {
+        let start = source("/videos/abc/master.m3u8?DeviceId=dev&api_key=secret");
+        let parsed = parse_master(
+            &start,
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.640028,mp4a.40.2\"\nmain.m3u8?DeviceId=dev&PlaySessionId=1\n#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=52000,RESOLUTION=320x180,CODECS=\"jpeg\",VIDEO-RANGE=SDR\ntrickplay/0.m3u8?DeviceId=dev\n#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=104000,RESOLUTION=640x360,CODECS=\"jpeg\"\ntrickplay/1.m3u8\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.version, Some(3));
+        assert_eq!(parsed.variant.bandwidth, 2_000_000);
+        assert_eq!(
+            parsed.variant.resource.path,
+            "/videos/abc/main.m3u8?DeviceId=dev&PlaySessionId=1"
+        );
+
+        // A trailing image tag whose URI never came does not fail the playlist.
+        let without_uri = parse_master(
+            &start,
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8\n#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=52000\n",
+        )
+        .unwrap();
+        assert_eq!(without_uri.variant.resource.path, "/videos/abc/main.m3u8");
+    }
+
+    #[test]
     fn media_sequence_relative_segments_program_time_and_endlist_are_preserved() {
         let child = source("/session/example/base/index.m3u8");
         let parsed = parse_media(
@@ -1429,6 +1499,26 @@ mod tests {
         assert_eq!(negative.preferred_start_index(), Ok(2));
         negative.start_offset_micros = Some(6_000_000);
         assert_eq!(negative.preferred_start_index(), Ok(3));
+    }
+
+    #[test]
+    fn a_seek_lands_on_the_segment_that_covers_it_and_never_past_the_end() {
+        let base = source("/session/index.m3u8");
+        let parsed = parse_media(
+            &base,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\n00000.ts\n#EXTINF:2,\n00001.ts\n#EXTINF:2,\n00002.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        // Inside a segment: that segment, and the boundary is its start, not the request.
+        assert_eq!(parsed.segment_at(0), Ok((0, 0)));
+        assert_eq!(parsed.segment_at(1_999_000_000), Ok((0, 0)));
+        assert_eq!(parsed.segment_at(2_000_000_000), Ok((1, 2_000_000_000)));
+        assert_eq!(parsed.segment_at(5_900_000_000), Ok((2, 4_000_000_000)));
+        // At or past the end: the last segment, never an index that cannot be served.
+        assert_eq!(parsed.segment_at(6_000_000_000), Ok((2, 4_000_000_000)));
+        assert_eq!(parsed.segment_at(i64::MAX), Ok((2, 4_000_000_000)));
+        // A negative offset is the head of the stream, not a refused seek.
+        assert_eq!(parsed.segment_at(-5_000_000_000), Ok((0, 0)));
     }
 
     #[test]

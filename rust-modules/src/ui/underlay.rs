@@ -89,7 +89,7 @@ const RADIUS: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Grade {
     /// A page GROUND: the source is artwork, so it is held under `GROUND_LUMA` and leaned from
-    /// `theme::SURFACE_APP` toward that colour by [`AmbientWash::GROUND_W`] — the legibility
+    /// `theme::surface_app()` toward that colour by [`AmbientWash::GROUND_W`] — the legibility
     /// contract `widgets_ambient_ground_tests.rs` grades, inherited whole rather than restated.
     Ground,
     /// IDENTITY. A dim is drawn OVER the page it sampled, not in place of it, so capping and
@@ -104,7 +104,7 @@ pub(crate) enum Grade {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Role {
     /// The OPAQUE ground of a page: it replaces what is under it, and a fade below 1 mixes toward
-    /// `theme::SURFACE_APP` rather than toward transparency, exactly as `Painter::ambient` reads a
+    /// `theme::surface_app()` rather than toward transparency, exactly as `Painter::ambient` reads a
     /// cascade below 1.
     Ground,
     /// A scrim that carries the page's own light. `weight` is how much of the field survives the
@@ -185,7 +185,7 @@ pub(crate) enum FrameLatch {
 /// field, how bright) is gradeable without a context.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum PanelDraw {
-    /// Nothing latched: the flat panel sheet (`theme::PANEL_TOP`/`PANEL_BOT`), never a blank.
+    /// Nothing latched: the flat panel sheet (`theme::panel_top()`/`PANEL_BOT`), never a blank.
     Flat,
     /// The field's window `uv` — `(x, y, w, h)` of the panel over the screen size — multiplied by
     /// the opaque `tint`.
@@ -332,7 +332,7 @@ impl UnderlayField {
                 if !self.latched || self.tex == 0 {
                     // Nothing sampled yet: the app's own flat ground, which is what the page would
                     // have been anyway (`gfx::frame_clear` lays down the same colour).
-                    p.rect(r, 0.0, theme::SURFACE_APP, theme::SURFACE_APP, 0.0);
+                    p.rect(r, 0.0, theme::surface_app(), theme::surface_app(), 0.0);
                     return;
                 }
                 p.field_ground(r, self.tex, alpha);

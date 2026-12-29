@@ -44,6 +44,7 @@ fn nested_draw_preserves_navigation_at_rest_and_through_push_and_pop() {
 
     let navigation = NavPresentation {
         page_alpha: 0.21, chrome_alpha: 0.37, view_tab: Some(2), blur_amount: 0.63, page_scroll: 0.0,
+        surface_open: false,
     };
     let cases: &[(&str, f32, f32, bool, &[u32])] = &[
         ("rest after pop", 0.0, 0.0, false, &[2]),
@@ -144,21 +145,24 @@ fn every_settings_row_carries_a_detail_that_fits_its_cell() {
     use crate::fontcov::advances::{ShippedMeasure, HEADROOM};
     let _g = crate::testlock::serial();
     let _sess = scratch_session("root-detail-widths");
-    let page = RootPage::new(EntryId(0));
+    let mut page = RootPage::new(EntryId(0));
     let mut checked = 0;
-    for sec in &page.table.sections {
-        for row in &sec.rows {
-            assert!(
-                !row.detail.is_empty(),
-                "{:?} has no second line, so its card is shorter than its band",
-                row.label
-            );
-            checked += 1;
+    for group in Group::ALL {
+        page.show_section(group);
+        for sec in &page.table.sections {
+            for row in &sec.rows {
+                assert!(
+                    !row.detail.is_empty(),
+                    "{:?} has no second line, so its card is shorter than its band",
+                    row.label
+                );
+                checked += 1;
+            }
         }
+        let over = page
+            .table
+            .elided_rows(RootPage::rows_frame().w, &ShippedMeasure, HEADROOM);
+        assert!(over.is_empty(), "rows the television would elide:\n  {}", over.join("\n  "));
     }
-    assert!(checked >= 14, "expected the whole row set, got {checked}");
-    let over = page
-        .table
-        .elided_rows(RootPage::layout().content.w, &ShippedMeasure, HEADROOM);
-    assert!(over.is_empty(), "rows the television would elide:\n  {}", over.join("\n  "));
+    assert!(checked >= 12, "expected the whole row set, got {checked}");
 }

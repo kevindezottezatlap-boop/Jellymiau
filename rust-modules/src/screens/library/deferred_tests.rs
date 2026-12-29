@@ -186,15 +186,15 @@ fn newest_section_replaces_old_grid_work_and_commits_only_the_last_section() {
     let _guard = crate::testlock::serial();
     let mut fixture = Fixture::new();
     let mut page = fixture.screen();
-    let original = page.toolbar_chip(FILTER, &fixture.cx()).value;
+    let original = page.toolbar_chip(GENRES, &fixture.cx()).value;
     fixture.step(
         &mut page,
         ScreenEvent::App(AppMsg::LibraryEdit {
             target: fixture.address(0),
-            edit: QueryEdit::Unwatched(true),
+            edit: QueryEdit::Genre(Some("g1".into())),
         }),
     );
-    assert_ne!(page.toolbar_chip(FILTER, &fixture.cx()).value, original);
+    assert_ne!(page.toolbar_chip(GENRES, &fixture.cx()).value, original);
     fixture.step(
         &mut page,
         ScreenEvent::App(AppMsg::LibrarySelect(fixture.address(2))),
@@ -203,7 +203,7 @@ fn newest_section_replaces_old_grid_work_and_commits_only_the_last_section() {
         page.pending.grid().is_none(),
         "the outgoing section's grid request must be discarded"
     );
-    assert_eq!(page.toolbar_chip(FILTER, &fixture.cx()).value, original);
+    assert_eq!(page.toolbar_chip(GENRES, &fixture.cx()).value, original);
     fixture.step(
         &mut page,
         ScreenEvent::App(AppMsg::LibrarySelect(fixture.address(1))),
@@ -312,7 +312,7 @@ fn foreign_grid_targets_neither_relabel_chips_nor_mutate_the_current_query() {
     let mut fixture = Fixture::new();
     for index in [1, 2] {
         let mut page = fixture.screen();
-        let before = page.toolbar_chip(FILTER, &fixture.cx()).value;
+        let before = page.toolbar_chip(GENRES, &fixture.cx()).value;
         let query = fixture.listing.view().id().unwrap().query;
         fixture.step(
             &mut page,
@@ -321,7 +321,7 @@ fn foreign_grid_targets_neither_relabel_chips_nor_mutate_the_current_query() {
                 edit: QueryEdit::Unwatched(true),
             }),
         );
-        assert_eq!(page.toolbar_chip(FILTER, &fixture.cx()).value, before);
+        assert_eq!(page.toolbar_chip(GENRES, &fixture.cx()).value, before);
         assert_eq!(fixture.flush(&mut page), vec![false]);
         assert!(!fixture.listing.view().unwatched());
         assert_eq!(fixture.listing.view().id().unwrap().query, query);

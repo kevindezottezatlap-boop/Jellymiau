@@ -183,7 +183,7 @@ fn foreign_table_replacement_during_grid_query_mounts_incoming_engine_focus_and_
             outgoing.frame(&mut page, &mut engine, n);
         }
         let old_grid = page.pair.groups_config().detail;
-        let deep = page.key(page.pair.detail.elem_at(9 * COLS + 3).unwrap());
+        let deep = page.key(page.pair.detail.elem_at(9 * GRID_COLS + 3).unwrap());
         outgoing.deliver(
             &mut page,
             &mut engine,
@@ -302,9 +302,9 @@ fn foreign_table_replacement_during_grid_query_mounts_incoming_engine_focus_and_
         for n in 163..240 {
             incoming.frame(&mut page, &mut engine, n);
         }
-        incoming.down(&mut page, &mut engine); // selected library -> toolbar
+        incoming.down(&mut page, &mut engine); // selected library -> the control row
         assert_eq!(engine.current_group(OWNER), Some(page.toolbar_group()));
-        incoming.down(&mut page, &mut engine); // toolbar -> the incoming grid's first row, under the chip
+        incoming.down(&mut page, &mut engine); // the row -> the incoming grid's first row, under the chip
         let (row, col) = page.grid_position(engine.current(OWNER)).expect("DOWN lands in the grid");
         assert_eq!(row, 0);
         let key = engine.current(OWNER).unwrap();

@@ -91,6 +91,9 @@ pub(crate) enum Action {
     /// reset, so playing the item again picks up where it left off (each backend names its own
     /// call; `viewstate` performs the write for the item's server).
     RemoveFromDeck(String),
+    /// add this leaf to one of the account's playlists — a destination: the loop opens the
+    /// playlists page in "add" mode, which picks the list and performs the write.
+    AddToPlaylist(String),
 }
 
 impl Action {
@@ -119,7 +122,8 @@ impl Action {
             | Action::MarkWatched(rk)
             | Action::MarkUnwatched(rk)
             | Action::PlayFromStart(rk)
-            | Action::RemoveFromDeck(rk) => rk,
+            | Action::RemoveFromDeck(rk)
+            | Action::AddToPlaylist(rk) => rk,
             Action::PlayTrailer { rk, .. } => rk,
             Action::None => "",
         }
@@ -135,6 +139,7 @@ impl Action {
             Action::PlayFromStart(_) => 5,
             Action::RemoveFromDeck(_) => 6,
             Action::PlayTrailer { .. } => 7,
+            Action::AddToPlaylist(_) => 8,
         };
         c.u32(tag).str(self.rk());
         if let Action::GoToShow(_, season) = self {
@@ -281,8 +286,28 @@ fn build_with(
         sec = sec.row(Row::new(crate::i18n::msg::browse_menu_remove_deck()).licon(Icon::Close).destructive(true));
         acts.push(Some(Action::RemoveFromDeck(m.rk.clone())));
     }
+    // ---- and, for a LEAF, the destination that joins a playlist ----
+    // A movie or episode can be a playlist member; a show, season or collection cannot. Gated on
+    // the installed Jellyfin client: playlists are the Jellyfin server's, and without it the row
+    // would open a selector that cannot add.
+    if leaf {
+        sec = add_to_playlist(sec, &mut acts, &m.rk);
+    }
     debug_assert_eq!(acts.len(), sec.rows.len(), "{ACTS_PARALLEL}");
     (sec, acts)
+}
+
+/// The "Añadir a playlist" row (with its leading separator), appended when a Jellyfin client is
+/// up. A leaf item can join a playlist; the row is absent otherwise, so a menu never opens on a
+/// row whose destination cannot perform.
+fn add_to_playlist(sec: Section, acts: &mut Vec<Option<Action>>, rk: &str) -> Section {
+    if crate::jellyfin::client().is_none() {
+        return sec;
+    }
+    acts.push(None);
+    acts.push(Some(Action::AddToPlaylist(rk.to_string())));
+    sec.row(Row::separator())
+        .row(Row::new(crate::i18n::msg::browse_menu_add_to_playlist()).licon(Icon::Collection))
 }
 
 /// The state group every menu ends with: the watch-state row (or ROWS), then (for a leaf) Play from
@@ -365,6 +390,8 @@ fn state_rows(
 fn build_episode(rk: &str, mark: PosterMark) -> (Section, Vec<Option<Action>>) {
     let mut acts: Vec<Option<Action>> = Vec::new();
     let sec = state_rows(Section::new(""), &mut acts, rk, mark, true, None, "");
+    // An episode is a leaf: it can join a playlist too.
+    let sec = add_to_playlist(sec, &mut acts, rk);
     debug_assert_eq!(acts.len(), sec.rows.len(), "{ACTS_PARALLEL}");
     (sec, acts)
 }
@@ -1348,7 +1375,7 @@ mod tests {
             fn line_h(&self, size: i32) -> f32 { size as f32 * 1.2 }
         }
         let measure = MenuMeasure;
-        for preference in [Preference::En, Preference::Es, Preference::Be] {
+        for &preference in Preference::ALL {
             let locale = LocaleContext::resolve(preference, None, None, None, None);
             let mut table = TableView::new();
             table.compact = true;

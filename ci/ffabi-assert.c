@@ -109,6 +109,18 @@ SAME64(offsetof(AVFrame, format), 116, "OFF_FRAME_FORMAT != 80 [host]");
    the reason the FFmpeg 9 bump did not ship a wrong PTS: it fired here, on a desk. */
 SAME32(offsetof(AVFrame, pts), 96, "OFF_FRAME_PTS != 96 (ARM EABI int64 alignment)");
 SAME64(offsetof(AVFrame, pts), 136, "OFF_FRAME_PTS != 96 (ARM EABI int64 alignment) [host]");
+/* The audio half of AVFrame, read by ff_audio_convert.rs: the decoded frame's sample count and the
+   rate it reports. Both sit BEFORE the first 8-aligned member, so the ARM EABI pad that moves
+   `pts` does not move them and one pair of numbers is right on both widths of this FFmpeg. */
+SAME32(offsetof(AVFrame, nb_samples), 76, "OFF_FRAME_NB_SAMPLES != 76");
+SAME64(offsetof(AVFrame, nb_samples), 112, "OFF_FRAME_NB_SAMPLES != 76 [host]");
+SAME32(offsetof(AVFrame, sample_rate), 132, "OFF_FRAME_SAMPLE_RATE != 132");
+SAME64(offsetof(AVFrame, sample_rate), 180, "OFF_FRAME_SAMPLE_RATE != 132 [host]");
+/* The encoder's frame names its output layout. The struct is 8-aligned (a u64 union member), so
+   ARM EABI adds the pad that the x86-32 layout does not have — derived by compiling this struct
+   for armv7a with clang, which is the same way the pts constant above was proved. */
+SAME32(offsetof(AVFrame, ch_layout), 256, "OFF_FRAME_CH_LAYOUT != 256");
+SAME64(offsetof(AVFrame, ch_layout), 384, "OFF_FRAME_CH_LAYOUT != 256 [host]");
 
 /* --- AVPacket: modelled field-by-field in ff.rs. Never allocated by us (av_packet_alloc does),
        but a short model would be a silent overread. sizeof went 72 -> 80 at FFmpeg 5.0:

@@ -232,7 +232,7 @@ impl TimingCapsule {
         self.offset_ms >= self.hi
     }
 
-    /// Paint the capsule, its bottom edge fixed at `bottom_y` (`player_hud::CAPSULE_BOTTOM_Y`) —
+    /// Paint the capsule, its bottom edge fixed at `bottom_y` (`player_hud::capsule_bottom_y`) —
     /// never the live caption's own baseline, which would make the capsule jump as a cue's line
     /// count changes. `appear` is the container's own appear fraction (`DrawFrame::page_alpha`),
     /// the same value every other player panel fades on.
@@ -245,7 +245,7 @@ impl TimingCapsule {
         let w = CHEVRON_SZ * 2.0 + CAPSULE_GAP * 2.0 + CAPSULE_TEXT_W + CAPSULE_PAD_X * 2.0;
         let cx = crate::ui::consts::SCR_W * 0.5 + self.shake.pos;
         let r = Rect::new(cx - w * 0.5, bottom_y - CAPSULE_H, w, CAPSULE_H);
-        p.rect(r, CAPSULE_H * 0.5, theme::PANEL_TOP, theme::PANEL_BOT, 0.0);
+        p.rect(r, CAPSULE_H * 0.5, theme::panel_top(), theme::panel_bot(), 0.0);
         let left_ink = if self.at_lo() { theme::INK_DISABLED } else { theme::TEXT_PRIMARY };
         let right_ink = if self.at_hi() { theme::INK_DISABLED } else { theme::TEXT_PRIMARY };
         icons::draw(
@@ -403,8 +403,8 @@ mod tests {
         use crate::i18n::{LocaleContext, Preference};
         use crate::ui::machine::Measure;
         let mut out = Vec::new();
-        for (language, region) in [(Preference::En, "en-US"), (Preference::Es, "es-ES"), (Preference::Be, "be-BY")] {
-            let locale = LocaleContext::resolve(language, None, Some(region), None, None);
+        for &language in Preference::ALL {
+            let locale = LocaleContext::resolve(language, None, None, None, None);
             for ms in [-30_000, 30_000, 0] {
                 let t = text_in(ms, &locale);
                 let w = ShippedMeasure.width_str(&t, theme::size::TITLE, true);

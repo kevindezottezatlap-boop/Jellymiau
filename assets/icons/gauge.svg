@@ -1,0 +1,16 @@
+<!-- A speedometer GAUGE — the picture-quality disc (the player transport's third control), which
+     opens the quality ladder (Auto / Original / 1080p …). It replaces `more.svg`'s horizontal
+     ellipsis, which said "overflow options"; the popover that disc opens is now the QUALITY ladder
+     (Options lost its only ordinary row in #494), so the glyph states what the press is FOR: a
+     level read on a meter.
+
+     Taken from Lucide's `gauge` (ISC): a 270° stroked arc opening at the bottom and a needle
+     pointing up-right. Both are subpaths of ONE path, so the rasterizer winding-unions them and no
+     seam can form; the needle ends ~5.7 units inside the 10-unit arc, so the two subpaths never
+     meet and no alpha-composite crease exists to draw. The stroke carries the same 2.4 weight the
+     Cc/Audio/Note stroked family uses, so the disc reads as one of that row.
+
+     Geometry: arc centre (12, 14), radius 10, from (3.34, 19) to (20.66, 19) sweeping the top
+     270° (large-arc, clockwise in SVG's y-down), the gap opening at the bottom; needle from the
+     centre to (16, 10), i.e. up-right at ~45°, inside the arc by design. -->
+<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4M3.34 19a10 10 0 1 1 17.32 0"/></svg>

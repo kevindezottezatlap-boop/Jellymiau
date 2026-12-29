@@ -19,7 +19,7 @@ use crate::ui::{Rect, Spring};
 
 use super::identity::KeyRegistry;
 use super::layout::{
-    GridBand, Layout, CONTENT_TOP, GRID_RIGHT, MAX_GRID_BANDS,
+    GridBand, Layout, ViewMode, CONTENT_TOP, GRID_RIGHT, MAX_GRID_BANDS,
 };
 use crate::ui::poster_grid::GridBands;
 
@@ -44,6 +44,36 @@ pub(super) fn grid_label(item: &crate::catalog::CatalogMovie) -> card_row::TileL
             &crate::ui::fmt::pretty_date(&item.aired, item.year as i64)) };
     }
     card_row::poster_label(item)
+}
+
+/// The List view's cover width: a small 2:3 poster at the row's full height (`LIST_ROW_H`).
+const LIST_COVER_W: f32 = 64.0;
+
+/// One List-view row: a small cover on the left and the title beside it, with a quiet plate and a
+/// ringed cover when focused. The row's own geometry (full band width, [`Layout::LIST_ROW_H`]) comes
+/// from `rect`; the text is the item's title, the same fact a poster's caption names.
+fn draw_list_row(
+    p: crate::ui::Painter,
+    item: &crate::catalog::CatalogMovie,
+    rect: Rect,
+    focused: bool,
+    measure: &dyn crate::ui::machine::Measure,
+) {
+    let cover = Rect::new(rect.x, rect.y, LIST_COVER_W, rect.h);
+    if focused {
+        p.rrect(rect.inset(-10.0), 14.0, 14.0, crate::ui::theme::CONTROL_IDLE_FILL);
+    }
+    crate::ui::widgets::card(p, cover, Art::Poster(Some(item)), 8.0, focused, 1.0,
+        if focused { 1.0 } else { 0.0 });
+    let ink = if focused { crate::ui::theme::TEXT_PRIMARY } else { crate::ui::theme::TEXT_SECONDARY };
+    let room = rect.w - LIST_COVER_W - 20.0;
+    let title = crate::text::elide_by(&item.title, room, false, |t|
+        measure.width_str(t, crate::ui::theme::size::LABEL, false));
+    if let Ok(title) = std::ffi::CString::new(title) {
+        crate::ui::label::Label::new(title.as_ptr(), crate::ui::theme::size::LABEL, ink)
+            .v(crate::ui::label::VAlign::Middle)
+            .draw(p, Rect::new(rect.x + LIST_COVER_W + 20.0, rect.y, room, rect.h));
+    }
 }
 
 #[derive(Default)]
@@ -447,14 +477,25 @@ impl GridPart {
         if !card_row::paint_visible(p, rect, scale, true) {
             return;
         }
-        let label = grid_label(item).revealed(card_row::band_reveal(
-            self.layout.row_expansion(index / self.layout.cols())));
+        if self.layout.view_mode == ViewMode::List && !self.layout.is_episodes() {
+            draw_list_row(p, item, rect, true, f.measure);
+            return;
+        }
+        let shown = self.layout.is_episodes() || self.layout.view_mode.captions();
+        let label = grid_label(item).revealed(if shown {
+            card_row::band_reveal(self.layout.row_expansion(index / self.layout.cols()))
+        } else {
+            0.0
+        });
         let resume = if item.kind == 3 { None } else { item.resume_frac() };
         // ONE scale for the rect and the treatment: the shadow and sheen ramp in with the pop and
         // let go under the press, as a shelf's do (`RowMotion::scale` × `f.press.scale`)
         card_row::draw_focused(p, grid_art(item), rect, scale, &style, resume, &label, f.measure);
         if item.kind == 3 {
             crate::ui::widgets::still_overlay(p, item, rect, style.tile_radius(rect, scale), false, f.measure);
+        }
+        if item.kind == 3 && crate::ui::widgets::poster_mark(item) == crate::ui::widgets::PosterMark::Watched {
+            crate::ui::widgets::draw_watched_disc(p, rect, scale);
         }
     }
 }
@@ -571,6 +612,18 @@ impl<H: LibraryLike> Part<H> for GridPart {
         let (lo, hi) = self.visible_window();
         let p = f.painter.alpha(f.page_alpha);
         let style = self.layout.style();
+        if self.layout.view_mode == ViewMode::List && !self.layout.is_episodes() {
+            for index in lo..hi {
+                let Some(item) = view.item(index) else { continue };
+                if focus.is_some_and(|key| key.elem == self.elems[index]) { continue; }
+                let rect = self.rect_at(index, false, 1.0);
+                if !card_row::paint_visible(p, rect, 1.0, false) { continue; }
+                draw_list_row(p, item, rect, false, f.measure);
+            }
+            self.draw_focused(f, focus);
+            self.record_stops(f);
+            return;
+        }
         for index in lo..hi {
             let Some(item) = view.item(index) else { continue };
             let selected = focus.is_some_and(|key| key.elem == self.elems[index]);
@@ -587,11 +640,19 @@ impl<H: LibraryLike> Part<H> for GridPart {
             // row's, not the cell's. `band_reveal` is 0 for every row without focus, so an unfocused
             // row draws no caption into a band that has not opened.
             card_row::draw_tile(p, grid_art(item), rect, scale, &style, resume);
-            let label = grid_label(item)
-                .revealed(card_row::band_reveal(self.layout.row_expansion(index / self.layout.cols())));
-            card_row::draw_tile_caption(p, rect, scale, &style, &label, f.measure);
+            if self.layout.is_episodes() || self.layout.view_mode.captions() {
+                let label = grid_label(item)
+                    .revealed(card_row::band_reveal(self.layout.row_expansion(index / self.layout.cols())));
+                card_row::draw_tile_caption(p, rect, scale, &style, &label, f.measure);
+            }
             if item.kind == 3 {
                 crate::ui::widgets::still_overlay(p, item, rect, style.tile_radius(rect, scale), false, f.measure);
+            }
+            // **The reference's watched disc**, on an episode's still: `widgets::card` draws it on
+            // every poster itself. `poster_mark` is the app's one answer to "is this finished" (a show three
+            // episodes in is NOT), so the disc cannot disagree with the item menu.
+            if item.kind == 3 && crate::ui::widgets::poster_mark(item) == crate::ui::widgets::PosterMark::Watched {
+                crate::ui::widgets::draw_watched_disc(p, rect, scale);
             }
         }
         self.draw_focused(f, focus);
@@ -603,7 +664,6 @@ impl<H: LibraryLike> Part<H> for GridPart {
 mod pop_tests {
     use super::*;
     use crate::ui::card_row::RowStyle;
-    use crate::ui::consts::{CARD_H, CARD_W};
     use crate::ui::machine::{EntryId, GroupId};
 
     #[test]
@@ -635,14 +695,17 @@ mod pop_tests {
     fn a_newly_focused_grid_tile_grows_over_frames_and_the_old_one_lets_go() {
         let mut g = GridPart::new(EntryId(7), GroupId(3));
         g.elems = (1..=12).collect();
-        let full = CARD_W * RowStyle::HOME.focus_scale;
+        // The REST width is this grid's own card — the six-column lattice sized from the band —
+        // never the shared poster constant.
+        let rest = g.layout.card_w();
+        let full = rest * RowStyle::HOME.focus_scale;
         let dt = 1.0 / 60.0;
         g.pop_from_rest(3);
         g.tick(Some(3), dt);
         let first = g.rect_at(3, true, 1.0).w;
         assert!(
-            first > CARD_W + 0.1 && first < full - 0.1,
-            "one frame in, the tile is between rest and full scale: {first} (rest {CARD_W}, full {full})"
+            first > rest + 0.1 && first < full - 0.1,
+            "one frame in, the tile is between rest and full scale: {first} (rest {rest}, full {full})"
         );
         for _ in 0..120 { g.tick(Some(3), dt); }
         assert!((g.rect_at(3, true, 1.0).w - full).abs() < 0.5, "…and settles at full scale");
@@ -650,10 +713,10 @@ mod pop_tests {
         g.tick(Some(4), dt);
         let old = g.rect_at(3, false, 1.0).w;
         let new = g.rect_at(4, true, 1.0).w;
-        assert!(old > CARD_W + 0.1 && old < full - 0.1, "the old tile lets go rather than snapping: {old}");
-        assert!(new > CARD_W + 0.1 && new < full - 0.1, "the new tile starts growing from rest: {new}");
+        assert!(old > rest + 0.1 && old < full - 0.1, "the old tile lets go rather than snapping: {old}");
+        assert!(new > rest + 0.1 && new < full - 0.1, "the new tile starts growing from rest: {new}");
         for _ in 0..120 { g.tick(Some(4), dt); }
-        assert_eq!(g.rect_at(3, false, 1.0).w, CARD_W, "a settled neighbour costs nothing");
+        assert_eq!(g.rect_at(3, false, 1.0).w, rest, "a settled neighbour costs nothing");
     }
 
     /// **The width-only check above cannot see this defect.** Owner report, real TV: in the All
@@ -680,9 +743,10 @@ mod pop_tests {
         let scale = g.tile_scale(3, false, 1.0);
         assert!(scale > 1.0 && scale < RowStyle::HOME.focus_scale,
             "mid-shrink, the outgoing tile's own scale sits strictly between rest and full: {scale}");
+        let rest = g.layout.card_w();
         let rect = g.rect_at(3, false, 1.0);
-        assert!((rect.w - CARD_W * scale).abs() < 0.001,
-            "rect_at's width must be CARD_W times the exact same scale tile_scale answers: rect.w={} scale={scale}", rect.w);
+        assert!((rect.w - rest * scale).abs() < 0.001,
+            "rect_at's width must be the card times the exact same scale tile_scale answers: rect.w={} scale={scale}", rect.w);
         // The old call site's bug was indistinguishable from "already at rest": confirm this
         // frame's scale genuinely is not 1.0, so a renderer that received it instead of the old
         // hardcoded constant draws a visibly different (still-elevated) tile.
@@ -702,7 +766,7 @@ mod pop_tests {
     fn a_cell_focused_without_a_move_is_adopted_at_full_scale() {
         let mut g = GridPart::new(EntryId(7), GroupId(3));
         g.elems = (1..=12).collect();
-        let full = CARD_W * RowStyle::HOME.focus_scale;
+        let full = g.layout.card_w() * RowStyle::HOME.focus_scale;
         let dt = 1.0 / 60.0;
         assert_eq!(g.rect_at(5, true, 1.0).w, full, "the frame BEFORE the tick already draws it whole");
         g.tick(Some(5), dt);
@@ -741,11 +805,11 @@ mod pop_tests {
         for press in [1.0_f32, 0.96, 0.918] {
             let rect = g.rect_at(3, true, press);
             let s = g.treatment_scale(3, press);
-            assert!((rect.w - CARD_W * s).abs() < 0.001,
+            assert!((rect.w - g.layout.card_w() * s).abs() < 0.001,
                 "the treatment scale is the one the rect was built from: rect.w={} s={s}", rect.w);
             // the label block's anchor (`card_row::draw_focused`): the UNSCALED card bottom
-            assert!((rect.h / s - CARD_H).abs() < 0.01,
-                "a press never moves the label: rect.h/s={} (rest {CARD_H})", rect.h / s);
+            assert!((rect.h / s - g.layout.card_h()).abs() < 0.01,
+                "a press never moves the label: rect.h/s={} (rest {})", rect.h / s, g.layout.card_h());
         }
         let ring = |press: f32| (g.treatment_scale(3, press) - 1.0) / (RowStyle::HOME.focus_scale - 1.0);
         assert!(ring(1.0) > 0.99, "a resting focused tile wears the whole shadow and sheen");

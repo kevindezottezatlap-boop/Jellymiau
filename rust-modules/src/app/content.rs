@@ -478,6 +478,7 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
     home_requests(app, fr.now);
     library_requests(app, fr.now);
     search_requests(app);
+    playlists_requests(app);
     // The player's overlays are surfaces on its own stack, so what they decide reaches the
     // loop the same way every other owned screen's decision does — as requests, drained here,
     // after the dispatcher and before the frame's own arms (`playback::player_requests`).
@@ -753,12 +754,50 @@ fn search_requests(app: &mut App) {
     }
 }
 
+/// Bounded actions emitted by the owned Playlists page, performed by the loop: OK on an entry
+/// plays it with the `ContentReq::Play` start ritual.
+///
+/// **Every field the play needs travels on the request.** The row's `part`/`vcodec`/`acodec` were
+/// resolved by the playlists worker from the entries GET (`Fields=MediaSources`), so this drain
+/// touches no network: `fetch_playing_item` here would be an HTTP read on the frame thread, which
+/// is exactly what the frame budget forbids (and what this drain did for one revision).
+fn playlists_requests(app: &mut App) {
+    use crate::screens::registry::{PlayIntent, PlaylistsReq};
+    for (source, request, ret) in app.bridge.take_playlists_reqs() {
+        let MachineId::Instance(instance) = source else { continue };
+        let Some(entry) = app.pages.nav.entry_of_instance(instance) else { continue };
+        if app.pages.nav.input_owner() != Some(InputOwner::Entry(entry))
+            || !matches!(app.route(), AppArg::Playlists(_)) { continue; }
+        let PlaylistsReq::Play { sid, rk, part, vcodec, acodec, resume_ns, title, context } = request;
+        if part.is_empty() {
+            // A row the server gave no source for: open its page rather than a dead press. This is
+            // the same fallback the screen applies before emitting (a row without a target).
+            bridge::nav_push_with_return(&mut app.pages,
+                AppArg::Content(ContentArg::Detail { sid, rk }), ret);
+            continue;
+        }
+        let play = PlayIntent::Item { sid, rk, part, vcodec, acodec, title, context };
+        let mounted = bridge::player(&app.pages).is_some();
+        if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) {
+            hold_feature(play, resume_ns, crate::route::StartTracks::NONE, Some(ret));
+            continue;
+        }
+        if app.pages.nav.is_surface(entry) {
+            app.pages.request(source, NavOp::Dismiss(entry));
+        }
+        if !request_play_intent(&mut app.player.session, app.bridge.metadata_mut(), &play, crate::route::StartTracks::NONE) { continue; }
+        start_playback(&mut app.player.session, &mut app.adapters.player, resume_ns,
+            super::playback::Origin::Here,
+            if crate::dev::scenarios::detailplay_forces_headless_hud() { HUD_HEADLESS_MS } else { HUD_LINGER_MS },
+            Some(ret), &mut app.pages, &mut app.bridge);
+    }
+}
+
 #[cfg(test)]
 mod search_action_tests {
     use super::*;
     use crate::screens::registry::SearchReq;
     use crate::search::{Item, TagHit};
-
     #[test]
     fn owned_search_targets_validate_retained_identity_and_use_retained_labels() {
         let _serial = crate::testlock::serial();
@@ -793,8 +832,9 @@ mod search_action_tests {
 fn library_request_allowed(route: &AppArg, request: &crate::screens::registry::LibraryReq) -> bool {
     use crate::screens::registry::LibraryReq;
     if matches!(route, AppArg::Library) { return true; }
-    matches!(route, AppArg::Content(ContentArg::Collection(id)) if id.is_favorites())
-        && matches!(request, LibraryReq::Tab(_) | LibraryReq::Account)
+    matches!(route, AppArg::Content(ContentArg::Collection(id)) if id.is_listing())
+        && matches!(request, LibraryReq::Tab(_) | LibraryReq::Account | LibraryReq::View { .. }
+            | LibraryReq::BackToHome { .. })
 }
 
 #[cfg(test)]
@@ -846,17 +886,16 @@ fn library_requests(app: &mut App, now: u32) {
                 app.pages.request(source, NavOp::Present(AppArg::LibraryMenu(LibraryMenuArg { host: instance, target, kind, anchor })));
             }
             LibraryReq::Account => chip_activate(&mut app.pages),
-            // A detail chip's genre: the mounter carries it and the Library applies it on mount,
-            // so the pill press lands on the filtered grid rather than on an unfiltered one it
-            // then has to chase.
-            LibraryReq::OpenGenre(ref genre) => {
-                app.bridge.open_library_genre(genre);
-                bridge::nav_select_tab(&mut app.pages, AppArg::Library);
-            }
             LibraryReq::BackToHome { kind } => {
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home,
                     Some(crate::app::chrome::Pill::Section(kind)), Some(ret));
             }
+            // A tab of the library's own bar: the Library page for `Main`, the view's listing
+            // otherwise — a PEER selection, so Back still returns to Home.
+            LibraryReq::View { kind, view } => {
+                bridge::nav_library_view(&mut app.pages, &mut app.bridge, kind, view, Some(ret));
+            }
+            // The Library's own tab band: the same command the TYPE menu's row delivers.
             LibraryReq::Tab(tab) => {
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, tab,
                     Some(crate::app::chrome::Pill::Home), Some(ret));
@@ -934,7 +973,7 @@ mod library_publication_tests {
             section: 2,
             col: 3,
             ep_text: true,
-            saved_col: [0, 1, 3, 0, 0, 0, 0],
+            saved_col: [0, 1, 3, 0, 0, 0, 0, 0],
             season: Some(2),
         };
         let focus = crate::ui::machine::FocusKey { entry, elem: 3003 };
@@ -1259,6 +1298,33 @@ mod library_publication_tests {
         crate::metadata::set_current_for_test(rig.metadata_mut().state_mut(), None);
     }
 
+    /// Back from the player, *Resume* reads the position off the page, so the page is read again.
+    #[test]
+    fn a_detail_is_read_again_after_a_playback_and_keeps_its_place() {
+        let _guard = crate::testlock::serial();
+        let sid = crate::registry::ServerId::UNSET;
+        let a = AppArg::Content(ContentArg::Detail { sid, rk: "detail-a".into() });
+        let mut pages = crate::ui::dispatch::Dispatcher::<bridge::AppHost>::new();
+        let mut rig = bridge::Bridge::for_test(|| 0);
+        let mut frame_no = 0;
+        bridge::show_page(&mut pages, a.clone());
+        frame(&mut pages, &mut rig, &mut frame_no);
+        let entry = pages.nav.top_page().expect("Detail A mounted").id;
+        drain_detail_workers(&mut rig);
+        let generation = crate::metadata::detail_generation_for_test(rig.metadata_mut().adapter_ref());
+
+        refresh_played_detail(&mut pages, &mut rig);
+        frame(&mut pages, &mut rig, &mut frame_no);
+
+        assert_eq!(crate::metadata::detail_generation_for_test(rig.metadata_mut().adapter_ref()), generation + 1,
+            "exactly one new read");
+        assert!(pages.nav.top_page().is_some_and(|top| top.id == entry && top.arg == a), "same page");
+
+        drain_detail_workers(&mut rig);
+        rig.metadata_mut().run(crate::stores::metadata::MetadataCmd::Clear);
+        crate::metadata::set_current_for_test(rig.metadata_mut().state_mut(), None);
+    }
+
     #[test]
     fn a_covered_detail_refresh_waits_until_its_page_owns_metadata_again() {
         let _guard = crate::testlock::serial();
@@ -1470,6 +1536,12 @@ mod library_publication_tests {
         let sid = crate::registry::ServerId::UNSET;
         let a = AppArg::Content(ContentArg::Detail { sid, rk: "detail-a".into() });
         let b = AppArg::Content(ContentArg::Detail { sid, rk: "detail-b".into() });
+        let c = AppArg::Content(ContentArg::Detail { sid, rk: "detail-c".into() });
+        // DOWN from the episode text lands on the SECOND related tile now (the text column sits
+        // right of the still, so its column centre is nearest Related C). Which related item the
+        // press opens therefore depends on whether the test navigates or pushes directly.
+        let opened = if navigate { c.clone() } else { b.clone() };
+        let opened_rk: &str = if navigate { "detail-c" } else { "detail-b" };
         let mut pages = crate::ui::dispatch::Dispatcher::<bridge::AppHost>::new();
         let mut rig = bridge::Bridge::for_test(|| 0);
         let mut frame_no = 0;
@@ -1519,8 +1591,7 @@ mod library_publication_tests {
                 sid, "detail-a", pre_refresh, Some(settled)));
             assert_eq!(rig.metadata_mut().view().detail_request_status(sid, "detail-a"), Some(false),
                 "the reviewer race begins from a normally settled page");
-            let initial = crate::app::bootstrap::Initial::synthetic_home(1, 32498, None).unwrap();
-            crate::app::bootstrap::stores::init(&initial, true);
+            crate::app::bootstrap::stores::init(true);
             crate::app::bootstrap::stores::begin([
                 serde_json::json!({
                     "content_resource": true,
@@ -1597,10 +1668,10 @@ mod library_publication_tests {
                 crate::ui::machine::Edge::Down);
             let PageMemory::Detail(memory) = pages.return_state().memory else { unreachable!() };
             let related = memory.keys.iter().find(|key| matches!(&key.identity,
-                crate::screens::registry::DetailIdentity::Related { rk, .. } if rk == "detail-b"))
-                .expect("Related B is a real focus stop");
+                crate::screens::registry::DetailIdentity::Related { rk, .. } if rk == "detail-c"))
+                .expect("Related C is a real focus stop");
             return_focus.elem = related.elem;
-            assert_eq!(pages.focus(), Some(return_focus), "DOWN walks from episode text to Related B");
+            assert_eq!(pages.focus(), Some(return_focus), "DOWN walks from episode text to Related C");
             assert_eq!(detail_restore_target(&pages, a_entry), None,
                 "directional input cancels the episode/focus restore intent");
             assert_eq!(detail_refresh_phase(&pages, a_entry),
@@ -1614,18 +1685,18 @@ mod library_publication_tests {
             let requests = rig.take_content_reqs();
             assert_eq!(requests.len(), 1, "the Related press emits exactly one activation");
             let (_, request, ret) = requests.into_iter().next().unwrap();
-            let ContentReq::Push(arg) = request else { panic!("Related activation must push Detail B") };
-            assert!(AppArg::Content(arg.clone()) == b);
+            let ContentReq::Push(arg) = request else { panic!("Related activation must push Detail C") };
+            assert!(AppArg::Content(arg.clone()) == c);
             bridge::nav_push_with_return(&mut pages, AppArg::Content(arg), ret);
         } else {
             bridge::nav_push(&mut pages, b.clone());
         }
         frame(&mut pages, &mut rig, &mut frame_no);
         let stale_b = crate::metadata::detail_generation_for_test(rig.metadata_mut().adapter_ref());
-        assert!(pages.nav.top_page().is_some_and(|entry| entry.arg == b));
+        assert!(pages.nav.top_page().is_some_and(|entry| entry.arg == opened));
         assert_eq!(rig.metadata_mut().view().detail_request_status(sid, "detail-a"), None,
-            "opening B supersedes A's requested reconciliation");
-        assert_eq!(rig.metadata_mut().view().detail_request_status(sid, "detail-b"), Some(true));
+            "opening the related detail supersedes A's requested reconciliation");
+        assert_eq!(rig.metadata_mut().view().detail_request_status(sid, opened_rk), Some(true));
 
         if navigate {
             detail_key(&mut pages, &mut rig, &mut frame_no, crate::ui::machine::Key::Back,
@@ -1678,13 +1749,13 @@ mod library_publication_tests {
             "A's superseded reconciliation cannot land");
         assert!(!land_detail_for_test(&mut rig, sid, "detail-a", pre_refresh, None),
             "the pre-refresh request was superseded before its completion");
-        assert!(!land_detail_for_test(&mut rig, sid, "detail-b", stale_b,
+        assert!(!land_detail_for_test(&mut rig, sid, opened_rk, stale_b,
             Some(crate::metadata::Detail {
                 sid,
-                rk: "detail-b".into(),
-                title: "Stale B".into(),
+                rk: opened_rk.into(),
+                title: "Stale related".into(),
                 ..Default::default()
-            })), "B's stale landing cannot replace restored A");
+            })), "the opened related item's stale landing cannot replace restored A");
         assert!(rig.metadata_mut().view().current().is_some_and(|detail|
             detail.rk == "detail-a" && detail.title == "Old A" && detail.watched));
 
@@ -2022,6 +2093,19 @@ pub(crate) fn refresh_content(
                 crate::screens::registry::DetailRefreshPhase::Deferred
             },
         }))));
+}
+
+/// Read the visible detail page again after a playback, keeping its place: *Resume* starts from the
+/// position the page holds, and the one it holds was read before the film was watched. A page that
+/// is not a Detail has nothing to refresh.
+pub(crate) fn refresh_played_detail(
+    pages: &mut crate::ui::dispatch::Dispatcher<bridge::AppHost>,
+    bridge: &mut bridge::Bridge,
+) {
+    let Some(AppArg::Content(ContentArg::Detail { sid, rk })) = pages.top_arg().cloned() else {
+        return;
+    };
+    refresh_content(pages, bridge, crate::stores::viewstate::DetailRefresh { sid, rk, keep: None });
 }
 
 fn detail_refresh_matches(arg: &AppArg, target: &crate::stores::viewstate::DetailRefresh) -> bool {

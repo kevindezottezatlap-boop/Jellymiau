@@ -355,37 +355,6 @@ unsafe fn prepare_window(app: &mut App, fr: &mut Frame) {
             }
         }
     }
-    // ---- the OLED idle screen (issue #66) -------------------------------------------
-    //
-    // Decided before the gate, so the clock's once-a-minute relocation can invalidate the
-    // very frame it moves on, and the close can leave the loop cleanly. Active playback
-    // (`fr.player` + presenting + not paused) is never idle; a paused frame and a menu get
-    // the owner's 3-minute and 2-minute thresholds respectively.
-    if crate::route::idle_screen() {
-        let paused = crate::app::lifecycle::paused();
-        let playing = fr.player && !paused && crate::player::is_playing(&app.player.session);
-        match crate::ui::idle_screen::stage(fr.now, app.last_input, playing, paused) {
-            crate::ui::idle_screen::Stage::Close => {
-                // Set and fall through: the rest of this frame still owes the compositor its
-                // per-frame `opaque_route` and the shutdown path its clean exit.
-                app.running = false;
-            }
-            crate::ui::idle_screen::Stage::Clock { pos } => {
-                if app.idle_pos != Some(pos) {
-                    app.idle_pos = Some(pos);
-                    crate::ui::idle::invalidate();
-                }
-            }
-            crate::ui::idle_screen::Stage::None => {
-                app.idle_pos = None;
-            }
-        }
-    } else if app.idle_pos.is_some() {
-        // The switch was turned off from Settings while the clock was up: drop it now rather
-        // than waiting for an input that is what the idle screen exists to avoid.
-        app.idle_pos = None;
-        crate::ui::idle::invalidate();
-    }
     // ---- whole-frame present gate (`ui::idle`) --------------------------------------
     // A screen with nothing moving on it does not need to be re-sent to the panel. This
     // skips `glViewport`…`SDL_GL_SwapWindow` WHOLESALE — it is not dirty-RECTANGLE
@@ -864,6 +833,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             // Reacquire only on DID foreground, before playback restoration and rendering.
             restore_window(app.win);
             crate::ui::idle::invalidate();
+            // Before the parked session reloads: a timer that ran out in standby must not restart it.
+            sleep_timer_tick(app);
             let activation = drive_foreground(
                 &mut app.player.lifecycle,
                 &mut app.player.session,
@@ -1227,6 +1198,11 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
                 my,
                 crate::ui::machine::Tick { ms: app.last_input, dt_us: 0 },
             ));
+            // Derived from the motion itself, so it is not recorded: a replay's motion steps again.
+            let dy = app.ptr.edge_step(my, app.last_input);
+            if dy != 0 {
+                push_wheel(app, dy);
+            }
             return;
         }
         // `Route::Profiles | Route::Search | Route::ItemMenu` are deliberately absent (phases
@@ -1380,24 +1356,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
                 // `wheel:0` token — not a step in either direction
                 return;
             }
-            if super::bridge::search_owns_input(&app.pages) {
-                app.inputs.push(crate::ui::machine::InputEvent {
-                    at: crate::ui::machine::Tick { ms: app.last_input, dt_us: 0 },
-                    source: crate::ui::machine::Source::Sdl,
-                    kind: crate::ui::machine::InputKind::Wheel { dy: dy as f32 },
-                });
-            } else if super::bridge::owns_input(&app.pages) {
-                // A tick becomes the DIRECTION KEY it stands for (`bridge::wheel_input`),
-                // rather than a `Wheel` the family's tables would each have to interpret:
-                // one tick is one row, which is what `on_updown(±1)` meant. `RepeatGate`
-                // is deliberately NOT applied — a wheel gesture's ticks are the user's own
-                // cadence and the gate is armed against the remote's 50 ms hardware
-                // repeat, so sharing it would let a held key mute a scroll and vice versa.
-                app.inputs.extend(super::bridge::wheel_input(
-                    dy,
-                    crate::ui::machine::Tick { ms: app.last_input, dt_us: 0 },
-                ));
-            }
+            push_wheel(app, dy);
             // `Route::Search` is deliberately absent here: `search_owns_input()` above
             // already took every wheel tick on this route and returned.
         }
@@ -1424,16 +1383,87 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
     }
 }
 
+/// One vertical scroll step, for whoever owns the input: the wheel's, or the pointer's at an edge.
+fn push_wheel(app: &mut App, dy: i32) {
+    let at = crate::ui::machine::Tick { ms: app.last_input, dt_us: 0 };
+    if super::bridge::search_owns_input(&app.pages) {
+        app.inputs.push(crate::ui::machine::InputEvent {
+            at,
+            source: crate::ui::machine::Source::Sdl,
+            kind: crate::ui::machine::InputKind::Wheel { dy: dy as f32 },
+        });
+    } else if super::bridge::owns_input(&app.pages) {
+        // A tick becomes the DIRECTION KEY it stands for (`bridge::wheel_input`), rather than a
+        // `Wheel` the family's tables would each have to interpret: one tick is one row.
+        // `RepeatGate` is deliberately NOT applied: a wheel gesture's ticks are the user's own
+        // cadence and the gate is armed against the remote's 50 ms hardware repeat, so sharing it
+        // would let a held key mute a scroll and vice versa.
+        app.inputs.extend(super::bridge::wheel_input(dy, at));
+    }
+}
+
 /// Permission to advance playback is independent of the retained page stack. WILL foreground
 /// does not reopen WindowActivity; a parked session must first claim its foreground Load.
 fn playback_may_run(app: &App) -> bool {
     app.window_activity.allow_present(true) && !app.player.lifecycle.awaiting_load()
 }
 
+/// What the sleep timer asks for on this tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepStep {
+    Wait,
+    /// The player is gone without `exit_player` (a sign-out, a profile switch): forget the timer.
+    Forget,
+    Leave,
+}
+
+fn sleep_step(timer: crate::route::SleepTimer, player_up: bool, now_ms: u64) -> SleepStep {
+    if timer == crate::route::SleepTimer::OFF {
+        SleepStep::Wait
+    } else if !player_up {
+        SleepStep::Forget
+    } else if timer.due(now_ms) {
+        SleepStep::Leave
+    } else {
+        SleepStep::Wait
+    }
+}
+
+/// Leave the player once the sleep timer is due, exactly as Stop does. Not gated on
+/// [`playback_may_run`]: a session parked by an app switch ends too, instead of reloading at the
+/// next foreground. Answers whether it left.
+fn sleep_timer_tick(app: &mut App) -> bool {
+    if app.player.session.sleep == crate::route::SleepTimer::OFF {
+        return false;
+    }
+    let player_up = super::bridge::player(&app.pages).is_some();
+    match sleep_step(app.player.session.sleep, player_up, clock::uptime_ms()) {
+        SleepStep::Wait => false,
+        SleepStep::Forget => {
+            app.player.session.sleep = crate::route::SleepTimer::OFF;
+            false
+        }
+        SleepStep::Leave => {
+            log("sleep timer: due, leaving the player");
+            // A parked session has no engine left to report where it stopped.
+            if let Some(ns) = app.player.lifecycle.parked_at() {
+                crate::player::report_parked_stop(&mut app.player.session, ns);
+            }
+            app.player.lifecycle.replace_with_new_playback(); // nothing is left to reload
+            exit_player(&mut app.player.session, &mut app.adapters.player, &mut app.refresh_hubs_at, &mut app.pages);
+            true
+        }
+    }
+}
+
 /// The playback side of an iteration before the tick: the engine pump, the foreground load
 /// poll, the reporter, EOS / Up Next, the hub refresh, the held key, the scrubber and the paused
 /// seek — everything that reads `fr.now` and no `dt`.
 pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
+        // Before every automatic hand-off: when the time is up nothing is started or asked.
+        if sleep_timer_tick(app) {
+            return;
+        }
         if playback_may_run(app) {
             if is_started() {
                 crate::player::pump(&mut app.player.session, &mut app.adapters.player, fr.now);
@@ -1482,6 +1512,9 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // end-of-stream: the pipeline drained at the credits → hand off to Up Next when the
         // show has another episode queued, else leave the player (back to the detail page or
         // home, whichever is behind), instead of freezing on the last frame.
+        if let Some(player) = super::bridge::player_mut(&mut app.pages) {
+            player.unattended.observe(app.last_input, fr.now);
+        }
         if playback_may_run(app) && super::bridge::player(&app.pages).is_some() && crate::player::ended() {
             let handed_off_to_up_next = finish_playback(&mut app.player.session,
                 &mut app.adapters.player,
@@ -1489,6 +1522,9 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                 &mut app.pages,
                 &mut app.bridge,
             );
+            if let Some(player) = super::bridge::player_mut(&mut app.pages).filter(|_| handed_off_to_up_next) {
+                player.unattended.went_on();
+            }
             // dev: REPLAY AFTER COMPLETION (#46) — `crate::dev::scenarios::maybe_replay_after_eos`.
             // `finish_playback`'s return, not `app.route()`: `exit_player`'s `PopTo` only PARKS
             // the navigation (applied at the next commit), so the route still reads `Player` here
@@ -1521,6 +1557,8 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                 if let Some(player) = super::bridge::player_mut(&mut app.pages) {
                     player.up_next.cancel(); // nothing queued after all — don't re-fire
                 }
+            } else if let Some(player) = super::bridge::player_mut(&mut app.pages) {
+                player.unattended.went_on();
             }
         }
         // post-playback home refresh (armed by every exit_player): refetch the hubs so
@@ -1538,6 +1576,8 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             // Bridge-owned Browse store through `Bridge::browse_run`.
             app.bridge.browse_run(crate::stores::browse::BrowseCmd::HubsInvalidateAll);
             log("home: hubs refresh queued after playback");
+            // …and the page the player was opened from, whose resume point is now the old one.
+            refresh_played_detail(&mut app.pages, &mut app.bridge);
         }
         // (The lost-keyup safety net and the CLIENT-SIDE LONG-PRESS REPEAT stood here — the one
         // hold-to-move path for every discrete focus list, driven by `App::held_key` at 110 ms so
@@ -1673,6 +1713,12 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                     } else {
                         player.up_next.cancel();
                     }
+                } else if player.up_next.asking
+                    && crate::ui::up_next::is_shown(player.slot)
+                    && crate::ui::up_next::countdown_may_run(bare, player.hud.nav.focus == 1, player.hud.nav.btn)
+                {
+                    // A question nobody can see is not one: the card stays up until it is answered.
+                    player.hud.extend(fr.now, HUD_LINGER_MS);
                 }
                 // when the HUD auto-hides, park focus back on the scrubber so the next reveal
                 // is clean
@@ -1843,7 +1889,10 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
         // called from here and from the two tests that used to keep their own inline copy of this
         // exact `match` (see that function's doc for why sharing it, rather than restating it, is
         // what makes those tests prove anything).
-        if matches!(app.route(), AppArg::Login) {
+        if matches!(app.route(), AppArg::Login)
+            || crate::jellyfin::signin::add_mode()
+            || crate::jellyfin::quick_connect::add_mode()
+        {
             super::bridge::follow_auth_landing(&mut app.pages, &mut app.bridge);
         }
         // dev: an `acct` step on the LOAD DIAL asks for the REAL Account popover, so the
@@ -1998,22 +2047,13 @@ fn loop_requests(app: &mut App) {
             crate::screens::registry::LoopReq::AccountSettings => {
                 super::bridge::open_settings(&mut app.pages);
             }
+            crate::screens::registry::LoopReq::AccountServers => {
+                super::bridge::open_settings_at(&mut app.pages, crate::screens::family::SettingsPage::Servers);
+            }
             // `ps` is threaded rather than read from a global (lane D's lab gate: `player::diag`
             // has taken a `&PlaybackSession` since phase 9, and `lab::request_upload` with it).
             crate::screens::registry::LoopReq::AccountSendDiagnostics => {
                 crate::lab::request_upload("menu", &app.player.session);
-            }
-            // The Jellyfin flavor's Settings root: *Conexión rápida* arms add-server mode and lands
-            // on the sign-in form; the picker and *Desconectar* switch/remove the active server.
-            crate::screens::registry::LoopReq::JfQuickConnect => {
-                crate::jellyfin::quick_connect::set_add_mode(true);
-                // PUSH, never nav_root: the form opens over Settings, and BACK returns to it.
-                super::bridge::nav_push(&mut app.pages, AppArg::Login);
-            }
-            crate::screens::registry::LoopReq::JfAddServer => {
-                crate::jellyfin::signin::set_add_mode(true);
-                // PUSH, never nav_root: the form opens over Settings, and BACK returns to it.
-                super::bridge::nav_push(&mut app.pages, AppArg::Login);
             }
             crate::screens::registry::LoopReq::JfSwitchServer(i) => {
                 jellyfin_switch_server(i);
@@ -2024,7 +2064,14 @@ fn loop_requests(app: &mut App) {
             }
             // A bar-wearing surface's textual destination (Detail, Settings): the same door the
             // top pages use, so a pill from Detail teleports exactly as one from Home does.
+            //
+            // **The surface goes first.** A pill pressed ON a surface means "take me to that
+            // page", and a `SelectTab` only changes the page stack: without this dismissal the
+            // destination was mounted UNDER the surface that was still on screen, which is how the
+            // bar's pills "did nothing" from Settings (owner, 2026-12-06). Harmless for Detail —
+            // there is no surface to dismiss — and right for the account sheet over it.
             crate::screens::registry::LoopReq::ChromeTab(tab) => {
+                super::bridge::dismiss_surfaces(&mut app.pages);
                 super::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
             }
             // A bar-wearing surface's profile chip: open the account menu over it.
@@ -2061,6 +2108,11 @@ fn land_server_switch(app: &mut App) {
     };
     let Some(client) = client else {
         crate::log("jellyfin: server switch refused - the server did not answer");
+        // After a disconnect there is no client to fall back on: every page would sit empty with no
+        // way to say why. The form is where a server can be named again.
+        if crate::jellyfin::client().is_none() {
+            land_on_sign_in(app);
+        }
         crate::ui::idle::invalidate();
         return;
     };
@@ -2082,20 +2134,32 @@ fn land_server_switch(app: &mut App) {
 /// survivor's sign-in is the worker's, exactly as a picker row's switch is.
 fn jellyfin_disconnect_server(app: &mut App) {
     let remaining = crate::jellyfin::boot::remove_active();
+    crate::jellyfin::switch::abandon();
     crate::jellyfin::uninstall();
     crate::jellyfin::signin::reset();
     if remaining.servers.is_empty() {
         crate::jellyfin::boot::erase_config();
-        super::bridge::dismiss_surfaces(&mut app.pages);
-        super::bridge::nav_root(&mut app.pages, AppArg::Login);
+        land_on_sign_in(app);
     } else {
         crate::jellyfin::boot::save_servers(&remaining.servers, remaining.active);
         let active = remaining.active;
-        if let Some(entry) = remaining.servers.get(active).cloned() {
-            crate::jellyfin::switch::start(active, entry);
+        let started = remaining
+            .servers
+            .get(active)
+            .cloned()
+            .is_some_and(|entry| crate::jellyfin::switch::start(active, entry));
+        if started {
+            super::bridge::dismiss_surfaces(&mut app.pages);
+        } else {
+            land_on_sign_in(app);
         }
-        super::bridge::dismiss_surfaces(&mut app.pages);
     }
+}
+
+/// No server is signed in and none is on its way: the sign-in form, with nothing above it.
+fn land_on_sign_in(app: &mut App) {
+    super::bridge::dismiss_surfaces(&mut app.pages);
+    super::bridge::nav_root(&mut app.pages, AppArg::Login);
 }
 
 /// The update phase: per-route screen updates (which run the route-gated store pumps), the
@@ -2154,15 +2218,14 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                 app.bridge.update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
             });
             fr.underlay_moving |= moving;
-        } else if !super::bridge::host_frozen(&app.pages)
-            && crate::ui::screen::ScreenArg::chrome(&app.route()) == crate::ui::machine::Chrome::TabBar
-        {
-            // **Every other page that wears the shared bar** — today the favourites collection,
-            // which is a `Content(Collection)` page rather than a tab of its own. Without an arm
+        } else if super::bridge::steps_shared_bar(&app.pages) {
+            // **Everything else that wears the shared bar**: the favourites collection, which is a
+            // `Content(Collection)` page rather than a tab of its own, and Settings over any page,
+            // including the ones with no bar. Without an arm
             // here the strip's capsule, scroll and chip springs freeze at whatever the page the
             // viewer left had them at: the selection capsule then rests mid-travel on the pill
             // BEFORE the pressed one, which is exactly the "Favoritos leaves Series shaded"
-            // defect. One predicate (`ScreenArg::chrome`) rather than a fourth route name, so a
+            // defect. One predicate (`steps_shared_bar`) rather than a fourth route name, so a
             // page that starts wearing the bar cannot be forgotten the same way.
             let (_, moving) = crate::ui::idle::scoped_motion(|| {
                 app.bridge.update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
@@ -2347,6 +2410,7 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         app.bridge.viewstate_pump();
         app.bridge.person_pump();
         app.bridge.collection_pump();
+        app.bridge.playlists_pump();
         if let Some(target) = app.bridge.take_detail_refresh() {
             refresh_content(&mut app.pages, &mut app.bridge, target);
         }
@@ -2366,6 +2430,12 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // …and the same for *Edit images* (#369) and the local intros (#370): each is one landing
         // from the worker, and each grows or settles a surface without a keypress.
         if app.bridge.metadata_pump_images() {
+            crate::ui::idle::invalidate();
+        }
+        // A replaced picture is stale on EVERY surface that draws the item - its page, the library
+        // grid, Home, a search - and they all resolve it through the one artwork store.
+        for item in app.bridge.metadata_take_changed_images() {
+            super::adapters::poster::image_changed(&item);
             crate::ui::idle::invalidate();
         }
         if app.bridge.metadata_pump_intros() {
@@ -2559,12 +2629,6 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                     crate::lab::draw(app.diagnostics.frame_if_shown());
                     #[cfg(feature = "threadcheck")]
                     crate::ui::runtime_warning::draw(app.boot_initial.is_some());
-                    // The OLED idle screen, last of all: true black over the page, the HUD and a
-                    // frozen paused frame, with the dim clock. Its draw reads the wall clock, so it
-                    // is reached only on a frame `prepare_window` selected to present (it did).
-                    if let Some(pos) = app.idle_pos {
-                        crate::ui::idle_screen::draw(crate::ui::Painter::root(), pos);
-                    }
                 });
             });
     (vx, vy, vw, vh)
@@ -2654,11 +2718,13 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                 AppArg::Library => crate::focusprobe::Screen::Library,
                 AppArg::Content(crate::screens::registry::ContentArg::Detail { .. }) =>
                     crate::focusprobe::Screen::Detail,
-                AppArg::Content(crate::screens::registry::ContentArg::Person { .. }
-                    | crate::screens::registry::ContentArg::Filmography { .. }) => crate::focusprobe::Screen::Person,
+                AppArg::Content(crate::screens::registry::ContentArg::Person { .. }) => crate::focusprobe::Screen::Person,
                 AppArg::Content(crate::screens::registry::ContentArg::Collection(_)) =>
                     crate::focusprobe::Screen::Collection,
                 AppArg::Search => crate::focusprobe::Screen::Search,
+                // The playlists page has no focusprobe variant of its own yet; it reads as Home
+                // until the fingerprint grows a dedicated screen.
+                AppArg::Playlists(_) => crate::focusprobe::Screen::Home,
                 // The same words the heartbeat's `overlay=` uses, and — since phase 9 — from the
                 // same place: the SURFACE that is up. There is no second table; see
                 // `heartbeat_word_tests::focusprobe_player_overlay_delegates_to_the_shared_overlay_word_function`.
@@ -3031,4 +3097,22 @@ unsafe fn controlled_key_input(app: &mut App, event: crate::ui::machine::InputEv
         }
     }
     app.inputs.push(event);
+}
+
+#[cfg(test)]
+mod sleep_timer_tests {
+    use super::{sleep_step, SleepStep};
+    use crate::route::{SleepChoice, SleepTimer};
+
+    #[test]
+    fn the_timer_leaves_when_due_and_is_forgotten_with_the_player() {
+        let t = SleepTimer::start(SleepChoice::Minutes(15), 0);
+        assert_eq!(sleep_step(t, true, 15 * 60_000 - 1), SleepStep::Wait);
+        assert_eq!(sleep_step(t, true, 15 * 60_000), SleepStep::Leave);
+        assert_eq!(sleep_step(t, false, 0), SleepStep::Forget);
+        assert_eq!(sleep_step(t, false, u64::MAX), SleepStep::Forget);
+        let end = SleepTimer::start(SleepChoice::EndOfVideo, 0);
+        assert_eq!(sleep_step(end, true, u64::MAX), SleepStep::Wait);
+        assert_eq!(sleep_step(SleepTimer::OFF, false, u64::MAX), SleepStep::Wait);
+    }
 }

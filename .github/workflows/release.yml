@@ -97,6 +97,11 @@ jobs:
           ref: ${{ inputs.line || 'main' }}
           # a shallow clone cannot push
           fetch-depth: 0
+      # Before anything is tagged: no release ships a translation of a text that has since changed.
+      - name: Every translation is current
+        run: |
+          # a maintenance line older than the gate does not carry it
+          [ ! -f ci/check-translations.py ] || python3 ci/check-translations.py
       - name: Bump the version and tag it
         id: bump
         env:

@@ -373,8 +373,7 @@ mod tests {
         super::super::clear(test_state(), test_adapter());
         test_adapter().detail_gen.store(0, std::sync::atomic::Ordering::SeqCst);
         test_adapter().detail_done.store(0, std::sync::atomic::Ordering::SeqCst);
-        let initial = crate::app::bootstrap::Initial::synthetic_home(1, 32498, None).unwrap();
-        crate::app::bootstrap::stores::init(&initial, replay);
+        crate::app::bootstrap::stores::init(replay);
         reset(true);
     }
 
@@ -398,7 +397,7 @@ mod tests {
     /// host-side reproduction of the replay gate's `REFUSED — noncanonical detail replies`.
     #[test]
     fn committed_fixture_detail_replies_stay_canonical() {
-        let rows = include_str!("../../../tests/fixtures/replay/12-filmography-detail-return/rec-0000.jsonl");
+        let rows = include_str!("../../../tests/fixtures/replay/12-person-detail-return/rec-0000.jsonl");
         let mut checked = 0;
         for line in rows.lines() {
             let row: serde_json::Value = serde_json::from_str(line).expect("fixture row is JSON");
@@ -408,6 +407,64 @@ mod tests {
             }
         }
         assert!(checked > 0, "fixture 12 carries no metadata replies");
+    }
+
+    /// The other half of the round trip `skip_serializing_if` buys: keeping a zero off the wire must
+    /// not keep a REAL value off it. A finished show's end year has to survive persistence, or the
+    /// identity line would read `2021` again after a restart.
+    #[test]
+    fn a_skipped_zero_never_costs_a_real_end_year() {
+        let round = |end_year: i64| -> (serde_json::Value, i64) {
+            let d = crate::metadata::Detail {
+                is_show: true,
+                year: 2021,
+                end_year,
+                ..Default::default()
+            };
+            let v = serde_json::to_value(&d).expect("Detail serializes");
+            let back: crate::metadata::Detail =
+                serde_json::from_value(v.clone()).expect("Detail round trips");
+            (v, back.end_year)
+        };
+
+        let (json, back) = round(2024);
+        assert_eq!(json["end_year"], 2024, "a real end year must reach the wire");
+        assert_eq!(back, 2024, "a real end year must survive the round trip");
+
+        let (json, back) = round(0);
+        assert!(
+            json.get("end_year").is_none(),
+            "a zero must stay off the wire, or every committed fixture reply goes noncanonical"
+        );
+        assert_eq!(back, 0);
+    }
+
+    /// The same trip for the picture's range. An HDR10 film that came back from disk as an empty
+    /// string would badge `HDR` instead of `HDR10`, or nothing at all once `hdr` goes with it.
+    #[test]
+    fn a_skipped_empty_range_never_costs_a_real_one() {
+        let round = |range: &str| -> (serde_json::Value, String) {
+            let d = crate::metadata::Detail {
+                video_range: range.into(),
+                hdr: !range.is_empty(),
+                ..Default::default()
+            };
+            let v = serde_json::to_value(&d).expect("Detail serializes");
+            let back: crate::metadata::Detail =
+                serde_json::from_value(v.clone()).expect("Detail round trips");
+            (v, back.video_range)
+        };
+
+        let (json, back) = round("HDR10");
+        assert_eq!(json["video_range"], "HDR10", "a real range must reach the wire");
+        assert_eq!(back, "HDR10", "a real range must survive the round trip");
+
+        let (json, back) = round("");
+        assert!(
+            json.get("video_range").is_none(),
+            "an empty range must stay off the wire, or every committed fixture reply goes noncanonical"
+        );
+        assert_eq!(back, "");
     }
 
     /// Staged through `controlled()`, which boots the synthetic Jellyfin home; refused without

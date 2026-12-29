@@ -219,6 +219,11 @@ pub(crate) fn audio_choice(s: &Stream) -> String {
     if let Some(b) = fmt_bitrate(s.bitrate) {
         parts.push(b);
     }
+    let lang = crate::metadata::language_name(&s.lang);
+    let source = crate::metadata::track_label::parse(&s.title, &lang, false, false).detail(&s.language_tag);
+    if !source.is_empty() {
+        parts.push(source);
+    }
     parts.join(" \u{b7} ")
 }
 
@@ -235,7 +240,7 @@ pub(crate) fn audio_rows(audio: &[Stream]) -> Vec<TrackRow> {
             name: if s.lang.trim().is_empty() {
                 crate::i18n::msg::widgets_tracks_unknown().to_string()
             } else {
-                s.lang.clone()
+                crate::metadata::language_name(&s.lang)
             },
             detail: audio_detail(s),
         })
@@ -299,7 +304,7 @@ fn subtitle_name(s: &Stream) -> String {
     if s.lang.trim().is_empty() {
         crate::i18n::msg::widgets_tracks_unknown().to_string()
     } else {
-        s.lang.clone()
+        crate::metadata::language_name(&s.lang)
     }
 }
 
@@ -309,7 +314,7 @@ fn subtitle_name(s: &Stream) -> String {
 fn subtitle_head(s: &Stream, name: &str) -> String {
     use crate::metadata::track_label;
     let label = track_label::parse(&s.title, name, s.forced, s.sdh);
-    let mut head = s.codec.to_uppercase();
+    let mut head = crate::metadata::sub_layout::format_name(&s.codec);
     // Both flags can be set on one track (a forced SDH file): show both, as this panel always
     // has; the parsed kind only ADDS a flag the title spelled out.
     let (forced, sdh) = track_label::flags(&label, s.forced, s.sdh);
@@ -326,12 +331,9 @@ fn subtitle_head(s: &Stream, name: &str) -> String {
             };
         }
     }
-    if !label.source.trim().is_empty() && !label.source.eq_ignore_ascii_case(name) {
-        head = if head.is_empty() {
-            label.source.clone()
-        } else {
-            format!("{head} \u{b7} {}", label.source.trim())
-        };
+    let extra = label.detail(&s.language_tag);
+    if !extra.is_empty() && !extra.eq_ignore_ascii_case(name) {
+        head = if head.is_empty() { extra } else { format!("{head} \u{b7} {extra}") };
     }
     head
 }
@@ -443,16 +445,12 @@ pub(crate) fn channel_count(stream: &crate::metadata::Stream) -> Option<String> 
     }
 }
 
-/// A SUBTITLE row's line: the same language and codec, then whether the track is plain text and
-/// the country/region its tag names (the owner's 2026-11-10 pass: "los subs si son planos y
-/// pais"). A text codec is a subtitle one can restyle, which is the distinction a viewer makes.
+/// A SUBTITLE row's line: the same language, codec and region, then whether the track is plain
+/// text. A text codec is a subtitle one can restyle, which is the distinction a viewer makes.
 pub(crate) fn sub_row_label(stream: &crate::metadata::Stream) -> String {
     let mut text = row_label(stream);
     if is_plain_text_sub(stream) {
         text = format!("{text} \u{b7} {}", crate::i18n::msg::widgets_subs_plain_text());
-    }
-    if let Some(region) = crate::metadata::region_name(&stream.language_tag) {
-        text = format!("{text} \u{b7} {region}");
     }
     text
 }
@@ -475,24 +473,29 @@ pub(crate) fn row_label(stream: &crate::metadata::Stream) -> String {
     } else {
         crate::metadata::language_name(&stream.lang)
     };
-    let mut text = if stream.codec.is_empty() {
-        lang
+    let label = crate::metadata::track_label::parse(&stream.title, &lang, stream.forced, stream.sdh);
+    let codec = if is_plain_text_sub(stream) || crate::metadata::sub_layout::is_image_sub_codec(&stream.codec) {
+        crate::metadata::sub_layout::format_name(&stream.codec)
     } else {
-        format!("{lang} \u{b7} {}", crate::metadata::friendly_codec(&stream.codec))
+        crate::metadata::friendly_codec(&stream.codec)
     };
+    let mut text = if codec.is_empty() { lang } else { format!("{lang} \u{b7} {codec}") };
     // **How many channels** (the owner's 2026-11-10 pass: "los idiomas deberiamos anadir el numero
     // de canales"). The layout the server reports is already the natural name ("5.1(side)"), so it
     // is normalised to "5.1"; a track that only says a count falls back to it.
     if let Some(ch) = channel_count(stream) {
         text = format!("{text} \u{b7} {ch}");
     }
-    for (on, tag) in [
-        (stream.forced, crate::i18n::msg::widgets_tracks_forced()),
-        (stream.sdh, crate::i18n::msg::widgets_badge_sdh()),
-    ] {
+    let (forced, sdh) = crate::metadata::track_label::flags(&label, stream.forced, stream.sdh);
+    for (on, tag) in [(forced, crate::i18n::msg::widgets_tracks_forced()), (sdh, crate::i18n::msg::widgets_badge_sdh())] {
         if on {
             text = format!("{text} \u{b7} {tag}");
         }
+    }
+    // "Latin America", then what only the title says: "Commentary by the director".
+    let extra = label.detail(&stream.language_tag);
+    if !extra.is_empty() {
+        text = format!("{text} \u{b7} {extra}");
     }
     text
 }

@@ -17,11 +17,13 @@
 //! # The clock
 //!
 //! A sidecar's timestamps are file time, and on DIRECT PLAY `playpos_ns` is file time too (the
-//! rebase keeps it so across seeks). On a TRANSCODE the server burns the selection into the
-//! picture instead, so [`active`] answers nothing while its caller says the session is
-//! transcoding — otherwise a direct play that becomes a transcode mid-film (a DTS audio pick)
-//! would show the line twice. The fact is PASSED IN rather than read: the playback session is
-//! the frame's publication, and the draw that calls this already holds it.
+//! rebase keeps it so across seeks). On a TRANSCODE it is item time as well (it is what the
+//! progress report sends), and nothing else draws the line: the device profile tells the server
+//! never to burn a subtitle and the HLS stream carries none. So an external pick is drawn on both
+//! routes, and an EMBEDDED text track, which the server extracts on request, only while
+//! transcoding: on direct play the demuxer already delivers it and drawing both would double it.
+//! Which route is up is PASSED IN rather than read: the playback session is the frame's
+//! publication, and the draw that calls this already holds it.
 //!
 //! The draw asks on the SUBTITLE clock (`player::subtitle_clock_ns`, the playhead less the
 //! viewer's timing offset). Because the whole file is here, a sidecar is the one kind of track
@@ -70,6 +72,14 @@ struct Selection {
     stream_id: i64,
     key: String,
     codec: String,
+    /// The track is inside the container, so this file is only for a transcode.
+    embedded: bool,
+}
+
+impl Selection {
+    fn drawn(&self, transcoding: bool) -> bool {
+        transcoding || !self.embedded
+    }
 }
 
 enum Content {
@@ -79,6 +89,8 @@ enum Content {
 
 struct State {
     want: Option<Selection>,
+    /// `want` is an embedded track whose file nobody has asked for yet (see [`select`]).
+    deferred: bool,
     generation: u64,
     pending: Option<(u64, Selection)>,
     running: bool,
@@ -89,6 +101,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     want: None,
+    deferred: false,
     generation: 0,
     pending: None,
     running: false,
@@ -106,25 +119,58 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 /// Select the sidecar `stream_id`, fetching `key` from `server` unless that file is already
-/// loaded. MAIN THREAD.
-pub(crate) fn select(server: crate::registry::ServerId, stream_id: i64, key: String, codec: String) {
-    // Sidecars came from the old server. A Jellyfin stream carries its subtitles in-band.
-    select_with_fetch(server, stream_id, key, codec, |_, _, _| None);
+/// loaded. The file of an EMBEDDED track is asked for only once a transcode has to draw it: making
+/// it costs the server a read of the whole film, and a direct play never needs it. MAIN THREAD.
+pub(crate) fn select(
+    server: crate::registry::ServerId, stream_id: i64, key: String, codec: String, embedded: bool,
+) {
+    let selection = Selection {
+        server, stream_id, key, codec: codec.to_ascii_lowercase(), embedded,
+    };
+    if embedded && stream_id > 0 && !selection.key.is_empty() {
+        deselect();
+        let mut st = state();
+        st.want = Some(selection);
+        st.deferred = true;
+        return;
+    }
+    select_with_fetch(selection, fetch_file);
+}
+
+/// Ask for the file [`select`] put off, now that a transcode is drawing.
+fn fetch_deferred(transcoding: bool) {
+    let selection = {
+        let mut st = state();
+        if !transcoding || !std::mem::take(&mut st.deferred) {
+            return;
+        }
+        st.want.clone()
+    };
+    if let Some(selection) = selection {
+        select_with_fetch(selection, fetch_file);
+    }
+}
+
+fn fetch_file(server: crate::registry::ServerId, key: &str, _codec: &str) -> Option<Vec<u8>> {
+    if server != crate::jellyfin::SERVER_ID {
+        return None;
+    }
+    crate::jellyfin::client()?.get_media_bytes(key)
 }
 
 fn select_with_fetch(
-    server: crate::registry::ServerId, stream_id: i64, key: String, codec: String,
+    selection: Selection,
     fetch: impl Fn(crate::registry::ServerId, &str, &str) -> Option<Vec<u8>> + Send + 'static,
 ) {
-    if stream_id <= 0 || key.is_empty() {
+    if selection.stream_id <= 0 || selection.key.is_empty() {
         deselect();
         return;
     }
-    let selection = Selection { server, stream_id, key, codec: codec.to_ascii_lowercase() };
     {
         let mut st = state();
         st.generation = st.generation.wrapping_add(1);
         st.want = Some(selection.clone());
+        st.deferred = false;
         st.failed = None;
         st.pending = None;
         if matches!(&st.loaded, Some((source, _)) if *source == selection) {
@@ -185,14 +231,15 @@ pub(crate) fn deselect() {
     st.generation = st.generation.wrapping_add(1);
     st.pending = None;
     st.want = None;
+    st.deferred = false;
     st.failed = None;
 }
 
-/// Is a sidecar the selected subtitle? True from the pick, before its file has arrived — the
+/// Is an external sidecar the selected subtitle? True from the pick, before its file has arrived: the
 /// question is which KIND of track the viewer chose (it decides the timing offset's range,
 /// `player::subtitle_offset_range_ms`), not whether a cue is ready.
 pub(crate) fn selected() -> bool {
-    state().want.is_some()
+    state().want.as_ref().is_some_and(|w| !w.embedded)
 }
 
 /// Mark `stream_id` as the selected sidecar without fetching anything — for tests of what the
@@ -204,6 +251,7 @@ pub(crate) fn select_without_fetch_for_test(stream_id: i64) {
     st.pending = None;
     st.want = Some(Selection {
         server: crate::registry::ServerId::UNSET, stream_id, key: String::new(), codec: String::new(),
+        embedded: false,
     });
     st.failed = None;
 }
@@ -214,6 +262,7 @@ pub(crate) fn reset() {
     st.generation = st.generation.wrapping_add(1);
     st.pending = None;
     st.want = None;
+    st.deferred = false;
     st.loaded = None;
     st.failed = None;
 }
@@ -227,19 +276,17 @@ pub(crate) fn restore_server_selection(server: crate::registry::ServerId, meta: 
     let item = meta.playing()?;
     if let Some(s) = crate::metadata::server_selected_sidecar(item) {
         super::log(&format!("server-selected sidecar subtitle: sid={}", s.id));
-        select(server, s.id, s.key.clone(), s.codec.clone());
+        select(server, s.id, s.key.clone(), s.codec.clone(), false);
         return Some(s.id);
     }
     None
 }
 
-/// The line to draw at `now_ns`, if a sidecar is selected and this is a direct play.
+/// The line to draw at `now_ns`, if a sidecar is selected and this route draws it.
 pub(crate) fn active(now_ns: i64, transcoding: bool) -> Option<String> {
+    fetch_deferred(transcoding);
     let st = state();
-    if transcoding {
-        return None; // a transcode BURNS the selection; drawing it too would double the line
-    }
-    let want = st.want.as_ref()?;
+    let want = st.want.as_ref().filter(|w| w.drawn(transcoding))?;
     if let Some((source, why, at)) = &st.failed {
         if source == want && at.elapsed() < FAILURE_SHOWN {
             return Some(why.message().to_string());
@@ -251,13 +298,13 @@ pub(crate) fn active(now_ns: i64, transcoding: bool) -> Option<String> {
     }
 }
 
-/// The selected styled script on a direct play. It is the same immutable source through seeks
+/// The selected styled script, when this route draws it. It is the same immutable source through seeks
 /// and Off→On; render requests carry the current clock, so no cue is lost on a backward seek.
 pub(crate) fn ass_source(transcoding: bool) -> Option<Arc<super::ass::Source>> {
-    if transcoding { return None; }
+    fetch_deferred(transcoding);
     let mut st = state();
     let State { want, loaded, .. } = &mut *st;
-    let want = want.as_ref()?;
+    let want = want.as_ref().filter(|w| w.drawn(transcoding))?;
     match loaded {
         Some((selection, Content::Ass { source, font_generation })) if selection == want => {
             // The file can arrive before its movie's demuxer discovers attachments. Preserve
@@ -409,6 +456,64 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering::Relaxed;
 
+    fn pick(
+        server: crate::registry::ServerId, stream_id: i64, key: String, codec: String,
+        fetch: impl Fn(crate::registry::ServerId, &str, &str) -> Option<Vec<u8>> + Send + 'static,
+    ) {
+        let codec = codec.to_ascii_lowercase();
+        select_with_fetch(Selection { server, stream_id, key, codec, embedded: false }, fetch);
+    }
+
+    /// Nothing burns a subtitle here, so an external file is drawn on both routes. A track inside
+    /// the container comes off the demuxer on direct play and off its file while transcoding.
+    #[test]
+    fn an_embedded_track_is_drawn_from_its_file_only_while_transcoding() {
+        let _guard = crate::testlock::serial();
+        for embedded in [false, true] {
+            reset();
+            finish_download();
+            let selection = Selection {
+                server: crate::registry::ServerId::from_raw(0), stream_id: 3,
+                key: "k".into(), codec: "srt".into(), embedded,
+            };
+            select_with_fetch(selection, |_, _, _| Some(b"00:00:01 --> 00:00:03\nline\n".to_vec()));
+            finish_download();
+            assert_eq!(active(2_000_000_000, true).as_deref(), Some("line"), "embedded={embedded}");
+            assert_eq!(active(2_000_000_000, false).is_some(), !embedded, "embedded={embedded}");
+        }
+        reset();
+    }
+
+    /// The production fetch goes to the signed-in server with the token on it.
+    #[test]
+    fn a_picked_file_is_fetched_from_the_signed_in_server() {
+        let _guard = crate::testlock::serial();
+        reset();
+        finish_download();
+        let server = crate::jellyfin::MockServer::start(vec![
+            (200, r#"{"User":{"Id":"u-1","Name":"demo"},"AccessToken":"tok-1","ServerId":"s","SessionInfo":null}"#),
+            (200, "1\n00:00:01,000 --> 00:00:03,000\nhola\n"),
+        ]);
+        let origin = crate::origin::Origin::http("127.0.0.1", server.port as i32);
+        let client = crate::jellyfin::client::JfClient::new(origin, "dev".into());
+        client.authenticate_by_name("demo", "").unwrap();
+        crate::jellyfin::install(client);
+        let path = "/Videos/m1/ms1/Subtitles/2/0/Stream.srt";
+        select(crate::jellyfin::SERVER_ID, 2, path.into(), "subrip".into(), true);
+        finish_download();
+        assert!(active(2_000_000_000, false).is_none());
+        assert!(!state().running, "a direct play never asks for an embedded track's file");
+        assert!(!selected(), "it is still an embedded track, with that kind's timing range");
+        let _ = active(2_000_000_000, true);
+        finish_download();
+        let line = active(2_000_000_000, true);
+        crate::jellyfin::uninstall();
+        reset();
+        let requests = server.finish();
+        assert_eq!(line.as_deref(), Some("hola"));
+        assert!(requests[1].starts_with(&format!("GET {path} ")), "{}", requests[1]);
+    }
+
     fn finish_download() {
         let until = Instant::now() + Duration::from_secs(2);
         while state().running && Instant::now() < until {
@@ -426,11 +531,11 @@ mod tests {
         reset();
         finish_download();
         let server = crate::registry::ServerId::from_raw(0);
-        select_with_fetch(server, 42, "/library/streams/42".into(), "ass".into(),
+        pick(server, 42, "/library/streams/42".into(), "ass".into(),
             |_, _, _| Some(STYLED_SCRIPT.to_vec()));
         finish_download();
         let first = ass_source(false).expect("native script available");
-        assert!(ass_source(true).is_none(), "a server burn silences the native script");
+        assert!(ass_source(true).is_some(), "a transcode shows an external script too");
         for clock in [2_000_000_000, 80_000_000_000, 1_000_000_000] {
             assert_eq!(active(clock, false), None, "ASS never enters the plain renderer");
             assert_eq!(ass_source(false).unwrap().id, first.id, "seek keeps the whole script");
@@ -438,7 +543,7 @@ mod tests {
         deselect();
         assert!(!selected());
         assert!(ass_source(false).is_none());
-        select_with_fetch(server, 42, "/library/streams/42".into(), "ASS".into(),
+        pick(server, 42, "/library/streams/42".into(), "ASS".into(),
             |_, _, _| panic!("the same cached script must not be downloaded again"));
         assert!(Arc::ptr_eq(&ass_source(false).unwrap(), &first));
         reset();
@@ -451,7 +556,7 @@ mod tests {
         reset();
         finish_download();
         super::super::ass_source::reset();
-        select_with_fetch(crate::registry::ServerId::from_raw(0), 42,
+        pick(crate::registry::ServerId::from_raw(0), 42,
             "/library/streams/42".into(), "ass".into(), |_, _, _| Some(STYLED_SCRIPT.to_vec()));
         finish_download();
         let before = ass_source(false).unwrap();
@@ -480,7 +585,7 @@ mod tests {
         finish_download();
         let key = "/library/streams/42";
         for server in [0, 1] {
-            select_with_fetch(crate::registry::ServerId::from_raw(server), 42, key.into(), "srt".into(),
+            pick(crate::registry::ServerId::from_raw(server), 42, key.into(), "srt".into(),
                 move |_, _, _| Some(format!("00:00:01 --> 00:00:03\nserver {server}\n").into_bytes()));
             finish_download();
             assert_eq!(active(2_000_000_000, false), Some(format!("server {server}")));
@@ -499,7 +604,7 @@ mod tests {
         assert!(!state().running);
         let script = b"[Script Info]\nScriptType: v4.00+\n[Events]\n\
             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\pos(300,100)\\c&H0000FF&}SIGN\n";
-        select_with_fetch(crate::registry::ServerId::from_raw(0), 42,
+        pick(crate::registry::ServerId::from_raw(0), 42,
             "/library/streams/42.ass".into(), "ass".into(), move |_, _, _| Some(script.to_vec()));
         let until = Instant::now() + Duration::from_secs(2);
         while state().running && Instant::now() < until {
@@ -535,10 +640,10 @@ mod tests {
             }
         };
         let sid = crate::registry::ServerId::from_raw(0);
-        select_with_fetch(sid, 1, "old".into(), "srt".into(), fetch.clone());
+        pick(sid, 1, "old".into(), "srt".into(), fetch.clone());
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         reset();
-        select_with_fetch(sid, 1, "new".into(), "srt".into(), fetch);
+        pick(sid, 1, "new".into(), "srt".into(), fetch);
         let parallel = started_rx.recv_timeout(Duration::from_millis(100)).is_ok();
         release_tx.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(2);

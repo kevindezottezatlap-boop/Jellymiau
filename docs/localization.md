@@ -1,12 +1,13 @@
 # Help translate Butaca
 
-Butaca's interface is available in English, Spanish and Belarusian (official Cyrillic
-orthography). Help improve a translation or contribute another language through a pull request
+Butaca's interface ships in English, Spanish, French, German, Italian, Portuguese (Brazil), Dutch,
+Polish, Russian, Belarusian, Turkish, Indonesian, Vietnamese, Chinese (Simplified), Japanese and
+Korean. Belarusian uses the official Cyrillic orthography. Help improve a translation or contribute another language through a pull request
 at the upstream project page.
 
 ## Translate a message
 
-Catalogs live in `locales/en`, `locales/es` and `locales/be`, split by UI area. English is the
+Each language has a directory under `locales/`, named by its BCP-47 tag and split by UI area. English is the
 source: each scoped, stable key has a `value`, translator `description`, and optional typed
 `args`. The other languages contain the same keys with translated string or plural values.
 The compiler combines each language's files; file names organize ownership, not message identity.
@@ -61,7 +62,7 @@ the Library's TYPE menu, and the
 collection page's meta line and season marks. When one of these tests fails, shorten
 the wording; do not abbreviate it past readability.
 
-Review the affected screens with the desktop simulator. `BUTACA_LOCALE=es`, `be` or `en`
+Review the affected screens with the desktop simulator. `BUTACA_LOCALE=<tag>`
 selects a language for a simulator launch; `BUTACA_FORMAT_LOCALE=de-DE` exercises separate
 regional formatting. `BUTACA_LOCALE=qps-ploc` expands and accents text to reveal cramped
 layouts. These environment overrides do not operate in the shipping TV build.
@@ -70,20 +71,40 @@ Open a pull request describing which language and screens changed, and how you c
 wording and layout. Translations ship with app releases; the app does not download language packs.
 New translations and changes remain subject to language review.
 
+## When an English text changes
+
+The build refuses a missing or unknown key, but a changed English text leaves its translations
+saying the old thing. `locales/source-lock.json` records the English value each message was last
+translated from, and `ci/check-translations.py` fails while any of them differs. It runs in
+`make check` and before a release is tagged.
+
+1. Change the text in `locales/en` and update that key in every other language.
+2. Run `python3 ci/check-translations.py --accept`. It refuses while some language still carries its
+   old text for a changed message, and names it.
+3. If the old translation is still right (a typo fixed in English, say), add
+   `--still-right <key>`.
+
+A new or removed message needs step 2 as well.
+
 ## Adding a language
 
-Add a catalog directory using its BCP-47 language tag, translating all source keys. This currently
-also requires a code change: extend the compiler's locale list and plural requirements, the
-runtime language and preference enums, the Settings choices, and tests. Select CLDR plural rules
-for that language, add launcher metadata, and verify every character in both bundled font faces.
-The current renderer supports the shipped Latin and Cyrillic languages; Arabic/Hebrew and other
-scripts requiring shaping or bidirectional layout need renderer work before being offered.
+Add a catalog directory named by its BCP-47 tag with every source key translated, then add the
+language in three places: `LANGUAGES` in `rust-modules/build_support/catalog.rs` (with its CLDR
+plural categories), the `languages!` list in `rust-modules/src/i18n/mod.rs` in the same order, and
+`Language::parse` beside it. Add launcher metadata under `pkg/resources`. Tests hold the two lists
+together, check every character against the bundled fonts, and measure the fixed slots in every
+language.
+
+Latin and Cyrillic text is drawn by the interface faces; Chinese, Japanese and Korean fall back to
+`appfont-cjk.ttf`, whose Han glyphs are the Korean cut's. Traditional Chinese television locales
+read English, not the Simplified catalog. Arabic, Hebrew, Hindi, Bengali, Thai and other scripts
+that need shaping or right-to-left layout need renderer work before being offered.
 
 ## Runtime behavior
 
 The interface follows the television's own UI language. There is no in-app language setting and no
-stored preference: Spanish and Belarusian UI locales use their catalogs, and every other UI
-language resolves to English. Because nothing is persisted, signing out, deleting local data or
+stored preference: a shipped language uses its catalog, and every other UI language resolves to
+English. Because nothing is persisted, signing out, deleting local data or
 reinstalling cannot change the language, and changing the set's language needs no app-side step.
 
 At boot, the native Settings Service supplies `localeInfo.locales.UI`, `locales.FMT` and `clock`.

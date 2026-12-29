@@ -39,6 +39,7 @@
     },
     {
       "name": "account-menu",
+      "port": 32499,
       "free_regions": [[740, 468, 360, 42]],
       "tolerance_reason": "The mock server's loopback port is ephemeral and the centered server dialog renders that complete address under the active profile. Only its text box may move; the dialog title, selection, actions, profile chip and page behind still grade at 1.",
       "state": "The account menu open over a LANDED Home (the menu waits for 800 ms of rest, so the hero backdrop is in).",
@@ -87,6 +88,41 @@
       "outputs": [{"file": "ux-detail.jpg", "size": "1920x1080"}]
     },
     {
+      "name": "series",
+      "state": "The detail page of Sherlock Holmes (`@sherlock-holmes`), a part-watched SHOW: the meta row states a year range and a season count rather than a runtime, the primary control names the episode it would resume, and the season column stands beside the episode list.",
+      "triggers": {
+        "server": "0",
+        "detail": "@sherlock-holmes"
+      },
+      "expect": [
+        "detail: sid=0 rk=@sherlock-holmes"
+      ],
+      "outputs": [
+        {
+          "file": "ux-series.jpg",
+          "size": "1920x1080"
+        }
+      ]
+    },
+    {
+      "name": "series-seasons",
+      "state": "The same show scrolled onto its two-column block: the season cards at the left and the episode list beside them.",
+      "triggers": {
+        "server": "0",
+        "detail": "@sherlock-holmes",
+        "detailsec": "1"
+      },
+      "expect": [
+        "detail: sid=0 rk=@sherlock-holmes"
+      ],
+      "outputs": [
+        {
+          "file": "ux-series-seasons.jpg",
+          "size": "1920x1080"
+        }
+      ]
+    },
+    {
       "name": "signin",
       "state": "The sign-in screen with no server configured: the manual form on the right (server address focused with its placeholder, then user and password) and, under it, Connect and Sign in with a code. No `butaca-jellyfin` is written for this scene, so boot lands here; it arms no origin either, and the QR half of sign-in needs one, so the capture shows the form rather than a code nobody could scan.",
       "triggers": {"login": ""},
@@ -110,26 +146,26 @@
     },
     {
       "name": "site-glass",
-      "state": "The website's glass close-up, supersampled 3x. The Movies library publishes the server's own hubs, so the rows are its Continue Watching deck followed by Next Up; focus is seated on the second card of Next Up, which scrolls the seven Continue Watching posters up under the tab bar where they fill the capsule edge to edge. Measured across the bar, mean HSV saturation 0.28 and mean chroma 0.10, against 0.04 and 0.01 for the page under it, where the two Next Up stills stand at the left margin and everything to their right is bare. Crop in canvas pixels: centred on the bar, which the app centres on the canvas (canvas x 688 to 1233, centre 960): 880 wide, so 168 px of shelf shows either side, at the page's 5.5:1 desktop shape. The phone crop (site-glass-narrow) stays cut from the bar's left end.",
-      "triggers": {"library": "0", "libshelf": "1,1"},
+      "state": "The website's glass close-up, supersampled 3x. The Movies grid scrolled to its third row, so the row above passes UNDER the tab bar: the bar's slab and its capsules are drawn over poster artwork (His Girl Friday, Metropolis, Night of the Living Dead) and each capsule's edge samples the picture behind it. Crop in canvas pixels: the bar's own band, at the page's 5.5:1 desktop shape, wide enough to hold the pill and the chip either side of the centre the app keeps. The phone crop (site-glass-narrow) stays cut from the bar's left end.",
+      "triggers": {"library": "0", "libgrid": "2,2"},
       "render_scale": 3,
-      "expect": ["libshelf: focus seated on shelf 1 col 1", "hubs: landed"],
+      "expect": ["libgrid: focus seated at row 2 col 2", "hubs: landed"],
       "outputs": [{"file": "closeup-glass.jpg", "dest": "site", "crop": [520, 0, 880, 160]}]
     },
     {
       "name": "site-tiles",
-      "state": "The website's tiles close-up, supersampled 3x. The Movies library with focus on the third card of Recently Added Movies (Sprite Fright, captioned with its year, between Charge and Spring). Crop in canvas pixels: the three shelf cards with the caption under the focused one (matched on the hand cut's card edges to 0-1 px). Resampled to 0.75x: the page shows it at most 698 CSS px wide through the phone crop, which needs 1866 px at DPR 2, not 2540.",
-      "triggers": {"library": "0", "libshelf": "2,2"},
+      "state": "The website's tiles close-up, supersampled 3x. The Movies grid with focus on the third card of its first row (Sprite Fright, captioned with its year, between Charge and Spring): the focused card's ring, its neighbours' edges and the caption under it fill the crop. Resampled to 0.75x: the page shows it at most 698 CSS px wide through the phone crop, which needs 1866 px at DPR 2, not 2540.",
+      "triggers": {"library": "0", "libgrid": "0,2"},
       "render_scale": 3,
-      "expect": ["libshelf: focus seated on shelf 2 col 2", "hubs: landed"],
+      "expect": ["libgrid: focus seated at row 0 col 2", "hubs: landed"],
       "outputs": [{"file": "closeup-tiles.jpg", "dest": "site", "crop": [353.333, 220, 846.667, 513.333], "size": "1905x1155"}]
     },
     {
       "name": "site-glass-narrow",
-      "state": "The website's phone crop of the glass close-up: the same state as site-glass, supersampled 4x, cut from 13 canvas px left of the bar's left end (where the hand cut began). 4x because the phone layout shows it up to 698 CSS px wide, 1396 px at DPR 2, which the 3x cut (1120 px) could not fill. Measured over this narrower cut, mean HSV saturation 0.24 and mean chroma 0.08.",
-      "triggers": {"library": "0", "libshelf": "1,1"},
+      "state": "The website's phone crop of the glass close-up: the same state as site-glass, supersampled 4x, cut from 13 canvas px left of the bar's left end (where the hand cut began). 4x because the phone layout shows it up to 698 CSS px wide, 1396 px at DPR 2, which the 3x cut (1120 px) could not fill.",
+      "triggers": {"library": "0", "libgrid": "2,2"},
       "render_scale": 4,
-      "expect": ["libshelf: focus seated on shelf 1 col 1", "hubs: landed"],
+      "expect": ["libgrid: focus seated at row 2 col 2", "hubs: landed"],
       "outputs": [{"file": "closeup-glass-narrow.jpg", "dest": "site", "crop": [675, 0, 373.333, 176.667]}]
     },
     {
@@ -144,10 +180,11 @@
     },
     {
       "name": "settings",
+      "port": 32499,
       "free_regions": [[220, 440, 360, 50], [1635, 50, 110, 70]],
       "max_delta": 3,
       "tolerance_reason": "Two ephemeral facts are free: the mock server listens on a new loopback port in each capture, and the status clock is wall time. Only the server address box and clock box are free; every Settings pixel, including the title, cards, focus and synthetic ground, still grades at 3 or better.",
-      "state": "The Settings root on the synthetic flat capture ground: the display title in Fraunces, the real profile/version subtitle, and the four groups as two-column cards. The shared bar with its textual destinations and profile chip sits above. The synthetic ground makes this state byte-identical between captures and is not the product's ambient palette.",
+      "state": "The Settings root on the synthetic flat capture ground: the section rail down the left with its four stops, the display title in Fraunces above it, the real profile/version subtitle in the rail's column, and the four sections as one column of cards beside it. The shared bar with its textual destinations and profile chip sits above. The synthetic ground makes this state byte-identical between captures and is not the product's ambient palette.",
       "triggers": {"heropin": "0", "testpat": "flat:4", "settings": "root"},
       "expect": ["coldopen screen=settings"],
       "outputs": [{"file": "settings.jpg", "size": "1920x1080"}]

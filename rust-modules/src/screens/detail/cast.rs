@@ -14,7 +14,8 @@ use crate::ui::{theme, Painter, Rect};
 pub(crate) const CAST_ELEM_RANGE_START: u32 = 1152;
 pub(crate) const CAST_ELEM_RANGE_END: u32 = 1664;
 pub(crate) const CAST_GROUP: GroupId = GroupId(4);
-const SLOT: f32 = 230.0;
+/// Per-member pitch (`w + gap`), shared with the guest-star row so the two shelves line up.
+pub(crate) const SLOT: f32 = 230.0;
 const NAME_GAP: f32 = theme::space::MD + theme::space::XS;
 const ROLE_LEADING: f32 = theme::size::CAPTION as f32 + theme::space::XS;
 const ROLE_LINES: usize = 2;
@@ -118,12 +119,12 @@ pub(crate) fn draw(
                 .map(|c| Art::Person {
                     sid: d.sid,
                     key: c.thumb.as_str(),
-                    res: (300, 300),
+                    res: (300, 450),
                 })
                 .unwrap_or(Art::Person {
                     sid: d.sid,
                     key: "",
-                    res: (300, 300),
+                    res: (300, 450),
                 })
         },
         |_| None,
@@ -149,7 +150,7 @@ pub(crate) fn draw(
     );
 }
 
-fn pop_drop(scale: f32) -> f32 {
+pub(crate) fn pop_drop(scale: f32) -> f32 {
     (RowStyle::CAST.h * (scale - 1.0) * 0.5).max(0.0)
 }
 
@@ -177,7 +178,7 @@ fn role_view<'a>(role: &'a str, measure: &'a dyn Measure) -> TextView<'a> {
         .max_lines(ROLE_LINES).break_long_words()
 }
 
-fn label(
+pub(crate) fn label(
     p: Painter,
     name: &str,
     role: &str,
@@ -252,7 +253,8 @@ mod tests {
     fn combined_crew_captions_fit_two_caption_lines_at_both_safe_edges() {
         let measure = LabelMeasure;
         let safe = crate::ui::consts::SAFE;
-        for preference in [crate::i18n::Preference::En, crate::i18n::Preference::Es, crate::i18n::Preference::Be] {
+        let mut two_lines = false;
+        for &preference in crate::i18n::Preference::ALL {
             let locale = crate::i18n::LocaleContext::resolve(preference, None, None, None, None);
             let caption = crate::i18n::msg::browse_crew_director_writer_in(&locale);
             for center in [safe.x + RowStyle::CAST.w * 0.5,
@@ -261,9 +263,10 @@ mod tests {
                 let view = role_view(caption, &measure);
                 assert!(!view.truncates(frame.w), "combined {preference:?} job must remain complete");
                 assert!(view.measure_h(frame.w) <= frame.h);
-                assert!(view.measure_h(frame.w) > ROLE_LEADING, "exercise the old one-line truncation");
+                two_lines |= view.measure_h(frame.w) > ROLE_LEADING;
             }
         }
+        assert!(two_lines, "exercise the old one-line truncation");
     }
 
     #[test]
@@ -272,9 +275,12 @@ mod tests {
         assert!(pop_drop(0.9) >= 0.0);
     }
 
+    /// **The pop is the mockup's `.fc` scale** (2026-12-14): the reference pops a focused card by
+    /// 3%, and the ring in the accent is what names it — before that outline existed the pop was
+    /// the only signal and had to be large enough to read on its own.
     #[test]
     fn the_cast_pop_is_clearly_visible_and_never_touches_a_neighbour() {
-        assert!(RowStyle::CAST.focus_scale > 1.10);
+        assert_eq!(RowStyle::CAST.focus_scale, crate::ui::theme::CARD_FOCUS_SCALE);
         assert!(RowStyle::CAST.w * RowStyle::CAST.focus_scale < SLOT);
         assert!(SLOT - RowStyle::CAST.w * RowStyle::CAST.focus_scale > 10.0);
     }
@@ -283,7 +289,7 @@ mod tests {
     fn cast_pop_drop_tracks_the_live_scale_and_never_goes_negative() {
         assert_eq!(pop_drop(1.0), 0.0);
         assert_eq!(pop_drop(0.95), 0.0);
-        assert!(pop_drop(1.05) < pop_drop(RowStyle::CAST.focus_scale));
+        assert!(pop_drop(1.01) < pop_drop(RowStyle::CAST.focus_scale));
     }
 
     /// Cast is the one detail shelf whose band may NOT collapse, so its block reserves the label

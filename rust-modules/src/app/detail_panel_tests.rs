@@ -67,7 +67,7 @@ fn a_detail_panel_parks_across_a_push_and_returns_with_the_same_instance() {
         &mut d,
         host,
         Some((here, "m1")),
-        crate::screens::registry::ContentPanel::AltSources { anchor: [300.0f32, 800.0, 300.0, 60.0].map(f32::to_bits) },
+        crate::screens::registry::ContentPanel::AltSources { anchor: [300.0f32, 800.0, 300.0, 60.0].map(f32::to_bits), versions: false },
     );
     run(&mut d, &mut rig, &mut t, detail_arg("m1"), 40);
     let panel = d.nav.modals.surfaces.first().expect("the picker is up").entry.id;
@@ -177,6 +177,7 @@ fn an_alt_sources_anchor_travels_on_its_arg() {
         sid: crate::registry::ServerId::UNSET,
         rk: "m1".into(),
         anchor: [x, y, 300.0, 60.0].map(f32::to_bits),
+        versions: false,
     };
     let high = AltSourcesScreen::new(
         EntryId(1),

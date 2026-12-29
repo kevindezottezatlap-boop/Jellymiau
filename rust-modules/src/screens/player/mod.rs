@@ -145,6 +145,8 @@ pub(crate) struct PlayerScreen {
     pub(crate) row: TransportRow,
     /// The Up Next auto-advance countdown (`up_next`'s `DEADLINE`/`CANCELLED`).
     pub(crate) up_next: Countdown,
+    /// How long playback has gone on with nobody at the remote. Outlives an episode: the page does.
+    pub(crate) unattended: crate::ui::up_next::Unattended,
     /// This frame's control-row occupant, sampled ONCE by the loop and pushed here (`slot()`'s own
     /// doc: `playpos_ns` is written by LG's media thread and `player::pump` runs between the input
     /// handlers and the draw, so re-deriving it per call site let a keypress dispatch to a control
@@ -181,6 +183,7 @@ impl PlayerScreen {
             scrub: Scrub::IDLE,
             row: TransportRow::new(),
             up_next: Countdown::default(),
+            unattended: Default::default(),
             slot: ControlSlot::Discs { next: false },
             busy: crate::ui::player_hud::Busy::None,
             transport: true,
@@ -262,6 +265,7 @@ impl PlayerScreen {
             self.hud.nav.tab,
             now,
             self.transport,
+            self.hud.pointed,
             measure,
             meta,
             back_focused,
@@ -316,7 +320,12 @@ impl PlayerScreen {
             }
         }
         if hud_drawn && !player_hud::readout_owns_frame(self.busy) {
-            crate::ui::widgets::back_control_stop(f, self.entry, crate::screens::registry::HEADER_CRUMB);
+            crate::ui::widgets::back_control_stop_at(
+                f,
+                self.entry,
+                crate::screens::registry::HEADER_CRUMB,
+                crate::ui::player_hud::back_disc_rect(),
+            );
         }
     }
 
@@ -582,8 +591,21 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                 // segment. Stepped for the whole route, not per-overlay: the countdown must keep
                 // running whichever panel is up (`up_next::tick`).
                 let was_armed = self.up_next.armed();
-                self.up_next.tick(self.slot, tick.ms, crate::route::up_next_auto_advances());
+                let remaining_ms = {
+                    let dur = crate::player::duration_ns();
+                    (dur > 0).then(|| (dur - crate::player::playpos_ns()).max(0) / 1_000_000)
+                };
+                // A countdown already running is left to finish: the question comes with the next card.
+                self.up_next.asking = !self.up_next.armed()
+                    && crate::route::goes_on_by_itself(H::session(cx))
+                    && self.unattended.due(crate::route::still_watching());
+                self.up_next.tick(self.slot, tick.ms, crate::route::goes_on_by_itself(H::session(cx)),
+                    remaining_ms);
                 if !was_armed && self.up_next.armed() {
+                    // The card went up when the credits began, and the HUD has hidden since if they
+                    // run longer than its linger. An unseen countdown is refused by the cancel rule
+                    // on the next frame, so the player would close instead of going on.
+                    self.hud.raise_for_offer(tick.ms, self.slot.primary_btn());
                     if let Some(next) = crate::route::up_next(H::session(cx)) {
                         // The tile went up: the only moment the app commits to an auto-advance.
                         // The screenshot scenes assert on this instead of guessing from pixels.
@@ -628,8 +650,13 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
                     // HUD requires deliberate net displacement, so Magic Remote sub-pixel drift cannot
                     // re-arm it. `app/run.rs`'s own motion arm did this and then RETURNED, so the page
                     // never saw a pointer event at all.
-                    InputKind::Pointer { x, y, .. } => {
+                    InputKind::Pointer { x, y, hit, .. } => {
                         self.hud.note_pointer_motion(*x, *y, input.at.ms);
+                        // A pointer over a transport control gives it a pointed face (#493). They
+                        // ignore hover (focus never parks on them), so this screen tracks which
+                        // one the pointer is over from the hit map's own answer.
+                        self.hud.pointed = (*hit)
+                            .filter(|e| (player_hud::ELEM_ROW_BASE..player_hud::ELEM_FAILURE_BASE).contains(e));
                         self.publish();
                         Handled::Yes
                     }
@@ -710,6 +737,7 @@ impl PlayerScreen {
         fx: &mut Effects<'_, H>,
     ) -> Handled {
         use player_hud::{ELEM_FAILURE_BASE, ELEM_FAILURE_END, ELEM_ROW_BASE, ELEM_SCRUB, ELEM_TAB_BASE};
+        self.hud.forget_back();
         let failed = crate::ui::player_hud::transport_hidden(ps);
         let Some(elem) = hit else {
             // **A click that lands on no control at all toggles play/pause** — the `else` arm of
@@ -837,6 +865,9 @@ impl PlayerScreen {
         meta: crate::metadata::MetadataView<'_>,
     ) -> Handled {
         use consts::Key;
+        if edge == Edge::Down && !matches!(key, Key::Back) {
+            self.hud.forget_back();
+        }
         // **A terminal failure owns the whole frame, so almost nothing may be driven on it.**
         // `draw_hud` returns before painting anything under a `Failed` read-out, and a control
         // that is not drawn must not be activatable — two blind presses (DOWN, OK) once opened the
@@ -883,16 +914,6 @@ impl PlayerScreen {
                 }
                 Handled::Yes
             }
-            // The STOP key and a plain BACK (nothing else open — an overlay's own BACK is answered
-            // by `PlayerOverlayScreen::key` before this screen ever sees the press, since the
-            // overlay is a SURFACE and owns input while it is up) both perform the same ritual
-            // `key_back`/the Stop arm did.
-            // BACK leaves the playback ONLY when nothing is on top of it. A surface over the
-            // page owns the dismissal: `PlayerOverlayScreen::key` answers `Key::Back` with its own
-            // `dismiss`, and if that press still reaches this arm (the surface is gone by the time
-            // it runs, or the two are delivered in the same frame) leaving the film would throw
-            // away the playback the viewer was watching, and the position with it (#357).
-            //
             // STOP is NOT guarded: it is a deliberate stop, not a "get me out of this layer".
             Key::Stop => {
                 if edge == Edge::Down {
@@ -900,9 +921,21 @@ impl PlayerScreen {
                 }
                 Handled::Yes
             }
+            // **BACK clears before it leaves (#492).** An overlay surface answers BACK first (it is
+            // the topmost input owner, so `PlayerOverlayScreen::key` dismisses it before this screen
+            // sees the press). Here, with no surface on top, a VISIBLE transport is dismissed (the
+            // press is spent clearing the HUD, and playback keeps running), and only a bare player —
+            // the HUD already gone — returns to the page the playback was started from. `visible_at_press`
+            // is the sample `note_fresh_press` took before clearing `dismissed`, so it answers "was
+            // the transport on screen when BACK arrived" honestly. A second BACK in a row leaves
+            // whatever is on screen (`HudState::back`).
             Key::Back => {
-                if edge == Edge::Down && self.hud_policy == HudPolicy::Normal {
-                    Self::ask(fx, PlayerReq::Exit);
+                if edge == Edge::Down {
+                    if self.hud.back(now) {
+                        Self::ask(fx, PlayerReq::Exit);
+                    } else {
+                        self.publish();
+                    }
                 }
                 Handled::Yes
             }
@@ -987,7 +1020,7 @@ impl PlayerScreen {
             self.scrub.disengage();
         }
         if hide {
-            self.hud.dismiss();
+            self.hud.dismiss_by_key(now);
         } else {
             self.hud.extend(now, input::HUD_LINGER_MS);
         }
@@ -1767,8 +1800,42 @@ mod step_ladder_tests {
         (handled, reqs)
     }
 
+    /// Deliver one pointer-motion event (the hit map already resolved to `hit`), and return just
+    /// the pointed disc it left behind - `step`'s pointer arm tracks it, not the focus engine.
+    fn pointer_hit(page: &mut PlayerScreen, hit: Option<u32>) -> Option<u32> {
+        let mut out = Vec::new();
+        let mut present = crate::ui::present::Present::new();
+        let ev = ScreenEvent::<TestHost>::Input(InputEvent {
+            kind: InputKind::Pointer { x: 0.0, y: 0.0, hit },
+            at: Tick { ms: 1_000, dt_us: 0 },
+            source: Source::Sdl,
+        });
+        let _ = page.step(
+            &ev,
+            &cx(),
+            &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
+        );
+        page.hud.pointed
+    }
+
     fn fresh(page: &mut PlayerScreen) {
         page.hud.visible_at_press = true;
+    }
+
+    /// **#493: a pointer over a disc or a tab marks it as pointed; anywhere else clears it.** They
+    /// ignore pointer hover (`Hover::Ignore`), so this screen tracks the pointer's hit itself
+    /// and hands it to `draw_hud`, which gives that disc its distinct pointed face.
+    #[test]
+    fn a_pointer_over_a_disc_or_a_tab_marks_it_pointed_and_nowhere_else_does() {
+        let _g = crate::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY);
+        assert_eq!(pointer_hit(&mut page, Some(player_hud::ELEM_ROW_BASE + 2)), Some(player_hud::ELEM_ROW_BASE + 2));
+        assert_eq!(pointer_hit(&mut page, Some(player_hud::ELEM_ROW_BASE)), Some(player_hud::ELEM_ROW_BASE));
+        assert_eq!(pointer_hit(&mut page, Some(player_hud::ELEM_TAB_BASE + 1)), Some(player_hud::ELEM_TAB_BASE + 1));
+        // the scrubber band, the picture itself: neither is one of these controls.
+        assert_eq!(pointer_hit(&mut page, Some(player_hud::ELEM_SCRUB)), None);
+        assert_eq!(pointer_hit(&mut page, Some(player_hud::ELEM_TAB_BASE)), Some(player_hud::ELEM_TAB_BASE));
+        assert_eq!(pointer_hit(&mut page, None), None);
     }
 
     /// The census's other half: a control the frame does NOT draw registers no stop, so a click
@@ -1980,7 +2047,7 @@ mod step_ladder_tests {
         page.record_stops(&mut f, true);
         let stop = f.stops().iter().find(|stop| stop.key.elem == crate::screens::registry::HEADER_CRUMB)
             .expect("the visible Back control registers a pointer stop");
-        let frame = crate::ui::widgets::CHIP_FRAME;
+        let frame = crate::ui::player_hud::back_disc_rect();
         assert_eq!([stop.rect.x, stop.rect.y, stop.rect.w, stop.rect.h], [frame.x, frame.y, frame.w, frame.h]);
         assert!(matches!(stop.hover, crate::ui::screen::Hover::Focus));
         let (handled, reqs) = click(&mut page, crate::screens::registry::HEADER_CRUMB);
@@ -1988,38 +2055,44 @@ mod step_ladder_tests {
         assert_eq!(reqs, vec![PlayerReq::Exit]);
     }
 
-    /// STOP and a plain BACK both ask to leave the player — port of the Stop arm and `key_back`'s
-    /// Route::Player arm (`exit_player`, unreachable from a host test directly since it pulls in
-    /// the Starfish/ACB seam — this is the request it is now reached through).
+    /// **#492: BACK clears before it leaves.** A bare BACK with nothing on screen returns to the
+    /// page the playback started from (the same `Exit` the drawn Back control and STOP raise). A
+    /// BACK that finds the transport on screen is spent dismissing it instead - one press for the
+    /// HUD, the next for the exit.
     #[test]
-    fn stop_and_back_both_ask_to_exit() {
+    fn back_exits_a_bare_player_and_first_dismisses_a_visible_transport() {
         let _g = crate::testlock::serial();
-        for wcode in [WCODE_STOP, WCODE_BACK] {
-            let mut page = PlayerScreen::new(ENTRY);
-            let (handled, reqs) = press(&mut page, 0, wcode, Edge::Down);
-            assert_eq!(handled, Handled::Yes);
-            assert_eq!(reqs, vec![PlayerReq::Exit], "wcode {wcode}");
-        }
+        // Nothing on screen (the HUD auto-hid, `visible_at_press` false): BACK leaves.
+        let mut page = PlayerScreen::new(ENTRY);
+        let (handled, reqs) = press(&mut page, 0, WCODE_BACK, Edge::Down);
+        assert_eq!(handled, Handled::Yes);
+        assert_eq!(reqs, vec![PlayerReq::Exit], "a bare BACK returns to the previous page");
+
+        // The transport was on screen when BACK arrived: it is dismissed, playback keeps running.
+        let mut page = PlayerScreen::new(ENTRY);
+        fresh(&mut page);
+        let (handled, reqs) = press(&mut page, 0, WCODE_BACK, Edge::Down);
+        assert_eq!(handled, Handled::Yes);
+        assert!(
+            !reqs.iter().any(|r| matches!(r, PlayerReq::Exit)),
+            "BACK over the HUD clears it, not exits: {reqs:?}"
+        );
+        assert!(page.hud.dismissed, "the transport is dismissed");
     }
 
-    /// #357: with a surface over the page, BACK dismisses that surface and the film keeps
-    /// playing. Only a BACK on a bare player leaves the playback.
+    /// STOP always exits - it is a deliberate stop, not a "get me out of this layer", whatever is
+    /// on screen.
     #[test]
-    fn back_over_a_surface_does_not_leave_the_playback() {
+    fn stop_exits_the_playback() {
         let _g = crate::testlock::serial();
-        for policy in [HudPolicy::Lifted, HudPolicy::Hidden] {
-            let mut page = PlayerScreen::new(ENTRY);
-            page.set_hud_policy(policy);
-            let (handled, reqs) = press(&mut page, 0, WCODE_BACK, Edge::Down);
-            assert_eq!(handled, Handled::Yes, "the press is consumed either way");
-            assert!(
-                !reqs.iter().any(|r| matches!(r, PlayerReq::Exit)),
-                "{policy:?}: BACK must not leave the playback, got {reqs:?}"
-            );
-        }
-        // …and STOP still stops, because it is not a "get me out of this layer".
         let mut page = PlayerScreen::new(ENTRY);
-        page.set_hud_policy(HudPolicy::Lifted);
+        let (handled, reqs) = press(&mut page, 0, WCODE_STOP, Edge::Down);
+        assert_eq!(handled, Handled::Yes);
+        assert_eq!(reqs, vec![PlayerReq::Exit]);
+
+        // …and it stays an exit even with the transport up (unlike BACK, which clears first).
+        let mut page = PlayerScreen::new(ENTRY);
+        fresh(&mut page);
         let (_, reqs) = press(&mut page, 0, WCODE_STOP, Edge::Down);
         assert!(reqs.iter().any(|r| matches!(r, PlayerReq::Exit)), "{reqs:?}");
     }
@@ -2285,6 +2358,25 @@ mod scrub_ownership_tests {
         run(page, ScreenEvent::Tick(Tick { ms, dt_us: 16_000 }))
     }
 
+    /// Credits longer than the HUD's linger: the card has hidden by the time the countdown arms, so
+    /// arming brings it back with the ring on *Next episode*, or the cancel rule refuses it.
+    #[test]
+    fn a_countdown_that_arms_behind_a_hidden_hud_brings_the_card_back() {
+        use crate::metadata::{Marker, MarkerKind};
+        let _g = crate::testlock::serial();
+        let mut page = PlayerScreen::new(crate::ui::machine::EntryId(1));
+        page.slot = player_hud::slot_for(Some(Marker {
+            kind: MarkerKind::Credits, start_ms: 1_000, end_ms: 60_000, final_seg: true,
+        }), true);
+        page.hud.dismissed = true;
+        assert_eq!(page.hud.nav.focus, 0, "the hidden HUD rests on the scrubber");
+        tick(&mut page, 50_000);
+        assert!(page.up_next.armed(), "the countdown is running");
+        assert!(!page.hud.dismissed && page.hud.until > 50_000, "and it can be seen");
+        assert!(crate::ui::up_next::countdown_may_run(
+            true, page.hud.nav.focus == 1, page.hud.nav.btn), "the next frame would refuse it");
+    }
+
     /// Every request that MOVES THE PLAYHEAD, whichever variant carries it — so a case counts
     /// seeks rather than asserting on one spelling of them.
     fn seeks(reqs: Vec<PlayerReq>) -> Vec<PlayerReq> {
@@ -2509,6 +2601,29 @@ mod scrub_ownership_tests {
         assert!(reqs.is_empty());
 
         crate::player::SHARED.pb_state.store(was, Relaxed);
+    }
+
+    /// The Magic Remote moves under the thumb that presses BACK: the transport stays down for a
+    /// second, and the next BACK leaves even when a later movement has brought it back.
+    #[test]
+    fn two_backs_leave_the_player_with_a_restless_pointer() {
+        let _g = crate::testlock::serial();
+        let _f = Fixture::new(false);
+        let mut page = page_on_the_bar();
+        page.hud.visible_at_press = true;
+        let (_, reqs) = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000);
+        assert!(reqs.is_empty(), "the first only hides: {reqs:?}");
+        for (ms, x) in [(1_020, 100.0), (1_500, 200.0), (1_990, 300.0)] {
+            pointer(&mut page, InputKind::Pointer { x, y: 100.0, hit: None }, ms);
+            assert!(page.hud.dismissed, "{ms}");
+        }
+        for (ms, x) in [(2_100, 400.0), (2_120, 420.0)] {
+            pointer(&mut page, InputKind::Pointer { x, y: 100.0, hit: None }, ms);
+        }
+        assert!(!page.hud.dismissed, "after the wait the pointer works again");
+        page.hud.visible_at_press = true;
+        let (_, reqs) = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 2_500);
+        assert_eq!(reqs, vec![PlayerReq::Exit]);
     }
 
     #[test]

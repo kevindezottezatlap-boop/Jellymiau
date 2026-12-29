@@ -61,6 +61,12 @@ pub(crate) const MAX_SHELF_ITEMS: usize = 24;
 /// (`app::input::activate_card`), because the page it opens is the item whose Play the window is.
 pub(crate) const KIND_MOVIE: c_int = 0;
 
+/// `skip_serializing_if` for a frame the payload never stated: an ABSENT width/height and a zero
+/// one are the same fact, and a recording that predates the field must re-encode without it.
+fn frame_unknown(value: &c_int) -> bool {
+    *value == 0
+}
+
 pub(crate) const KIND_COLLECTION: c_int = 4;
 
 /// Items asked of each hub endpoint, per source. `/hubs?count=` is items-per-hub, so this bounds
@@ -88,6 +94,23 @@ pub struct CatalogMovie {
     pub(crate) title: String,
     pub(crate) year: c_int,
     pub(crate) rating: String,
+    /// The item's GENRES, in the server's order — the home hero's meta row states them as a chip.
+    /// Empty when the payload carried none (an old server, or a listing that did not ask).
+    ///
+    /// **Optional on the wire, and OMITTED when it has nothing to say.** A recording made before
+    /// this field existed must still round-trip canonically (`metadata::record::validate`), which
+    /// a `#[serde(default)]` alone cannot do: the old reply decodes, then re-encodes WITH the key
+    /// and the check calls it drift. Skipping the default is what makes "absent" and "empty" one
+    /// value on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) genres: Vec<String>,
+    /// The selected file's video frame, for the quality chip. ZERO when the payload carried no
+    /// `MediaSources`; the badge then simply is not drawn, exactly as a missing rating is not.
+    /// Optional-and-omitted for the same reason as [`CatalogMovie::genres`].
+    #[serde(default, skip_serializing_if = "frame_unknown")]
+    pub(crate) width: c_int,
+    #[serde(default, skip_serializing_if = "frame_unknown")]
+    pub(crate) height: c_int,
     pub(crate) dur_ns: i64,
     pub(crate) part: String,
     pub(crate) thumb: String,
@@ -132,6 +155,23 @@ pub struct CatalogMovie {
     /// A collection's member count (`childCount`) — its tile's caption, "12 items". 0 on every
     /// other kind, where the listing's count fields mean leaves rather than members.
     pub(crate) child_count: i64,
+    /// `UserData.IsFavorite`. No card draws it; the detail page opens with it.
+    /// Optional-and-omitted for the same reason as [`CatalogMovie::genres`], like the next one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) favorite: bool,
+    /// What there is to choose between in the item's file. `None` when the listing named no
+    /// streams (a show, or a query without `MediaSources`), which is not "nothing to choose".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) streams: Option<StreamCounts>,
+}
+
+/// How many tracks and versions an item offers, counted by the detail record's own rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StreamCounts {
+    pub(crate) audio: u32,
+    pub(crate) subtitles: u32,
+    pub(crate) versions: u32,
 }
 
 impl CatalogMovie {
@@ -150,6 +190,13 @@ impl CatalogMovie {
             && self.resume_ms * 1_000_000 < self.dur_ns)
             .then(|| (self.resume_ms as f32 * 1_000_000.0 / self.dur_ns as f32).clamp(0.0, 1.0))
     }
+}
+
+/// The card for `(sid, rk)` among `items`.
+pub(crate) fn find_card<'a>(
+    items: impl IntoIterator<Item = &'a CatalogMovie>, sid: ServerId, rk: &str,
+) -> Option<&'a CatalogMovie> {
+    items.into_iter().find(|m| crate::registry::same_item((m.sid, &m.rk), (sid, rk)))
 }
 
 // Published as one immutable allocation, on the main thread. Owned readers retain the Arc,
@@ -349,6 +396,20 @@ impl HubsSnapshot {
         Self { data: Arc::new(HomeCatalog::default()), generation: 0, state: HubState::Loading }
     }
 
+    /// A publication holding exactly these shelves, each a `(hub_id, rows)` pair.
+    #[cfg(test)]
+    pub(crate) fn with_shelves_for_test(shelves: Vec<(&str, Vec<CatalogMovie>)>) -> Self {
+        let mut data = HomeCatalog::default();
+        for (hub_id, rows) in shelves {
+            data.hubs.push(HubRow {
+                title: hub_id.into(), hub_id: hub_id.into(), key: String::new(), source: String::new(),
+                total: rows.len(), start: data.items.len(), len: rows.len(),
+            });
+            data.items.extend(rows);
+        }
+        Self { data: Arc::new(data), generation: 1, state: HubState::Ready }
+    }
+
     pub(crate) fn view(&self) -> HubsView<'_> {
         HubsView { data: &self.data, generation: self.generation, state: self.state }
     }
@@ -430,7 +491,16 @@ impl<'a> HubsView<'a> {
     /// Server-scoped catalog lookup by `(sid, rk)`, over the retained publication rather than a
     /// global — see [`index_of_rk`]'s doc for why the scan must not compare `rk` alone.
     pub(crate) fn find(self, sid: ServerId, rk: &str) -> Option<&'a CatalogMovie> {
-        self.data.items.iter().find(|m| crate::registry::same_item((m.sid, &m.rk), (sid, rk)))
+        find_card(&self.data.items, sid, rk)
+    }
+
+    /// The episode a started show would continue with, as Continue Watching and Next Up state it.
+    pub(crate) fn next_episode(self, sid: ServerId, show_rk: &str) -> Option<&'a CatalogMovie> {
+        self.data.hubs.iter()
+            .filter(|hub| matches!(hub.hub_id.as_str(), "home.continue" | "jf.nextup"))
+            .filter_map(|hub| self.data.items.get(hub.start..hub.start.checked_add(hub.len)?))
+            .flatten()
+            .find(|m| m.kind == 3 && crate::registry::same_item((m.sid, &m.show_rk), (sid, show_rk)))
     }
 }
 
@@ -513,9 +583,22 @@ fn request_refetch_hubs_with_scope(state: &mut CatalogState, adapter: &Arc<Catal
 pub(crate) enum LocalEdit {
     /// The item is now watched (`true`) or unwatched (`false`), everywhere it appears.
     Watched(bool),
+    /// The item's heart, which only the detail page draws and every card carries to it.
+    Favorite(bool),
     /// The item has been hidden from Continue Watching (`removeFromContinueWatching`) — it leaves
     /// the deck and NOTHING else about it changes, which is exactly what that endpoint does.
     LeftTheDeck,
+}
+
+impl LocalEdit {
+    /// The edit's effect on one matching card. Leaving the deck changes no card.
+    pub(crate) fn apply(self, m: &mut CatalogMovie) {
+        match self {
+            LocalEdit::Watched(on) => set_watched(m, on),
+            LocalEdit::Favorite(on) => m.favorite = on,
+            LocalEdit::LeftTheDeck => {}
+        }
+    }
 }
 
 /// Apply `edit` to every shelf row naming `(sid, rk)` and re-commit Home under the retained Browse
@@ -567,17 +650,17 @@ fn edit_item_with_scope(
 fn apply_edit(b: &mut SourceBuild, sid: ServerId, rk: &str, edit: LocalEdit) -> bool {
     let mine = |m: &CatalogMovie| crate::registry::same_item((m.sid, &m.rk), (sid, rk));
     match edit {
-        LocalEdit::Watched(on) => {
+        LocalEdit::Watched(_) | LocalEdit::Favorite(_) => {
             let mut hit = false;
             for c in b.cw.iter_mut() {
                 if mine(&c.m) {
-                    set_watched(&mut c.m, on);
+                    edit.apply(&mut c.m);
                     hit = true;
                 }
             }
             for m in b.shelves.iter_mut().flat_map(|s| s.items.iter_mut()) {
                 if mine(m) {
-                    set_watched(m, on);
+                    edit.apply(m);
                     hit = true;
                 }
             }

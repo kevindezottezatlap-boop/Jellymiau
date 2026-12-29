@@ -51,6 +51,8 @@ pub(crate) enum AppFx {
     Home(HomeReq),
     /// Library-page semantic requests. The bridge owns navigation/player/item-menu execution.
     Library(LibraryReq),
+    /// Playlists-page semantic requests. The bridge owns navigation and playback execution.
+    Playlists(PlaylistsReq),
     Search(SearchReq),
     /// Player-route requests — what an overlay panel on the player's own `ModalStack` asks of the
     /// loop, because the thing being asked for needs the `MainThread` token, the route or the
@@ -70,8 +72,18 @@ pub(crate) enum PreferenceCmd {
     SubtitleBackground { step: u8, reply: std::sync::mpsc::Sender<bool> },
     UpNext { policy: crate::server::session::UpNextPolicy, reply: std::sync::mpsc::Sender<bool> },
     UpNextWindow { seconds: i64, reply: std::sync::mpsc::Sender<bool> },
+    StillWatching { episodes: u8, reply: std::sync::mpsc::Sender<bool> },
     /// What a server-marked intro or credits segment does when the playhead reaches it (#370).
     MarkerPolicy { policy: crate::server::session::MarkerPolicy, reply: std::sync::mpsc::Sender<bool> },
+    /// The Ajustes/Apariencia controls (2026-12-14): UI text size, card labels, blurred backdrop,
+    /// the bar's clock and the hero's trailer autoplay.
+    TextScale { step: u8, reply: std::sync::mpsc::Sender<bool> },
+    CardLabels { mode: u8, reply: std::sync::mpsc::Sender<bool> },
+    BackdropBlur { on: bool, reply: std::sync::mpsc::Sender<bool> },
+    ShowClock { on: bool, reply: std::sync::mpsc::Sender<bool> },
+    TrailerAutoplay { on: bool, reply: std::sync::mpsc::Sender<bool> },
+    Theme { index: u8, reply: std::sync::mpsc::Sender<bool> },
+    Accent { index: u8, reply: std::sync::mpsc::Sender<bool> },
 }
 
 /// **What the item context menu asks of the loop**, once its own `step` has resolved the pressed
@@ -162,6 +174,12 @@ pub(crate) enum PlayerReq {
     /// take the playback session's `&mut`, which a screen never has (§2.2) — so the panel decides
     /// and the loop performs, exactly as every other request in this enum.
     CommitTrack(crate::ui::track_menu::TrackCommit),
+    /// **Re-read the playing item's subtitle list.** A subtitle downloaded from a provider is
+    /// indexed by the server asynchronously, so the record the track menu reads is stale the moment
+    /// the POST returns; the panel that downloaded it asks for this and the loop runs the store's
+    /// command. No payload: the ids are the SESSION's (`route::cur_rk`/`cur_sid`/`cur_media_source`),
+    /// which only the loop may read whole.
+    RefreshPlayingSubs,
     /// **Present one of the player's overlays directly** (restructure phase 12) — the tabs row's OK
     /// (`OverlayKind::Info`/`::Chapters`, the old `key_ok`'s `focus == 2` arm) and the failure
     /// read-out's own recovery escape (`OverlayKind::More { quality: true }`, the old
@@ -243,13 +261,36 @@ pub(crate) enum LibraryReq {
     Account,
     Tab(HomeTab),
     BackToHome { kind: crate::stores::browse::SecKind },
-    /// A detail page's genre chip: open the Library filtered by that genre.
-    OpenGenre(String),
+    /// **A tab of a library's own bar** (2026-12-14): `Main` is the Library page, every other
+    /// view is its listing over the shared paged grid.
+    View { kind: crate::stores::browse::SecKind, view: crate::collection::LibView },
+}
+
+/// **Bounded actions emitted by the owned Playlists page.** The page names the item; the loop
+/// performs the play, exactly as [`HomeReq`]/[`LibraryReq`] do for their screens — a playlist row
+/// carries no `part`/`vcodec`/`acodec`, so the play must be resolved from the server's own stream
+/// metadata rather than invented at the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaylistsReq {
+    /// OK on an entry: play it. `part`/`vcodec`/`acodec` are the row's own PRIMARY version, which
+    /// the playlists worker resolved from the entries GET (`jellyfin::playlists::PlayTarget`);
+    /// `title` is the entry's human line and `context` the playlist's name, the HUD strings. Every
+    /// field is here so the loop performs this WITHOUT a fetch: a network read on the frame thread
+    /// is what the frame budget and the blocking guard exist to forbid.
+    Play {
+        sid: crate::registry::ServerId,
+        rk: String,
+        part: String,
+        vcodec: String,
+        acodec: String,
+        resume_ns: i64,
+        title: String,
+        context: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LibraryMenuKind { Sort, Filter, Genre, Sources, Type }
-
+pub(crate) enum LibraryMenuKind { Sort, Genre, Sources, Suggestions }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LibraryMenuArg {
     pub host: crate::ui::machine::InstanceId,
@@ -263,16 +304,35 @@ impl crate::ui::machine::LogicalState for LibraryMenuArg {
     fn write(&self, c: &mut crate::ui::machine::Canon) {
         c.u32(self.host.0).u32(self.target.epoch).u32(u32::from(self.target.sid.raw()))
             .u64(self.target.section as u64).u32(match self.kind {
-                LibraryMenuKind::Sort => 0, LibraryMenuKind::Filter => 1,
-                LibraryMenuKind::Genre => 2, LibraryMenuKind::Sources => 3, LibraryMenuKind::Type => 4,
+                LibraryMenuKind::Sort => 0, LibraryMenuKind::Genre => 1,
+                LibraryMenuKind::Sources => 2,
+                LibraryMenuKind::Suggestions => 3,
             });
         for value in self.anchor { c.u32(value); }
     }
     fn probe(&self, out: &mut String) { out.push_str("library_menu_arg"); }
 }
 
-/// **What the item context menu is about**, captured at the moment it is presented and never
-/// re-resolved (`screens::item_menu`). [`LibraryMenuArg`] is the precedent: an anchored `Compact`
+/// **The playlists page's argument.** It carries an optional playlist id: `None` opens the list of
+/// the account's playlists (the Library menu's destination), and `Some(id)` boots straight into one
+/// playlist's entries — the dev trigger's deep link, not a navigation the page performs. `add` is a
+/// "add this item to a playlist" request: the item's server and id, which turns the list page's OK
+/// into an ADD instead of an open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaylistsArg {
+    pub(crate) playlist: Option<String>,
+    pub(crate) add: Option<(crate::registry::ServerId, String)>,
+}
+
+impl crate::ui::machine::LogicalState for PlaylistsArg {
+    fn write(&self, c: &mut crate::ui::machine::Canon) {
+        c.option(self.playlist.as_ref(), |c, id| { c.str(id); });
+        c.option(self.add.as_ref(), |c, (sid, rk)| { c.u32(u32::from(sid.raw())).str(rk); });
+    }
+    fn probe(&self, out: &mut String) { out.push_str("playlists_arg"); }
+}
+
+/// **What the item context menu is about**, captured at the moment it is presented and never/// re-resolved (`screens::item_menu`). [`LibraryMenuArg`] is the precedent: an anchored `Compact`
 /// surface whose whole subject is decided by the press that opened it.
 ///
 /// Six `static mut`s collapsed into this one value in restructure phase 10 — `ITEM` and `SID`
@@ -478,7 +538,6 @@ impl crate::ui::machine::LogicalState for LibraryViewport {
 pub(crate) enum ContentArg {
     Detail { sid: crate::registry::ServerId, rk: String },
     Person { sid: crate::registry::ServerId, key: String, guid: String, name: String, thumb: String },
-    Filmography { sid: crate::registry::ServerId, key: String },
     Collection(crate::collection::CollectionRef),
 }
 
@@ -487,7 +546,6 @@ impl crate::ui::machine::LogicalState for ContentArg {
         match self {
             Self::Detail { sid, rk } => { c.u32(0).u32(u32::from(sid.raw())).str(rk); }
             Self::Person { sid, key, guid, name, thumb } => { c.u32(1).u32(u32::from(sid.raw())).str(key).str(guid).str(name).str(thumb); }
-            Self::Filmography { sid, key } => { c.u32(2).u32(u32::from(sid.raw())).str(key); }
             Self::Collection(id) => {
                 c.u32(3).u32(u32::from(id.sid.raw())).str(&id.rk).u64(id.sec as u64).u64(id.tag as u64).str(&id.name);
             }
@@ -504,8 +562,6 @@ impl ContentArg {
             (Self::Person { sid: a, key: x, guid: g, .. },
              Self::Person { sid: b, key: y, guid: h, .. }) =>
                 if !g.is_empty() && !h.is_empty() { g == h } else { a == b && x == y },
-            (Self::Filmography { sid: a, key: x }, Self::Filmography { sid: b, key: y }) =>
-                a == b && x == y,
             (Self::Collection(a), Self::Collection(b)) => a.same_collection(b),
             _ => false,
         }
@@ -622,6 +678,10 @@ impl CardKeys {
 
 /// What a card page (Person, Collection) leaves behind on a push: its [`CardKeys`] and whether an
 /// explicit press had marked the header.
+/// The Collection family's status read-out, reachable by sibling screens only through the
+/// registry: a screen never names another screen directly (`check-deps` sibling gate).
+pub(crate) use super::collection::status_overlay as collection_status_overlay;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CardPageMemory {
     pub(crate) cards: CardKeys,
@@ -634,22 +694,6 @@ impl CardPageMemory {
         c.u32(tag).u32(self.cards.next).bool(self.header_marked).seq(self.cards.len());
         self.cards.write_keys(c);
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FilmographyKey {
-    pub(crate) department: String,
-    /// None identifies the department tab; Some identifies a provider credit within it.
-    pub(crate) catalog_id: Option<String>,
-    pub(crate) elem: u32,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FilmographyMemory {
-    pub(crate) keys: Vec<FilmographyKey>,
-    pub(crate) next_elem: u32,
-    pub(crate) department: String,
-    pub(crate) preview: Option<(String, String)>,
 }
 
 /// Owned provider identity used by Home's stable group and element registries. Provider
@@ -708,7 +752,6 @@ pub(crate) enum PageMemory {
     Detail(DetailMemory),
     Person(CardPageMemory),
     Collection(CardPageMemory),
-    Filmography(FilmographyMemory),
     Home(HomeMemory),
     Library(LibraryMemory),
     Search(crate::screens::search::Memory),
@@ -741,13 +784,6 @@ impl crate::ui::machine::LogicalState for PageMemory {
             }
             Self::Person(memory) => memory.write(2, c),
             Self::Collection(memory) => memory.write(7, c),
-            Self::Filmography(memory) => {
-                c.u32(3).u32(memory.next_elem).str(&memory.department).seq(memory.keys.len());
-                for key in &memory.keys {
-                    c.str(&key.department).option(key.catalog_id.as_ref(), |c, id| { c.str(id); }).u32(key.elem);
-                }
-                c.option(memory.preview.as_ref(), |c, (department, id)| { c.str(department).str(id); });
-            }
             Self::Home(memory) => {
                 c.u32(4).u32(memory.next_group).u32(memory.next_elem).seq(memory.groups.len());
                 for key in &memory.groups {
@@ -839,7 +875,7 @@ fn write_home_hub(hub: &HomeHubIdentity, c: &mut crate::ui::machine::Canon) {
     }
 }
 
-pub(crate) const PAGE_MEMORY_SHAPE: &str = "PageMemory{None,Detail:{spot:Spot{section:i32,col:i32,ep_text:bool,saved_col:[i32;7],season:Option<i64>},next_elem:u32,keys:[{identity:DetailIdentity{Season(sid:u32,show:str,rk:str),Episode(sid:u32,rk:str,text:bool),Related(sid:u32,rk:str),Cast(sid:u32,key:str,guid:str,name:str,role:str),Extra(sid:u32,rk:str),Slot(u32)},elem:u32}]},Person:{next_card_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Collection:{next_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Filmography:{next_elem:u32,department:String,keys:[{department:String,catalog_id:Option<String>,elem:u32}],preview:Option<(String,String)>},Home:{next_group:u32,next_elem:u32,groups:[{identity:HomeHubIdentity{ContinueWatching,Identifier{sid:ServerId,id:String,key:String},Key{sid:ServerId,key:String},Ephemeral{generation:u32,ordinal:u32}},group:u32}],items:[{identity:HomeItemIdentity{Item{hub:HomeHubIdentity,sid:ServerId,rk:String},Slot{hub:HomeHubIdentity,generation:u32,ordinal:u32}},elem:u32,last_row:u32,last_col:u32}],carousel:Option<(ServerId,String)>,strip_chosen:bool,scroll_y:f32,row_scroll:[(group:u32,scroll:f32)]},Library:{next_elem:u32,section:Option<{sid:ServerId,key:i64}>,scroll:f32,keys:[{identity:LibraryIdentity,elem:u32,last_group:u32,last_index:u32}],shelf_scroll:[(hub:String,scroll:f32)],epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,viewports:[LibraryViewport{epoch:u32,section:{sid:u32,key:u64},scroll:f32,shelves:[(id:str,x:f32)]}]}}";
+pub(crate) const PAGE_MEMORY_SHAPE: &str = "PageMemory{None,Detail:{spot:Spot{section:i32,col:i32,ep_text:bool,saved_col:[i32;8],season:Option<i64>},next_elem:u32,keys:[{identity:DetailIdentity{Season(sid:u32,show:str,rk:str),Episode(sid:u32,rk:str,text:bool),Related(sid:u32,rk:str),Cast(sid:u32,key:str,guid:str,name:str,role:str),Extra(sid:u32,rk:str),Slot(u32)},elem:u32}]},Person:{next_card_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Collection:{next_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Home:{next_group:u32,next_elem:u32,groups:[{identity:HomeHubIdentity{ContinueWatching,Identifier{sid:ServerId,id:String,key:String},Key{sid:ServerId,key:String},Ephemeral{generation:u32,ordinal:u32}},group:u32}],items:[{identity:HomeItemIdentity{Item{hub:HomeHubIdentity,sid:ServerId,rk:String},Slot{hub:HomeHubIdentity,generation:u32,ordinal:u32}},elem:u32,last_row:u32,last_col:u32}],carousel:Option<(ServerId,String)>,strip_chosen:bool,scroll_y:f32,row_scroll:[(group:u32,scroll:f32)]},Library:{next_elem:u32,section:Option<{sid:ServerId,key:i64}>,scroll:f32,keys:[{identity:LibraryIdentity,elem:u32,last_group:u32,last_index:u32}],shelf_scroll:[(hub:String,scroll:f32)],epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,viewports:[LibraryViewport{epoch:u32,section:{sid:u32,key:u64},scroll:f32,shelves:[(id:str,x:f32)]}]}}";
 
 /// Effects cross the screen/loop boundary; screens do not poll one another's pending latches.
 pub(crate) enum ContentReq {
@@ -904,7 +940,7 @@ pub(crate) enum ContentReq {
 pub(crate) enum ContentPanel {
     /// *Also available* (`screens::alt_sources`), anchored to the drawn rect of the pill that
     /// opened it — bit-preserving, so a canonical argument holds it without float equality.
-    AltSources { anchor: [u32; 4] },
+    AltSources { anchor: [u32; 4], versions: bool },
     /// *Track information* (`screens::tracks_panel`), opened at 1-based `page`. Every interactive
     /// opening passes 1; `/tmp/butaca-tracks=<n>` is the only caller that does not, and it is
     /// what makes a headless capture of page 2 possible at all.
@@ -959,7 +995,7 @@ impl ContentPanel {
     ) -> Option<(crate::ui::containers::modal::Style, AppArg)> {
         use crate::ui::containers::modal::Style;
         Some(match self {
-            Self::AltSources { anchor } => {
+            Self::AltSources { anchor, versions } => {
                 let (sid, rk) = subject?;
                 (
                     Style::Compact,
@@ -968,6 +1004,7 @@ impl ContentPanel {
                         sid,
                         rk: rk.to_string(),
                         anchor,
+                        versions,
                     }),
                 )
             }
@@ -1042,6 +1079,12 @@ pub(crate) trait CollectionLike: AppLike + Sized {
     fn collection<'a>(cx: &Cx<'a, Self>) -> crate::collection::CollectionView<'a>;
 }
 
+/// A host publishing the Playlists read surface borrowed from its concrete store owner for this
+/// frame — the same shape [`CollectionLike`] gives Collection, for the playlists page.
+pub(crate) trait PlaylistsLike: AppLike + Sized {
+    fn playlists<'a>(cx: &Cx<'a, Self>) -> crate::playlists::PlaylistsView<'a>;
+}
+
 /// A host publishing the Metadata layer's read surface borrowed from its concrete store owner
 /// for this frame — the same shape [`PersonLike`] gives Person, for a screen generic over `H`
 /// that needs `crate::metadata::MetadataView` rather than the app-concrete `Bridge`.
@@ -1053,6 +1096,14 @@ pub(crate) trait MetadataLike: AppLike + Sized {
 /// snapshot and is therefore valid for the complete step/draw query without per-frame cloning.
 pub(crate) trait HomeLike: AppLike<Memory = PageMemory> + Sized {
     fn hubs<'a>(cx: &Cx<'a, Self>) -> crate::catalog::HubsView<'a>;
+    /// The retained Browse directory, which Home's "Mis medios" row is built from: one card per
+    /// real library, each opening the kind's destination. A host that publishes hubs and nothing
+    /// else answers `None` and the row is simply absent — the fixture hosts in this crate's tests
+    /// keep that default rather than each learning a directory they never draw.
+    fn browse_directory<'a>(cx: &Cx<'a, Self>) -> Option<crate::stores::browse::DirectoryView<'a>> {
+        let _ = cx;
+        None
+    }
 }
 
 /// A host that publishes this frame's playback session (spec §2.3). The player's owned screens
@@ -1121,6 +1172,9 @@ pub(crate) enum AppMsg {
     /// the destination and the PAGE navigates, which is `LibraryMenu`'s shape (`LibrarySelect`) and
     /// what keeps "what a press means on the Detail page" in one place instead of two.
     AltSourceOpen(ContentArg),
+    /// **The versions picker committed a row**: start the item's `MediaSource` with this id. The
+    /// page owns the resume point and the start ritual, so the surface names the version only.
+    DetailPlayVersion(String),
     /// **The hero's track picker committed a row** (the owner's pass): the stream ids the page's
     /// next Play starts with. `None` means "this half was not the one being chosen", so a picker
     /// for audio never clears a subtitle the viewer set from the other disc.
@@ -1174,19 +1228,12 @@ pub(crate) enum LoopReq {
     /// software, and LG requires the privacy notice to be readable in the app rather than only on
     /// the store listing.
     AccountSettings,
+    /// The account menu's *Cambiar servidor o perfil*: PRESENTS the Settings surface rooted at its
+    /// server-and-profile page, the one place to switch server/profile or add a new server.
+    AccountServers,
     /// Lab builds only, and it changes no route: the tester stays where they were and the toast
     /// says what happened.
     AccountSendDiagnostics,
-    /// Jellyfin flavor only: the Settings root's *Conexión rápida* is Quick Connect — arm
-    /// quick-connect mode on the login form and land there; the form shows a server field and a
-    /// *Start Quick Connect* action instead of the password fields, and a success appends the
-    /// new server.
-    JfQuickConnect,
-    /// Jellyfin flavor only: the server picker's *Add by password* row — arm add-server mode on
-    /// the password sign-in form and land there; a successful connect appends the new server
-    /// instead of replacing. The password door for adding a second server, kept beside Quick
-    /// Connect so neither alternative is lost.
-    JfAddServer,
     /// Jellyfin flavor only: the server picker committed a row — sign in against that configured
     /// server (index into `jellyfin::boot`'s list) and make it active.
     JfSwitchServer(usize),
@@ -1206,9 +1253,10 @@ pub(crate) enum LoopReq {
 
 /// The loop request a shared-chrome element on a bar-wearing surface resolves to. The top pages
 /// (Home, Library, Search) already answer their own pills through `HomeReq`/`LibraryReq`; this is
-/// the mapping Detail and the Settings surface use, where a pill is a [`LoopReq::ChromeTab`], the
-/// profile chip is [`LoopReq::ChromeAccount`] and the gear opens Settings. Element keys are the
-/// stable `dispatch::STRIP_BASE + n` identities, never a display position (see `app/chrome.rs`).
+/// the mapping Detail and the Settings surface use, where a pill is a [`LoopReq::ChromeTab`] and
+/// the profile chip is [`LoopReq::ChromeAccount`]. Settings moved into the profile menu (#503), so
+/// the bar has no gear element any more. Element keys are the stable
+/// `dispatch::STRIP_BASE + n` identities, never a display position (see `app/chrome.rs`).
 pub(crate) fn chrome_element_request(elem: u32) -> Option<LoopReq> {
     match elem.wrapping_sub(crate::ui::dispatch::STRIP_BASE) {
         0 => Some(LoopReq::ChromeTab(HomeTab::Home)),
@@ -1218,7 +1266,7 @@ pub(crate) fn chrome_element_request(elem: u32) -> Option<LoopReq> {
         6 => Some(LoopReq::ChromeTab(HomeTab::Favorites)),
         3 => Some(LoopReq::ChromeTab(HomeTab::Search)),
         4 => Some(LoopReq::ChromeAccount),
-        7 => Some(LoopReq::AccountSettings),
+        8 => Some(LoopReq::AccountSettings),
         _ => None,
     }
 }
@@ -1258,6 +1306,7 @@ pub(crate) mod word {
     pub(crate) const ITEM_MENU: &str = "itemmenu";
     pub(crate) const PERSON: &str = "person";
     pub(crate) const COLLECTION: &str = "collection";
+    pub(crate) const PLAYLISTS: &str = "playlists";
     pub(crate) const SETTINGS: &str = "settings";
     pub(crate) const ONBOARD: &str = "onboard";
     /// Jellyfin sign-in (`screens::jf_login::JfLoginScreen`). Same spelling as `app::words::route_word`'s
@@ -1285,6 +1334,15 @@ pub(crate) const ALERT: u32 = 0x4000_0100;
 pub(crate) const HEADER_CRUMB: u32 = 0x4000_0200;
 /// See [`HEADER_CRUMB`].
 pub(crate) const HEADER_HOME: u32 = 0x4000_0201;
+/// The header marks a page without the shared bar draws at its top right (Detail's Search and
+/// Settings discs, #545): the same header band as [`HEADER_CRUMB`] and [`HEADER_HOME`].
+pub(crate) const HEADER_SEARCH: u32 = 0x4000_0202;
+pub(crate) const HEADER_SETTINGS: u32 = 0x4000_0203;
+
+/// The shared bar's Settings gear (owner, 2026-12-16: "buscador junto con ajustes"): a strip
+/// control at the same stable-id namespace as its pills, inside the block the library row keeps
+/// free (7 is its Back mark, 16.. its own tabs).
+pub(crate) const CHROME_SETTINGS_ELEM: u32 = crate::ui::dispatch::SETTINGS_KEY;
 
 const _: () = assert!(
     HEADER_CRUMB == crate::ui::table_screen::CRUMB_ELEM
@@ -1598,10 +1656,13 @@ pub(crate) enum AppArg {
     /// The Search screen. A PEER of Home and the Library, not a stacking page: it is reached from
     /// the strip's last pill and BACK from it returns to Home. What it OPENS stacks; it does not.
     Search,
+    /// The playlists page — a read-only list of the account's playlists, and one playlist's rows
+    /// once one is opened. `playlist` carries an optional deep-link into a playlist's entries.
+    Playlists(PlaylistsArg),
     /// Playback. Its panels are NOT here — they are entries on the player page's own
     /// `ModalStack` ([`Self::PlayerOverlay`]), and the container owns which one is up.
     Player,
-    /// A page with an ITEM IDENTITY — a detail page, a person page, a filmography. Two of these
+    /// A page with an ITEM IDENTITY — a detail page, a person page. Two of these
     /// are two entries (`person → detail → person` is three), which is the whole reason the
     /// identity rides on the argument instead of being a variant of a page alphabet.
     Content(ContentArg),
@@ -1609,8 +1670,8 @@ pub(crate) enum AppArg {
     Settings(SettingsPage),
 }
 
-pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Favourites,Servers},LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
-     PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool)},\
+pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Playlists{playlist:Option<str>,add:Option<(sid:u32,rk:str)>},Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Favourites,Servers},LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
+     PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool),Subtitles},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
      TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
      TrackPick{host:u32,audio:u8,chosen:i64,anchor:[u32;4]},\
@@ -1660,6 +1721,9 @@ impl LogicalState for AppArg {
             Self::Library => { c.u32(0).u32(6); }
             Self::Search => { c.u32(0).u32(9); }
             Self::Player => { c.u32(0).u32(10); }
+            // 11: the playlists page, allocated forward like every other page tag. 4, 5, 7 and 8
+            // belonged to the retired Detail/Person/Account/ItemMenu routes and are not reused.
+            Self::Playlists(arg) => { c.u32(0).u32(11); arg.write(c); }
             Self::Content(arg) => { c.u32(1); arg.write(c); }
             Self::Settings(page) => { c.u32(2); page.write(c); }
         }
@@ -1676,15 +1740,19 @@ impl crate::ui::screen::ScreenArg for AppArg {
     fn chrome(&self) -> Chrome {
         match self {
             AppArg::Home | AppArg::Library | AppArg::Search => Chrome::TabBar,
-            AppArg::Content(ContentArg::Collection(id)) if id.is_favorites() => Chrome::TabBar,
-            // Detail and the Settings surface also wear the shared bar (mockup fidelity phase 1).
-            // Detail is a top page; Settings is an opaque ModalStack surface whose chrome is drawn
-            // by the dispatcher's surface path rather than the page path.
-            AppArg::Content(ContentArg::Detail { .. }) | AppArg::Settings(_) => Chrome::TabBar,
+            AppArg::Content(ContentArg::Collection(id)) if id.is_listing() => Chrome::TabBar,
+            // **The detail page has NO bar and keeps the clock** (the reference draws a back disc
+            // and the time, nothing else). It wore the shared bar from mockup phase 1; phase 4
+            // takes it off, which is what makes the header's own disc the page's way back.
+            // Settings is still a bar page: it is an opaque ModalStack surface whose chrome is
+            // drawn by the dispatcher's surface path rather than the page path.
+            AppArg::Content(ContentArg::Detail { .. }) => Chrome::Clock,
+            AppArg::Settings(_) => Chrome::TabBar,
             AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
             | AppArg::Player
+            | AppArg::Playlists(_)
             | AppArg::Content(_)
             | AppArg::LibraryMenu(_)
             | AppArg::AccountMenu
@@ -1746,8 +1814,10 @@ impl crate::ui::screen::ScreenArg for AppArg {
             AppArg::Settings(_) => 12,
             AppArg::Content(ContentArg::Detail { .. }) => 8,
             AppArg::Content(ContentArg::Person { .. }) => 9,
-            AppArg::Content(ContentArg::Filmography { .. }) => 14,
             AppArg::Content(ContentArg::Collection(_)) => 23,
+            // 32: the playlists page, allocated forward. 25, 26, 27 and 28 are the retired
+            // pre-playback window, its menu and two more removed surfaces, never reused.
+            AppArg::Playlists(_) => 32,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -1759,6 +1829,12 @@ impl crate::ui::screen::ScreenArg for AppArg {
         }
         if matches!(self, Self::Content(_)) || matches!(other, Self::Content(_)) {
             return false;
+        }
+        // Two playlists pages are the same instance when they open the same playlist; the list
+        // (`None`) and a playlist's entries (`Some`) are distinct entries, so BACK from a deep link
+        // returns to whatever was under it rather than reusing the list.
+        if let (Self::Playlists(a), Self::Playlists(b)) = (self, other) {
+            return a.playlist == b.playlist;
         }
         // **A player overlay's identity is its KIND, never the playback under it** (§16.9): the
         // panel is a surface on the player's own stack, so the page beneath it is not part of what
@@ -1819,10 +1895,6 @@ pub(crate) struct AppMounter {
     /// it is now the absence of a write.
     pub(crate) player_origin: Option<crate::screens::player::Origin>,
     pub(crate) library_kind: Option<crate::stores::browse::SecKind>,
-    /// A genre a detail-page chip asked the Library to open with (the owner's 2026-11-10 pass:
-    /// "los tags deben ser enlazables"). Taken once, at the Library's mount; `None` is the plain
-    /// library the strip pill opens.
-    pub(crate) pending_genre: Option<String>,
     /// How long the NEXT player instance pins its transport for, in ms — `HUD_LINGER_MS` for an
     /// ordinary start and `HUD_HEADLESS_MS` for a capture run. It is a seed rather than a constant
     /// because `start_playback` is what knows which, and because the deadline must be stamped from
@@ -1842,7 +1914,7 @@ pub(crate) struct AppMounter {
 /// it for its own host exactly as the dispatcher instantiates everything else.
 impl<H> Mounter<H> for AppMounter
 where
-    H: crate::ui::machine::Host<Arg = AppArg> + HomeLike + LibraryLike + SearchLike + PlayerLike + AuthLike + PersonLike + CollectionLike + MetadataLike,
+    H: crate::ui::machine::Host<Arg = AppArg> + HomeLike + LibraryLike + SearchLike + PlayerLike + AuthLike + PersonLike + CollectionLike + PlaylistsLike + MetadataLike,
 {
     fn mount(
         &mut self,
@@ -1889,6 +1961,24 @@ where
             ),
             AppArg::Content(ContentArg::Detail { sid, rk }) => {
                 let mut page = crate::screens::detail::DetailScreen::new(entry, *sid, rk.clone(), H::hubs(cx));
+                // The pressed card is on whichever page is under this one, and that page's store
+                // still holds it.
+                if page.needs_row() {
+                    let below = H::metadata(cx).current().filter(|d| d.sid == *sid);
+                    let card = H::listing(cx).find(*sid, rk)
+                        .or_else(|| H::section_hubs(cx).find(*sid, rk))
+                        .or_else(|| H::search(cx).find(*sid, rk))
+                        .or_else(|| H::person(cx).find(*sid, rk))
+                        .or_else(|| H::collection(cx).find(*sid, rk))
+                        .or_else(|| H::metadata(cx).card(*sid, rk));
+                    if let Some(card) = card {
+                        page.open_row(card, H::hubs(cx));
+                    } else if let Some(ep) = below.and_then(|d| {
+                        d.episodes.iter().chain(&d.sibling_episodes).find(|e| e.rk == *rk)
+                    }) {
+                        page.open_row_from_episode(ep);
+                    }
+                }
                 // No `RequestDetail` push here: `DetailScreen`'s own `Enter(Fresh)` handler (fired
                 // this same frame, right after mount) already decides whether the freshly mounted
                 // page needs a fetch (`refresh == None && request_status != Some(true)` — a fresh
@@ -1917,16 +2007,14 @@ where
                 if let PageMemory::Person(memory) = &ret.memory { page.restore(memory); }
                 Box::new(page)
             }
-            AppArg::Content(ContentArg::Filmography { sid, key }) => {
-                let mut page = crate::screens::filmography::FilmographyScreen::new(
-                    entry, *sid, key.clone(), H::person(cx));
-                if let PageMemory::Filmography(memory) = &ret.memory { page.restore(memory, cx); }
-                Box::new(page)
-            }
             AppArg::Content(ContentArg::Collection(id)) => {
-                let mut page = crate::screens::collection::CollectionScreen::new(entry, id.clone());
-                if let PageMemory::Collection(memory) = &ret.memory { page.restore(memory); }
-                Box::new(page)
+                if matches!(id.listing(), Some(crate::collection::Listing::View(crate::collection::LibView::Genres, _))) {
+                    Box::new(crate::screens::genre_shelves::GenreShelvesScreen::new(entry, id.clone()))
+                } else {
+                    let mut page = crate::screens::collection::CollectionScreen::new(entry, id.clone());
+                    if let PageMemory::Collection(memory) = &ret.memory { page.restore(memory); }
+                    Box::new(page)
+                }
             }
             // the first-run Favourites screen is OWNED (§14: "retirement 5b Onboard"); the route
             // word stays the loop's while the loop still names the page
@@ -1958,7 +2046,6 @@ where
                     .unwrap_or(crate::stores::browse::SecKind::Movie);
                 let mut page = crate::screens::library::LibraryScreen::new(entry, id, kind);
                 if let PageMemory::Library(memory) = &ret.memory { page.restore(memory); }
-                page.open_genre = self.pending_genre.take();
                 Box::new(page)
             }
             AppArg::Search => {
@@ -1966,6 +2053,7 @@ where
                 if let PageMemory::Search(memory) = &ret.memory { page.restore(memory); }
                 Box::new(page)
             }
+            AppArg::Playlists(arg) => Box::new(crate::screens::playlists::PlaylistsScreen::new(entry, arg.clone())),
             // Phase 9: the player is an OWNED screen — the instance that holds the HUD, the scrub
             // gesture, the held-key timer, the control row's springs and the Up Next countdown,
             // and that answers `RenderStrategy::VideoPlane`. Its transport is pinned from the
@@ -2042,6 +2130,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             sid: crate::registry::ServerId::UNSET,
             rk: "1".into(),
             anchor: [0; 4],
+            versions: false,
         }),
         AppArg::TracksPanel(crate::screens::tracks_panel::TracksPanelArg { page: 1 }),
         AppArg::AboutPanel,
@@ -2082,6 +2171,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::Library
             | AppArg::Search
             | AppArg::Player
+            | AppArg::Playlists(_)
             | AppArg::Content(_) => {
                 panic!("a page argument is not a surface: its word is `route=`")
             }
@@ -2126,7 +2216,6 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::item_menu::SHAPE,
     crate::screens::detail::SHAPE,
     crate::screens::person::PersonScreen::SHAPE,
-    crate::screens::filmography::FilmographyScreen::SHAPE,
     crate::screens::collection::CollectionScreen::SHAPE,
     crate::screens::player::SHAPE,
     crate::screens::player::overlay::SHAPE,
@@ -2140,6 +2229,7 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::images::SHAPE,
     crate::screens::preplay_window::SHAPE[0],
     crate::screens::preplay_window::SHAPE[1],
+    crate::screens::playlists::SHAPE,
     "LoginReportAlert:{send:bool,scroll_target_bits:u32},ConsentDisclosure:{scroll_target_bits:u32,scroll_owner:answer_band},ConsentDeleteDisclosure:{scroll_target_bits:u32},BandPart:MeasuredRowOrColumn}",
     crate::screens::settings::SHAPE,
 ];
@@ -2301,7 +2391,41 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 /// **Bumped 2026-11-26** for the Settings page losing its Interface group: the language picker,
 /// the legal index/documents and About are gone, so the surface's inner stack can no longer hold
 /// them. A schema transition, and the replay fixtures were re-recorded with it.
-const SCREEN_SHAPES_PIN: u64 = 0x888f_00fc_388d_20d8;
+///
+/// **Bumped 2026-12-09** for the online subtitle search: `ARG_SHAPE`'s `PlayerOverlay` grows a
+/// sixth panel (`Subtitles`), whose cursor and phase are state that moves while it is up. A schema
+/// transition, and the replay fixtures were re-recorded with it.
+///
+/// **The playlists page** (0x… → this): `ARG_SHAPE` gains the `Playlists{playlist:Option<str>}`
+/// page and `screens::playlists::SHAPE` joins the inventory. A schema transition rather than a
+/// rebaseline: the page's two internal views (the list and a playlist's entries) and their cursor
+/// and scroll are state that moves while the page is up, so a recording taken before it could not
+/// tell two of its frames apart. Re-record the replay fixtures.
+///
+/// **The playlists entries editor** (0x… → this): `screens::playlists::SHAPE` grows `menu` — the
+/// PressHold context menu's open flag, the entry it is about and the menu table's motion — and
+/// `confirm` — the "Quitar" confirmation sheet's open flag and choice. A schema transition, not a
+/// rebaseline: the menu cursor, the confirmation and the post-write focus follow are state that
+/// moves while those surfaces are up, so a recording taken before it could not tell two of their
+/// frames apart. Re-record the replay fixtures.
+///
+/// **The playlists list editor** (0x… → this): `screens::playlists::SHAPE`'s `menu` subject gains
+/// the playlist variant (index, id, name — the list page's Renombrar), and the shape grows
+/// `name_field` — the create/rename field's mode, draft, caret and blink clock. A schema
+/// transition, not a rebaseline: the field's text and caret move while it is up, so a recording
+/// taken before it could not tell two of its frames apart. Re-record the replay fixtures.
+///
+/// **The add-to-playlist selector** (0x… → this): `ARG_SHAPE`'s `Playlists{…}` gains
+/// `add:Option<(sid:u32,rk:str)>` — the "add this item to a playlist" mode the item menu's
+/// *Añadir a playlist* row opens. A schema transition, not a rebaseline: the picker's header and
+/// the item it is adding are state a recording taken before it could not name. Re-record the
+/// replay fixtures.
+///
+/// **Bumped 2026-12-15** for the Settings page following the mockup: its logical state grows
+/// `section` (the rail's selected section — one section is on screen at a time) and `app_scroll`
+/// (the Apariencia panel's scroll), so the page's recorded shape moved. Re-record the replay
+/// fixtures.
+const SCREEN_SHAPES_PIN: u64 = 9127615507603449893;
 
 #[cfg(test)]
 mod arg_tests {
@@ -2372,14 +2496,14 @@ mod arg_tests {
             AppArg::Home,
             AppArg::Library,
             AppArg::Search,
-            AppArg::Content(crate::screens::registry::ContentArg::Detail {
-                sid: crate::registry::ServerId::UNSET, rk: String::new(),
-            }),
             AppArg::Settings(SettingsPage::Root),
         ] {
             assert!((r.chrome() == Chrome::TabBar), "a bar-wearing page carries the chip");
         }
         for r in [
+            AppArg::Content(crate::screens::registry::ContentArg::Detail {
+                sid: crate::registry::ServerId::UNSET, rk: String::new(),
+            }),
             AppArg::Content(crate::screens::registry::ContentArg::Person {
                 sid: crate::registry::ServerId::UNSET, key: String::new(), guid: String::new(),
                 name: String::new(), thumb: String::new(),
@@ -2396,6 +2520,49 @@ mod arg_tests {
                 !(r.chrome() == Chrome::TabBar),
                 "only the bar-wearing screens carry the profile chip"
             );
+        }
+    }
+
+    /// **The Back census (#496): every screen that DRAWS a Back disc answers `Screen::back_control`.**
+    ///
+    /// Source-level because the screen set spans five host types and mounting each is a fixture
+    /// farm; the defect the owner keeps hitting is a `draw_back_control`/`draw_back_control_at`
+    /// call in a screen's DRAW with no matching `back_control` answer, which makes the drawn disc
+    /// pointer-only. This greps every screen file for that exact drift. The other half of the
+    /// census - a bar-wearing screen must not draw one - is the `chrome() == TabBar` set (Home,
+    /// Library, Search, Settings), whose way back is the shared bar and the BACK key; none of those
+    /// files reach `draw_back_control`, so the positive check below is the one that bites when a
+    /// menu-less surface forgets its control.
+    #[test]
+    fn every_screen_that_draws_a_back_disc_answers_back_control() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/screens");
+        let mut files = Vec::new();
+        collect_screen_rs_files(&root, &mut files);
+        assert!(!files.is_empty(), "the screens tree is not empty");
+        let mut drawers = 0usize;
+        for file in files {
+            let src = std::fs::read_to_string(&file).expect("read screen source");
+            if src.contains("draw_back_control") || src.contains("draw_back_control_at") {
+                assert!(
+                    src.contains("fn back_control"),
+                    "{} draws a Back disc without answering Screen::back_control",
+                    file.display()
+                );
+                drawers += 1;
+            }
+        }
+        assert!(drawers >= 5, "the census found {drawers} disc-drawing screens, which looks empty");
+    }
+
+    fn collect_screen_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_screen_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
         }
     }
 

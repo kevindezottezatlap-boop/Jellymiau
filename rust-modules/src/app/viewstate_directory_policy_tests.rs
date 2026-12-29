@@ -4,7 +4,7 @@
 use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
-use super::test_support::{directory_policy_fixture, DirectoryPolicyCleanup};
+use super::test_support::{directory_policy_fixture, frame, DirectoryPolicyCleanup};
 
 /// The view-state write guard admits only the Jellyfin slot with a signed-in client
 /// (`viewstate.rs`'s single-source rule), so the suites below install the synthetic backend and
@@ -190,8 +190,8 @@ fn person_store_notifies_only_when_a_command_actually_changed_state() {
     let _ = bridge.stores.person.take_notice();
     let gen_before = bridge.stores.person.gen();
 
-    let changed = bridge.person_run(crate::stores::person::PersonCmd::SetWatchedLocal {
-        sid, rk: "no-such-item".into(), on: true,
+    let changed = bridge.person_run(crate::stores::person::PersonCmd::EditLocal {
+        sid, rk: "no-such-item".into(), edit: crate::catalog::LocalEdit::Watched(true),
     });
 
     assert!(!changed, "an unmatched SetWatchedLocal must report no change");
@@ -226,14 +226,14 @@ fn addressed_person_store_command_changes_and_notifies_only_its_bridge() {
     let _ = first.stores.take_notices();
     let _ = second.stores.take_notices();
 
-    deliver_person(&mut first, crate::stores::person::PersonCmd::SetWatchedLocal {
-        sid, rk: "movie".into(), on: true,
+    deliver_person(&mut first, crate::stores::person::PersonCmd::EditLocal {
+        sid, rk: "movie".into(), edit: crate::catalog::LocalEdit::Watched(true),
     });
 
     assert!(first.person_view().current().unwrap().shelf(0)[0].watched,
         "the addressed Person reader sees the optimistic edit immediately");
     assert!(!second.person_view().current().unwrap().shelf(0)[0].watched,
-        "an unaddressed Person/Filmography reader keeps its own publication");
+        "an unaddressed Person reader keeps its own publication");
     assert_eq!(first.stores.take_notices().iter().filter(|(id, _)| *id == StoreId::Person).count(), 1);
     assert_eq!(second.stores.take_notices().iter().filter(|(id, _)| *id == StoreId::Person).count(), 0);
 }
@@ -546,6 +546,7 @@ fn metadata_reset_rotates_the_adapter_and_fences_a_late_old_worker() {
     assert!(bridge.metadata_run(crate::stores::metadata::MetadataCmd::InstallPlaying(Some(crate::metadata::PlayingItem {
         container: String::new(),
         sid, rk: "old-rk".into(), show_rk: String::new(), audio: Vec::new(), subs: Vec::new(), video_fps: 0.0,
+        versions: Vec::new(),
         width: 0, height: 0, bitrate: 0, dovi: Default::default(), markers: Vec::new(), chapters: Vec::new(), blur: None,
     }))));
     bridge.metadata_run(crate::stores::metadata::MetadataCmd::AltInstall {
@@ -622,4 +623,49 @@ fn two_bridges_keep_their_own_captured_profile_and_labels_for_a_scrim_lift() {
     assert_eq!(ar.labels.labels, ["Home", "Movies", ""]);
     assert_eq!(br.profile.name.to_bytes(), b"Owner B");
     assert_eq!(br.labels.labels, ["Home", "TV Shows", ""]);
+}
+
+/// #714: the record a detail page is waiting for may have been read before the write the viewer
+/// has just made, and it must not take the press back.
+#[test]
+fn a_late_detail_landing_does_not_undo_an_unanswered_press() {
+    let _guard = crate::testlock::serial();
+    crate::registry::reset_for_test();
+    let sid = install_backend_for_viewstate();
+    let _cleanup = DirectoryPolicyCleanup;
+    let mut rig = Bridge::for_test(|| 0);
+    let gen = crate::metadata::begin_detail_for_test(rig.metadata_mut().adapter_ref(), sid, "film");
+    rig.stores.viewstate.borrow_mut().hold_inflight_for_test(sid, "film");
+    rig.viewstate_run(crate::stores::viewstate::ViewStateCmd::Request {
+        sid, rk: "film".into(), write: crate::viewstate::Write::Favorite(true), detail: None });
+    crate::metadata::land_detail(rig.metadata_mut().adapter_ref(), sid, "film", gen,
+        Some(crate::metadata::Detail { sid, rk: "film".into(), resume_ms: 600_000, ..Default::default() }));
+    assert!(rig.metadata_pump_detail());
+    let d = rig.metadata_mut().view().current().expect("landed");
+    assert_eq!((d.watched, d.resume_ms, d.is_favorite), (true, 0, true));
+}
+
+/// #714: a film opened from a page other than Home finds its card in that page's store.
+#[test]
+fn a_detail_opened_from_a_search_result_starts_with_that_cards_state() {
+    let _guard = crate::testlock::serial();
+    crate::registry::reset_for_test();
+    let sid = crate::registry::ServerId::UNSET;
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    rig.search_run(crate::stores::search::SearchCmd::SetQuery("film".into()));
+    rig.stores.search.publish_shelves_for_test(vec![crate::search::Shelf { kind: crate::search::Kind::Movie,
+        items: vec![crate::search::Item::Media(person_item(sid, "film", true))] }]);
+    frame(&mut d, &mut rig, AppArg::Search, tick(0), vec![]);
+    frame(&mut d, &mut rig, AppArg::Content(ContentArg::Detail { sid, rk: "film".into() }), tick(1), vec![]);
+    assert!(rig.metadata_mut().view().current().is_none(), "the item has not landed");
+    let entry = d.nav.top_page().expect("Detail mounted").id;
+    let parts = CxParts { tick: tick(1), press: Default::default(), focus: Default::default(),
+        owner: InputOwner::Entry(entry) };
+    let split = rig.split();
+    let cx = parts.cx::<AppHost>(split.views, split.measure);
+    const MARK_WATCHED: u32 = 3;
+    const MARK_UNWATCHED: u32 = 4;
+    let drawn = |elem: u32| d.top_screen().unwrap().place(&elem, &cx, At::Drawn).is_some();
+    assert!(drawn(MARK_UNWATCHED) && !drawn(MARK_WATCHED), "the result wore the watched tick");
 }

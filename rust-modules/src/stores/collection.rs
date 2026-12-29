@@ -13,8 +13,8 @@ pub(crate) enum CollectionCmd {
     Open { target: CollectionTarget },
     Close,
     Reset,
-    /// Optimistic watched-state edit from the view-state fan-out (see `viewstate::fan_out`).
-    SetWatchedLocal { sid: ServerId, rk: String, on: bool },
+    /// Optimistic card edit from the view-state fan-out (see `viewstate::fan_out`).
+    EditLocal { sid: ServerId, rk: String, edit: crate::catalog::LocalEdit },
 }
 
 pub(crate) struct CollectionStore {
@@ -57,6 +57,11 @@ impl CollectionStore {
     pub(crate) fn generation_for_test(&self) -> u32 { self.state.generation() }
     #[cfg(test)]
     pub(crate) fn adapter_for_test(&self) -> Arc<CollectionAdapter> { Arc::clone(&self.adapter) }
+    #[cfg(test)]
+    pub(crate) fn install_shelves_for_test(&mut self, shelves: Vec<crate::collection::GenreShelf>) {
+        self.state.install_shelves_for_test(shelves);
+        self.bump();
+    }
     #[cfg(test)]
     pub(crate) fn install_for_test(&mut self, items: Vec<crate::catalog::CatalogMovie>, status: crate::collection::CollectionStatus) {
         self.state.install_for_test(items, status);

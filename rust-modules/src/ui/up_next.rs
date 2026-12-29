@@ -13,7 +13,7 @@
 //!
 //! **Two buttons, and they are deliberately not equals** (the design's own note): *Next Episode*
 //! takes the [`ctrl_slot`](crate::ui::player_hud::ctrl_slot) width — the floor that keeps the row
-//! from visibly shrinking when it appears — while *Watch Credits* takes only its own label's, since
+//! from visibly shrinking when it appears — while *Cancel* takes only its own label's, since
 //! a second full-width capsule would read as a pair of equals when one continues watching and the
 //! other does nothing at all. They are laid out in that spatial order, so LEFT reaches Watch
 //! Credits and RIGHT returns.
@@ -72,6 +72,51 @@ pub(crate) struct Countdown {
     /// because `tick` runs every frame and would otherwise re-arm the countdown the very next one.
     /// Cleared when the segment ends, so the next episode's credits get their own chance.
     cancelled: bool,
+    /// The last countdown was refused, and none has armed since. Unlike `cancelled` it outlives
+    /// the segment: a credits marker can stop short of the end of the file, and the end of the
+    /// stream still has to honour the refusal ([`Self::continues_at_end`]).
+    refused: bool,
+    /// Nobody has touched the remote for too long ([`Unattended::due`]): the card asks instead of
+    /// counting down. Pushed by the screen each tick. Any input clears it, which is the answer.
+    pub(crate) asking: bool,
+}
+
+/// **How long this player has gone on by itself**, for the *Still watching?* setting: episodes
+/// started without a press, and time, both since the last input.
+#[derive(Default)]
+pub(crate) struct Unattended {
+    auto_started: u32,
+    input: u32,
+    idle_ms: u32,
+}
+
+impl Unattended {
+    /// The minutes that go with a step of so many episodes.
+    pub(crate) fn minutes(episodes: u8) -> u32 {
+        episodes as u32 * 30
+    }
+
+    /// Once per frame, off the one stamp every key and pointer event leaves.
+    pub(crate) fn observe(&mut self, last_input: u32, now: u32) {
+        if self.input != last_input {
+            self.input = last_input;
+            self.auto_started = 0;
+        }
+        // An input can be stamped after the frame's clock was read: that is no idle time.
+        self.idle_ms = Some(now.wrapping_sub(last_input)).filter(|&ms| ms < 0x8000_0000).unwrap_or(0);
+    }
+
+    /// An episode has just started by itself.
+    pub(crate) fn went_on(&mut self) {
+        self.auto_started += 1;
+    }
+
+    /// Is it time to ask before the next one? The episode the last input fell in is the first.
+    pub(crate) fn due(&self, episodes: u8) -> bool {
+        episodes > 0
+            && (self.auto_started + 1 >= episodes as u32
+                || self.idle_ms >= Self::minutes(episodes) * 60_000)
+    }
 }
 
 /// Whether this owns the control row this frame. The precedence itself lives in ONE place —
@@ -89,15 +134,29 @@ impl Countdown {
 /// `auto` is the user's policy, read by the caller so this stays free of globals: with the card
 /// set to wait for a decision nothing arms, and the tile stays up as a plain "OK to play" target
 /// (the same shape [`cancel`] leaves behind) until the segment ends.
-pub(crate) fn tick(&mut self, slot: crate::ui::player_hud::ControlSlot, now: u32, auto: bool) {
+///
+/// `remaining_ms` is the playback's own time left, when the container reports it. The clock only
+/// arms inside the last [`COUNTDOWN_MS`] and never runs past the end of the episode: the card may
+/// appear earlier (the user's window, or a server credits marker that starts minutes before the
+/// end), but Auto must not cut the episode. `None` (no duration published) keeps the old
+/// behaviour of arming on appearance for one countdown.
+pub(crate) fn tick(&mut self, slot: crate::ui::player_hud::ControlSlot, now: u32, auto: bool,
+    remaining_ms: Option<i64>) {
     if !is_shown(slot) {
         // segment over (or the queue emptied): drop the deadline AND the cancel latch, so the
         // next episode's credits arm normally instead of inheriting this one's refusal
-        self.reset();
+        self.deadline = 0;
+        self.cancelled = false;
         return;
     }
-    if auto && self.deadline == 0 && !self.cancelled {
-        self.deadline = now.wrapping_add(COUNTDOWN_MS).max(1);
+    if auto && !self.asking && self.deadline == 0 && !self.cancelled {
+        let wait = match remaining_ms {
+            Some(left) if left > COUNTDOWN_MS as i64 => return,
+            Some(left) => left.max(0) as u32,
+            None => COUNTDOWN_MS,
+        };
+        self.deadline = now.wrapping_add(wait).max(1);
+        self.refused = false;
     }
 }
 }
@@ -106,7 +165,7 @@ pub(crate) fn tick(&mut self, slot: crate::ui::player_hud::ControlSlot, now: u32
 ///
 /// ONE rule for every way a user can take hold of the transport, and it is a STEADY STATE rather
 /// than an edge on purpose: focus off the control row means they are driving something else, and
-/// focus on *Watch Credits* means they have reached for the alternative. Either way, engaging the
+/// focus on *Cancel* means they have reached for the alternative. Either way, engaging the
 /// transport is not consent to be pulled into the next episode. Arrowing back to *Next Episode*
 /// does not re-arm — [`cancel`] latches — so a countdown, once refused, stays refused for the
 /// segment.
@@ -130,6 +189,13 @@ impl Countdown {
 pub(crate) fn cancel(&mut self) {
     self.deadline = 0;
     self.cancelled = true;
+    self.refused = true;
+}
+
+/// Does the end of the stream start the next episode? Only when the user's setting says so and
+/// they have not just turned the countdown down or left the card's question unanswered. Otherwise the player closes, as after a film.
+pub(crate) fn continues_at_end(&self, auto: bool) -> bool {
+    auto && !self.refused && !self.asking
 }
 
 /// True while the countdown is running (drives holding the HUD up, so the timer is never invisible).
@@ -179,8 +245,7 @@ pub(crate) fn take(&mut self, ps: &crate::route::PlaybackSession) -> Option<UpNe
 /// Per-session reset — a new playback must not inherit the previous episode's countdown OR its
 /// cancel latch.
 pub(crate) fn reset(&mut self) {
-    self.deadline = 0;
-    self.cancelled = false;
+    *self = Self::default();
 }
 }
 
@@ -195,9 +260,9 @@ const CAP_GAP: f32 = theme::space::XS;
 /// …and the buttons are separate actionable objects, so they get more air. Unequal gaps are what
 /// create the grouping; an earlier 8/8 left the caption belonging to neither.
 const BTN_GAP: f32 = theme::space::MD;
-/// between the two buttons — the design's `--space-sm`, tighter than the gap to the caption above
-/// so the pair reads as one row before it reads as two controls
-const PILL_GAP: f32 = theme::space::SM;
+/// Between the two buttons. It has to hold the focused primary's growth: at `SM` its accent sweep
+/// ran into Cancel.
+const PILL_GAP: f32 = theme::space::MD;
 const CAPTION_H: f32 = 30.0;
 
 
@@ -247,14 +312,14 @@ pub(crate) fn layout_of(next_w: f32, credits_w: f32) -> Layout {
 
 /// [`layout_of`] over the two measured widths. The primary takes the same control-row slot the
 /// Subtitles/Audio pair occupies — never narrower than the pair it replaces, so the row does not
-/// visibly shrink when it appears — while *Watch Credits* takes only its own label's width:
+/// visibly shrink when it appears — while *Cancel* takes only its own label's width:
 /// deliberately NOT a second `ctrl_slot`, because that floor exists to hold the row's right edge
 /// steady, which is the primary's job, and two equal capsules would say the two choices are
 /// equivalent.
 pub(crate) fn layout(row: &mut crate::ui::player_hud::TransportRow, measure: &dyn crate::ui::machine::Measure) -> Layout {
     layout_of(
         crate::ui::player_hud::ctrl_slot(row, crate::i18n::msg::widgets_next_episode(), measure).w,
-        crate::ui::widgets::Button::pill_w_measured(crate::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure),
+        crate::ui::widgets::Button::pill_w_measured(crate::i18n::msg::settings_cancel_c(), theme::size::BODY, false, false, measure),
     )
 }
 
@@ -265,7 +330,7 @@ pub(crate) fn layout(row: &mut crate::ui::player_hud::TransportRow, measure: &dy
 pub(crate) fn layout_peek(row: &crate::ui::player_hud::TransportRow, measure: &dyn crate::ui::machine::Measure) -> Layout {
     layout_of(
         crate::ui::player_hud::ctrl_slot_w(row, crate::i18n::msg::widgets_next_episode(), measure),
-        crate::ui::widgets::Button::pill_w_measured(crate::i18n::msg::widgets_next_credits_c(), theme::size::BODY, false, false, measure),
+        crate::ui::widgets::Button::pill_w_measured(crate::i18n::msg::settings_cancel_c(), theme::size::BODY, false, false, measure),
     )
 }
 
@@ -273,13 +338,17 @@ pub(crate) fn layout_peek(row: &crate::ui::player_hud::TransportRow, measure: &d
 /// where the HUD scrim is only ~0.28, so over a bright end card a secondary grey measures ~1.3:1 —
 /// invisible. It is also the only thing distinguishing this episode's ID from the now-playing one
 /// on the same band, hence the explicit "Up Next ·" kicker rather than a bare "S2, E4".
-fn caption(u: &UpNext) -> String {
+fn caption(u: &UpNext, asking: bool) -> String {
     let episode = if u.season > 0 || u.index > 0 {
         crate::ui::fmt::episode_kicker(u.season, u.index, &u.ep_title)
     } else {
         u.ep_title.clone()
     };
-    crate::i18n::msg::widgets_next_caption(&episode)
+    if asking {
+        crate::i18n::msg::widgets_next_still_watching(&episode)
+    } else {
+        crate::i18n::msg::widgets_next_caption(&episode)
+    }
 }
 
 pub(crate) fn draw(
@@ -289,6 +358,7 @@ pub(crate) fn draw(
     p: Painter,
     focused: bool,
     btn: c_int,
+    pointed: Option<u32>,
     now: u32,
     measure: &dyn crate::ui::machine::Measure,
 ) {
@@ -296,7 +366,8 @@ pub(crate) fn draw(
         return;
     };
     let l = layout(row, measure);
-    let (pop_credits, pop_next) = (row.scale(BTN_CREDITS), row.scale(BTN_NEXT));
+    let pop = |i| crate::ui::player_hud::pointed_scale(row.scale(i), focused && btn == i, pointed, i);
+    let (pop_credits, pop_next) = (pop(BTN_CREDITS), pop(BTN_NEXT));
     // NOT scaled: `CARD_FOCUS_SCALE` is the terminal value of a focus spring the shelves drive, and
     // passing it as a constant drew the still permanently 7% oversized — overhanging the column on
     // both sides. The still is decoration on a focusable row, not a focusable tile itself, so it
@@ -312,7 +383,7 @@ pub(crate) fn draw(
         1.0,
     );
 
-    let elided = crate::text::elide_by(&caption(u), l.caption.w, false, |t| {
+    let elided = crate::text::elide_by(&caption(u, up.asking), l.caption.w, false, |t| {
         measure.width_str(t, theme::size::CAPTION, true)
     });
     if let Ok(cs) = CString::new(elided) {
@@ -325,7 +396,7 @@ pub(crate) fn draw(
     let e = Env::inert();
     // The focus pop is the CONTROL ROW's, not this card's: these two stand in the transport's own
     // slot and share its cursor, so they share its springs (`TransportRow::scale`).
-    Button::new(crate::i18n::msg::widgets_next_credits_c().as_ptr(), theme::size::BODY, l.credits)
+    Button::new(crate::i18n::msg::settings_cancel_c().as_ptr(), theme::size::BODY, l.credits)
         .focused(focused && btn == BTN_CREDITS)
         // Both buttons on this card stand on LIVE CREDITS — the video plane, under this card's own
         // scrim — so both take the unkeyed ground (`ControlGround`). It is what the app's
@@ -375,7 +446,7 @@ mod tests {
         );
         assert!(
             !countdown_may_run(true, true, BTN_CREDITS),
-            "reaching for Watch Credits is reaching for the alternative"
+            "reaching for Cancel is reaching for the alternative"
         );
         for b in [BTN_CREDITS, BTN_NEXT] {
             assert!(
@@ -398,13 +469,86 @@ mod tests {
         });
         let mut c = Countdown::default();
         for now in [16u32, 1_000, 60_000] {
-            c.tick(credits, now, false);
+            c.tick(credits, now, false, None);
             assert!(!c.armed(), "waiting for a decision means no clock at {now} ms");
             assert!(!c.expired(now + COUNTDOWN_MS + 1), "and it never expires");
         }
-        c.tick(credits, 70_000, true);
+        c.tick(credits, 70_000, true, None);
         assert!(c.armed(), "the automatic policy is what arms it");
         assert!(c.expired(80_000));
+    }
+
+    /// The end of the stream reads the same two answers the countdown does: the setting, and
+    /// whether this playback's countdown was turned down.
+    #[test]
+    fn the_end_of_the_stream_honours_the_setting_and_a_refusal() {
+        use crate::ui::player_hud::ControlSlot;
+        let credits = ControlSlot::UpNext(crate::metadata::Marker {
+            kind: crate::metadata::MarkerKind::Credits,
+            start_ms: 0,
+            end_ms: 60_000,
+            final_seg: true,
+        });
+        let mut up = Countdown::default();
+        assert!(up.continues_at_end(true), "a file too short for the card still goes on");
+        assert!(!up.continues_at_end(false), "ask and off never start an episode by themselves");
+
+        up.tick(credits, 1_000, true, Some(5_000));
+        assert!(up.armed() && up.continues_at_end(true));
+        up.cancel();
+        assert!(!up.continues_at_end(true));
+        // the credits marker ends before the file does
+        up.tick(ControlSlot::Discs { next: true }, 2_000, true, Some(4_000));
+        assert!(!up.continues_at_end(true), "Cancel holds to the end of the file");
+        // seeking back and letting a second countdown run is a new answer
+        up.tick(credits, 3_000, true, Some(5_000));
+        assert!(up.armed() && up.continues_at_end(true));
+
+        up.cancel();
+        up.reset();
+        assert!(up.continues_at_end(true), "the next playback starts clean");
+    }
+
+    #[test]
+    fn it_asks_after_the_episodes_or_the_minutes_and_any_input_starts_again() {
+        const MIN: u32 = 60_000;
+        // how many episodes of `len` minutes play before the card asks
+        let before = |setting: u8, len: u32| {
+            let mut run = Unattended::default();
+            (1..=20u32).find(|n| {
+                run.observe(1_000, 1_000 + n * len * MIN);
+                let due = run.due(setting);
+                run.went_on();
+                due
+            })
+        };
+        assert_eq!((before(2, 20), before(3, 20), before(8, 20)), (Some(2), Some(3), Some(8)));
+        assert_eq!((before(3, 50), before(8, 60)), (Some(2), Some(4)), "90 and 240 minutes");
+        assert_eq!(before(0, 120), None, "off never asks");
+
+        let mut run = Unattended::default();
+        run.observe(1_000, 20 * MIN);
+        run.went_on();
+        assert!(run.due(2));
+        run.observe(21 * MIN, 21 * MIN - 5);
+        assert!(!run.due(2), "a key is the answer, even one stamped after the frame's clock");
+    }
+
+    /// While it asks nothing starts by itself, and an answer hands the card its countdown back.
+    #[test]
+    fn an_unanswered_question_holds_the_next_episode_back() {
+        let credits = crate::ui::player_hud::ControlSlot::UpNext(crate::metadata::Marker {
+            kind: crate::metadata::MarkerKind::Credits,
+            start_ms: 0,
+            end_ms: 60_000,
+            final_seg: true,
+        });
+        let mut up = Countdown { asking: true, ..Default::default() };
+        up.tick(credits, 1_000, true, Some(5_000));
+        assert!(!up.armed() && !up.continues_at_end(true));
+        up.asking = false;
+        up.tick(credits, 2_000, true, Some(4_000));
+        assert!(up.armed() && up.continues_at_end(true));
     }
 
     /// The overlay term, which no focus state can stand in for: an open panel never moves the ring,
@@ -433,14 +577,44 @@ mod tests {
         assert!(countdown_may_run(true, true, PRIMARY_BTN));
     }
 
+    /// **Auto never cuts the episode** (owner, 2026-12-14): the card may appear at the user's
+    /// window (or a server credits marker that starts minutes before the end), but the countdown
+    /// only arms inside its last [`COUNTDOWN_MS`] and expires at the episode's end, not before.
+    /// With the old appearance-armed clock and a 30 s window the successor started 20 s early.
+    #[test]
+    fn the_auto_countdown_never_expires_before_the_episode_ends() {
+        let credits = crate::ui::player_hud::ControlSlot::UpNext(crate::metadata::Marker {
+            kind: crate::metadata::MarkerKind::Credits,
+            start_ms: 0,
+            end_ms: 60_000,
+            final_seg: true,
+        });
+        let mut c = Countdown::default();
+        // The card is up with a full window left: the clock waits.
+        c.tick(credits, 1_000, true, Some(30_000));
+        assert!(!c.armed(), "the clock does not run while more than the countdown remains");
+        // The last ten seconds arm it, and it expires at the end, not before.
+        c.tick(credits, 50_000, true, Some(COUNTDOWN_MS as i64));
+        assert!(c.armed());
+        assert!(!c.expired(50_000 + COUNTDOWN_MS - 1), "one ms before the end it is still running");
+        assert!(c.expired(50_000 + COUNTDOWN_MS), "expires at the episode's end");
+        assert!(!c.expired(50_000), "and never a frame earlier than it was armed");
+        // Appearing inside the last ten seconds uses the time actually left, not a full countdown.
+        let mut late = Countdown::default();
+        late.tick(credits, 5_000, true, Some(3_000));
+        assert!(late.armed());
+        assert!(!late.expired(7_999));
+        assert!(late.expired(8_000));
+    }
+
     /// Geometry, from the design's own column: the two pills share a baseline and the control row's
-    /// right edge, Watch Credits sits `space::SM` to the LEFT of the primary (so LEFT reaches it),
+    /// right edge, Cancel sits `space::SM` to the LEFT of the primary (so LEFT reaches it),
     /// and the still shares the primary's width and edge in a 16:9 frame. Driven through the PURE
     /// half with the two widths supplied, because the impure one measures with `TTF_SizeUTF8` and
     /// the host suite cannot link SDL2_ttf at all.
     #[test]
     fn the_column_is_right_anchored_on_one_edge() {
-        // the real orders of magnitude: `ctrl_slot`'s floor is 236, and "Watch Credits" measures a
+        // the real orders of magnitude: `ctrl_slot`'s floor is 236, and "Cancel" measures a
         // little under it — which is the asymmetry the design is making a point of
         let l = layout_of(243.0, 226.0);
         let (n, c, t, cap) = (l.next, l.credits, l.still, l.caption);
@@ -460,9 +634,11 @@ mod tests {
         );
         assert!(
             c.x + c.w < n.x,
-            "Watch Credits is drawn LEFT of the primary, so LEFT reaches it"
+            "Cancel is drawn LEFT of the primary, so LEFT reaches it"
         );
         assert_eq!(n.x - (c.x + c.w), PILL_GAP);
+        let grown = n.scaled(crate::ui::widgets::CTRL_FOCUS_SCALE);
+        assert!(grown.x >= c.x + c.w + 8.0, "focused primary at {} over Cancel's end {}", grown.x, c.x + c.w);
         assert_eq!(c.y, n.y, "the pair shares a baseline");
         assert_eq!(c.h, n.h);
         // stacked bottom-up with the unequal gaps that do the grouping
@@ -489,13 +665,13 @@ mod tests {
             ep_title: "Laura".into(),
             ..Default::default()
         };
-        assert_eq!(caption(&ep), "Up Next \u{b7} S2, E4 \u{b7} Laura");
+        assert_eq!(caption(&ep, false), "Up Next \u{b7} S2, E4 \u{b7} Laura");
         let bare = UpNext {
             ep_title: "Laura".into(),
             ..Default::default()
         };
         assert_eq!(
-            caption(&bare),
+            caption(&bare, false),
             "Up Next \u{b7} Laura",
             "no address, no empty ordinal"
         );

@@ -31,8 +31,11 @@ struct ListingData {
     letters: Arc<Vec<(String, i64)>>,
     sort_idx: usize,
     sort_desc: bool,
-    genre: Option<Arc<GenreEntry>>,
+    /// **The active genres, as a set** (the reference's Géneros panel is combinable).
+    genres_on: Arc<Vec<Arc<GenreEntry>>>,
     unwatched: bool,
+    favorites: bool,
+    suggestions: Arc<Vec<crate::catalog::CatalogMovie>>,
     cursor: Option<Arc<super::Cursor>>,
 }
 
@@ -84,6 +87,28 @@ impl ListingSnapshot {
         if let Some(data) = &mut self.data {
             data.total = total as i64;
             data.items.resize(total);
+        }
+        self
+    }
+
+    #[cfg(test)]
+    /// The fixture's genre list and the one it has selected — what the Library's Géneros panel
+    /// reads. Test-only, like its neighbours.
+    #[cfg(test)]
+    pub(crate) fn with_genres(mut self, genres: Vec<super::GenreEntry>) -> Self {
+        if let Some(data) = &mut self.data {
+            data.genres = std::sync::Arc::new(genres);
+        }
+        self
+    }
+
+    /// See [`ListingSnapshot::with_genres`]: the selected genre, by id.
+    #[cfg(test)]
+    pub(crate) fn with_genre(mut self, id: Option<&str>) -> Self {
+        if let Some(data) = &mut self.data {
+            data.genres_on = std::sync::Arc::new(id.and_then(|id| data.genres.iter()
+                .find(|genre| genre.id == id)
+                .map(|genre| std::sync::Arc::new(genre.clone()))).into_iter().collect());
         }
         self
     }
@@ -142,8 +167,10 @@ impl ListingSnapshot {
                 letters: Arc::new(letters),
                 sort_idx: 0,
                 sort_desc: false,
-                genre: None,
+                genres_on: Arc::new(Vec::new()),
                 unwatched: false,
+                favorites: false,
+                suggestions: Arc::new(Vec::new()),
                 cursor: None,
             }),
         }
@@ -168,6 +195,31 @@ impl<'a> ListingView<'a> {
         match (&self.0.data, &other.0.data) {
             (Some(a), Some(b)) => {
                 a.id == b.id && a.total == b.total && Arc::ptr_eq(&a.items.pages, &b.items.pages)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    /// Everything the Library menu popovers draft from, and nothing else: identity, the
+    /// immutable list handles, and the scalars their rows read.
+    ///
+    /// Pointer identity is sound here because these four lists are only ever **replaced**
+    /// (`Arc::new`) when the store answers, never edited through `Arc::make_mut` the way
+    /// `items.pages` and the section hubs are. `library_type` is in the comparison because
+    /// [`genres_on`](Self::genres_on) and [`unwatched`](Self::unwatched) report as applied,
+    /// which is gated on [`LibraryType::filters`](super::LibraryType::filters).
+    pub(crate) fn same_menu_inputs(self, other: ListingView<'_>) -> bool {
+        match (&self.0.data, &other.0.data) {
+            (Some(a), Some(b)) => {
+                a.id == b.id
+                    && a.library_type == b.library_type
+                    && a.sort_idx == b.sort_idx
+                    && a.sort_desc == b.sort_desc
+                    && a.unwatched == b.unwatched
+                    && Arc::ptr_eq(&a.sorts, &b.sorts)
+                    && Arc::ptr_eq(&a.genres, &b.genres)
+                    && Arc::ptr_eq(&a.genres_on, &b.genres_on)
+                    && Arc::ptr_eq(&a.suggestions, &b.suggestions)
             }
             (None, None) => true,
             _ => false,
@@ -204,6 +256,12 @@ impl<'a> ListingView<'a> {
     pub(crate) fn item(self, index: usize) -> Option<&'a crate::catalog::CatalogMovie> {
         self.0.data.as_ref()?.items.get(index)
     }
+    /// The card for `(sid, rk)` among the loaded pages and the suggestions.
+    pub(crate) fn find(self, sid: ServerId, rk: &str) -> Option<&'a crate::catalog::CatalogMovie> {
+        let data = self.0.data.as_ref()?;
+        let loaded = data.items.pages.iter().flatten().flat_map(|page| page.iter().flatten());
+        crate::catalog::find_card(loaded.chain(data.suggestions.iter()), sid, rk)
+    }
     pub(crate) fn sorts(self) -> &'a [SortEntry] {
         self.0.data.as_ref().map_or(&[], |s| s.sorts.as_slice())
     }
@@ -221,15 +279,25 @@ impl<'a> ListingView<'a> {
     }
     /// The genre filter AS APPLIED — `None` while a type the filters do not apply to is listed
     /// ([`super::LibraryType::filters`]).
-    pub(crate) fn genre(self) -> Option<&'a GenreEntry> {
-        let data = self.0.data.as_ref()?;
-        data.library_type.filters().then_some(())?;
-        data.genre.as_deref()
+    /// **Every genre the listing is filtered by** — empty when unfiltered. The reference's panel
+    /// lets several be on at once, so this is a set and not an `Option`.
+    pub(crate) fn genres_on(self) -> &'a [Arc<GenreEntry>] {
+        let Some(data) = self.0.data.as_ref() else { return &[] };
+        if !data.library_type.filters() { return &[] };
+        data.genres_on.as_slice()
     }
     /// The Unwatched filter AS APPLIED — `false` while collections are listed, even though the
     /// section keeps the switch for when its own type is listed again.
     pub(crate) fn unwatched(self) -> bool {
         self.0.data.as_ref().is_some_and(|s| s.unwatched && s.library_type.filters())
+    }
+    /// The Favoritos filter AS APPLIED — `false` while collections are listed, like [`unwatched`].
+    pub(crate) fn favorites(self) -> bool {
+        self.0.data.as_ref().is_some_and(|s| s.favorites && s.library_type.filters())
+    }
+    /// The viewer's suggestions, fetched for the popover (empty until they land).
+    pub(crate) fn suggestions(self) -> &'a [crate::catalog::CatalogMovie] {
+        self.0.data.as_ref().map_or(&[], |s| s.suggestions.as_slice())
     }
     pub(crate) fn library_type(self) -> super::LibraryType {
         self.0.data.as_ref().map_or(super::LibraryType::default(), |s| s.library_type)
@@ -246,7 +314,7 @@ impl<'a> ListingView<'a> {
         // fixed sort vocabulary ("SortName" only exists here). The retired backend's firstCharacter
         // counts are query-independent and would index the wrong rows filtered, so its lane
         // keeps the gate.
-        let filters_ok = self.jellyfin_sorts() || (!self.unwatched() && self.genre().is_none());
+        let filters_ok = self.jellyfin_sorts() || (!self.unwatched() && self.genres_on().is_empty());
         self.id().is_some()
             && self
                 .sorts()
@@ -335,8 +403,10 @@ impl super::BrowseState {
                     letters: state.letters.clone(),
                     sort_idx: state.sort_idx,
                     sort_desc: state.sort_desc,
-                    genre: state.genre.clone(),
+                    genres_on: Arc::new(state.genre_filter.clone()),
                     unwatched: state.unwatched,
+                    favorites: state.favorites,
+                    suggestions: state.suggestions.clone(),
                     cursor: state.cursor.clone(),
                 }),
         }
@@ -512,6 +582,18 @@ impl<'a> DirectoryView<'a> {
     pub(crate) fn empty_for_test() -> DirectoryView<'static> {
         static EMPTY: std::sync::OnceLock<DirectorySnapshot> = std::sync::OnceLock::new();
         DirectoryView(EMPTY.get_or_init(DirectorySnapshot::default))
+    }
+
+    /// The counterpart of [`ListingView::retain`]: the source prose a frame drafted from, kept
+    /// so the next frame can ask [`DirectorySnapshot::same_publication`] whether it moved. The
+    /// table itself is an `Arc`, so this clones handles and scalars rather than the rows.
+    pub(crate) fn retain(self) -> DirectorySnapshot {
+        self.0.clone()
+    }
+
+    /// Whether a retained snapshot is still this publication, without cloning one to ask.
+    pub(crate) fn same_publication(self, other: &DirectorySnapshot) -> bool {
+        self.0.same_publication(other)
     }
 
     #[allow(dead_code)] // Wave 0 publication contract; consumer lanes take these accessors.
@@ -739,9 +821,9 @@ mod tests {
         let filtered = owner.listing_snapshot();
         assert!(filtered.view().unwatched());
         assert!(filtered.view().sort_desc());
-        assert_eq!(filtered.view().genre().unwrap().id, "7");
+        assert_eq!(filtered.view().genres_on()[0].id, "7");
         assert!(!filtered.view().rail_available());
-        assert!(initial.view().genre().is_none());
+        assert!(initial.view().genres_on().is_empty());
         assert!(!initial.view().unwatched());
         assert!(initial.view().rail_available());
         assert!(Arc::ptr_eq(
@@ -753,7 +835,7 @@ mod tests {
             owner.rail_available()
         );
         owner.reset();
-        assert_eq!(filtered.view().genre().unwrap().title, "Drama");
+        assert_eq!(filtered.view().genres_on()[0].title, "Drama");
         assert!(!owner.listing_snapshot().view().rail_available());
     }
 
@@ -809,7 +891,7 @@ mod tests {
             retained,
             &state.cur_state().unwrap().items.pages
         ));
-        state.set_watched_local(before.sid, &before.rk, false);
+        state.edit_local(before.sid, &before.rk, crate::catalog::LocalEdit::Watched(false));
         assert!(state.listing_snapshot().view().item(0).unwrap().unwatched);
         assert_eq!(first.view().item(0).unwrap().unwatched, before.unwatched);
         state.requery();

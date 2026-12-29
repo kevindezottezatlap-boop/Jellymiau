@@ -34,6 +34,7 @@ Usage:
     python3 tests/record_fixture.py                          # fixture 12, the default
     python3 tests/record_fixture.py --fixture 6-settings-family
     python3 tests/record_fixture.py --keys down,ok --keep     # drive your own presses
+    python3 tests/record_fixture.py --item series:0 --keys right,down   # a new flow, on a show
 
 The instance root is printed, with the recording under `<root>/butaca-recordings/latest` and the
 event log beside it. On success the exit code is 0 and the last line is the `butaca-rec` command to
@@ -41,6 +42,7 @@ run once the divergence has been read and accepted.
 """
 
 import argparse
+import errno
 import json
 import os
 import pathlib
@@ -54,7 +56,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import mock_jf  # noqa: E402  (the repo's own server, imported by path like tools/screenshots.py)
 
 FIXTURES = ROOT / "tests" / "fixtures" / "replay"
-DEFAULT_FIXTURE = "12-filmography-detail-return"
+DEFAULT_FIXTURE = "12-person-detail-return"
 # The recorded cadence was one press roughly every second, the first at ~1.7 s. The fixture's own
 # times are used when it has them; these are only the fallback for `--keys`.
 FIRST_PRESS_S = 0.64
@@ -85,6 +87,7 @@ class Recipe:
         self.settings = data.get("settings")
         self.content = data.get("content")
         self.item = (self.content or {}).get("detail")
+        self.ok = bool((self.content or {}).get("detailok"))
         self.presses = []
         for segment in sorted(folder.glob("rec-*.jsonl")):
             for line in segment.read_text().splitlines():
@@ -95,8 +98,10 @@ class Recipe:
                 key = body.get("key") or ""
                 if not key:
                     continue
-                # A key is two edges; the fixture records both, and the FIFO token is the press.
-                if self.presses and self.presses[-1][0] == key and self.presses[-1][1] == record["ms"]:
+                # A key is two edges; the fixture records both, and the FIFO token is the press. The
+                # edge says which is which: the two can be a millisecond apart, and telling them
+                # apart by time added a press to the re-recording whenever they were.
+                if body.get("edge") != "Down":
                     continue
                 self.presses.append((key, record["ms"]))
         if not self.presses:
@@ -116,14 +121,14 @@ class Recipe:
         return first, (sum(gaps) / len(gaps) / 1000.0 if gaps else PRESS_GAP_S)
 
 
-def write_initial(binary, rt, seed, port, item, surface=None):
+def write_initial(binary, rt, seed, port, item, ok, surface=None):
     """The typed synthetic world, from the simulator's own encoder: it refuses to invent an id.
 
-    The two worlds are mutually exclusive in the encoder — a flow-12 content world, or a Settings
-    surface to boot on — and the fixture's own header says which one it was.
+    The worlds are mutually exclusive in the encoder: an item page with OK pressed on it, a show's
+    page left alone, or a Settings surface to boot on. The fixture's own header says which it was.
     """
     path = rt / "butaca-app-init"
-    world = f"flow12={item}" if item else (f"settings={surface}" if surface else None)
+    world = f"{'flow12' if ok else 'show'}={item}" if item else (f"settings={surface}" if surface else None)
     command = [str(binary), "--write-synthetic-initial", str(path), str(seed), str(port)]
     if world:
         command.append(world)
@@ -155,18 +160,33 @@ def write_triggers(rt, recipe, item):
     if item:
         (rt / "butaca-detail").write_text(item)
         (rt / "butaca-detailsec").write_text("1")
-        (rt / "butaca-detailok").write_text("")
-        (rt / "butaca-filmography").write_text("")
-        (rt / "butaca-personcredits").write_text("9")
+        if recipe.ok:
+            (rt / "butaca-detailok").write_text("")
 
 
 def send_keys(fifo, tokens, first_s, gap_s):
-    """One FIFO token per press, at the recorded spacing. The app drains the FIFO once a frame."""
+    """One FIFO token per press, at the recorded spacing. The app drains the FIFO once a frame.
+
+    Opened without blocking: an app that refused the recording stops reading, and a blocking open
+    then waited for ever instead of letting the refusal be reported.
+    """
     time.sleep(first_s)
     for token in tokens:
-        with open(fifo, "w") as f:
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as error:
+                if error.errno != errno.ENXIO:
+                    raise
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.02)
+        with os.fdopen(fd, "w") as f:
             f.write(token + "\n")
         time.sleep(gap_s)
+    return True
 
 
 def main():
@@ -174,6 +194,8 @@ def main():
     ap.add_argument("--binary", type=pathlib.Path,
                     default=ROOT / "rust-modules" / "target-sim" / "release" / "butaca-sim")
     ap.add_argument("--fixture", default=DEFAULT_FIXTURE, help="the committed fixture to re-record")
+    ap.add_argument("--item", help="open this item of the fixture's world instead: a NEW flow, to `import`. "
+                    "`series:N` names the world's Nth show")
     ap.add_argument("--keys", help="override the presses (comma-separated FIFO tokens)")
     ap.add_argument("--timeout", type=float, default=90.0)
     ap.add_argument("--first", type=float, help="seconds before the first press (default: the fixture's own)")
@@ -189,6 +211,8 @@ def main():
     recipe = Recipe(args.fixture)
     tokens = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else recipe.tokens()
     first_s, gap_s = (FIRST_PRESS_S, PRESS_GAP_S) if args.keys else recipe.schedule()
+    if args.item and not (args.keys and recipe.item):
+        fail("--item starts a new flow: it needs --keys, and a fixture that opens an item")
     first_s = args.first if args.first is not None else first_s
     gap_s = args.gap if args.gap is not None else gap_s
 
@@ -198,6 +222,11 @@ def main():
     # `shutdown()` blocked on a `serve_forever` that had never been started.
     mock_jf.run(srv)
     port = srv.server_address[1]
+    if args.item:
+        kind, _, index = args.item.partition(":")
+        recipe.item = world.series[int(index)] if kind == "series" else args.item
+        # OK on a show plays an episode, and a controlled replay refuses playback.
+        recipe.ok = kind != "series"
     rt = pathlib.Path(tempfile.mkdtemp(prefix=f"butaca-record-{recipe.name}-"))
     print(f"record-fixture: {recipe.name} on seed {recipe.seed}"
           + (f", item {recipe.item}" if recipe.item else ""))
@@ -206,7 +235,7 @@ def main():
     try:
         if recipe.item and recipe.item not in world.items:
             fail(f"the fixture's item {recipe.item} is not in seed {recipe.seed}'s world")
-        write_initial(binary, rt, recipe.seed, port, recipe.item, recipe.settings)
+        write_initial(binary, rt, recipe.seed, port, recipe.item, recipe.ok, recipe.settings)
         write_triggers(rt, recipe, recipe.item)
         fifo = rt / "butaca-remote"
 
@@ -227,7 +256,10 @@ def main():
                 if time.monotonic() > deadline:
                     fail("the remote FIFO never appeared (the app did not get past boot)")
                 time.sleep(0.05)
-            send_keys(fifo, tokens, first_s, gap_s)
+            if not send_keys(fifo, tokens, first_s, gap_s):
+                proc.kill()
+                fail("the app stopped reading its remote; log tail:\n    " + "\n    ".join(
+                    (rt / "butaca-events.log").read_text(errors="replace").splitlines()[-12:]))
             rc = proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
             # **The artifact, not the exit status, is what a recording is.** On this tree the app
@@ -272,10 +304,13 @@ def main():
         if check.returncode != 0:
             fail(f"the recording does not pass `butaca-rec check`:\n{check.stdout}{check.stderr}")
         print(f"record-fixture: recording passes check: {recording}")
-        print(f"record-fixture: next, read the divergence, then ONE of:\n"
-              f"  tools/butaca-rec rebaseline {recording} {recipe.name} "
-              f"--log {rt / 'butaca-events.log'} --reason '<why the behaviour moved>'\n"
-              f"  tools/butaca-rec rerecord {recording} {recipe.name}   # after a SHAPE bump")
+        if args.item:
+            print(f"record-fixture: a new flow: tools/butaca-rec import {recording} <name>")
+        else:
+            print(f"record-fixture: next, read the divergence, then ONE of:\n"
+                  f"  tools/butaca-rec rebaseline {recording} {recipe.name} "
+                  f"--log {rt / 'butaca-events.log'} --reason '<why the behaviour moved>'\n"
+                  f"  tools/butaca-rec rerecord {recording} {recipe.name}   # after a SHAPE bump")
         if args.keep:
             print(f"record-fixture: kept {rt}")
         return 0

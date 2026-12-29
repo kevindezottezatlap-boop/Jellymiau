@@ -1,0 +1,30 @@
+name: Stable artifact
+
+# Builds the STABLE package from a ref and uploads it as a run artifact. **It publishes nothing.**
+#
+# Why it exists: webosbrew's ARM cross-toolchain ships darwin and linux-aarch64 builds only, so a
+# linux-x86_64 workstation cannot produce `com.butaca` locally (`make setup-env` refuses: "no webOS
+# NDK published for linux-x86_64"). The only other workflow that builds the stable flavour is
+# `release.yml`, which publishes a release and a tag, and a build for one's own television is not a
+# public release. This is a caller of the SAME reusable workflow the release calls, with the same
+# gates: the packaged gate (`ci/check-package.py`), the source bundle and its isolated rebuild, and
+# the firmware compatibility check.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to build'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-package.yml
+    with:
+      ref: ${{ inputs.ref }}
+      flavor: stable
+      artifact: com-butaca-stable
+      source-asset: true
+      fwcompat: true

@@ -39,13 +39,14 @@ impl<'a> ValueChip<'a> {
 
 impl View for ValueChip<'_> {
     fn draw(&self, _: &Env, p: Painter) {
-        let (fill, value_ink, name_ink) = if self.focused {
-            (super::ACCENT, super::ACCENT_INK, theme::with_a(super::ACCENT_INK, NOTE_ALPHA))
-        } else {
-            (theme::CONTROL_IDLE_FILL, theme::CONTROL_IDLE_INK, theme::TEXT_SECONDARY)
-        };
+        // Focus is the accent ring over the resting plate (#629), as on every other control.
+        let value_ink = if self.focused { theme::TEXT_PRIMARY } else { theme::CONTROL_IDLE_INK };
+        let (fill, name_ink) = (theme::CONTROL_IDLE_FILL, theme::TEXT_SECONDARY);
         let r = self.rect;
         p.rrect(r, r.h * 0.5, r.h * 0.5, fill);
+        if self.focused {
+            crate::ui::widgets::focus_ring(p, r, r.h * 0.5);
+        }
         let y = crate::text::text_vcenter_y(theme::size::LABEL, 1, r.y + r.h * 0.5);
         let mut x = r.x + PAD;
         x += p.text(self.name.as_ptr(), x, y, theme::size::LABEL, name_ink, 0, 0);
@@ -56,7 +57,7 @@ impl View for ValueChip<'_> {
                 theme::with_a(value_ink, NOTE_ALPHA), 0, 0);
         }
         icons::draw(p, self.icon, Rect::new(x + ICON_GAP, r.y + (r.h - ICON_SIZE) * 0.5, ICON_SIZE, ICON_SIZE),
-            if self.focused { super::ACCENT_INK } else { theme::TEXT_SECONDARY });
+            if self.focused { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY });
     }
 }
 

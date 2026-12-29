@@ -480,7 +480,11 @@ impl Transport {
                 // it now, same as the player HUD's own scrubber.
                 knob: Knob::Tick,
                 mark: self.mark(paused, live_ns),
+                scrubbing: self.scrubbing(),
+                preview: None,
                 now: self.now_ms,
+                // A trailer has no chapters, and its bar draws no marks.
+                chapters: &[],
             },
             measure,
         );

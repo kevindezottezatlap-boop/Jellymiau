@@ -110,7 +110,7 @@ fn all_grid_caption_band_restores_with_the_saved_viewport() {
     let _guard = crate::testlock::serial();
     let fixture = Fixture::new();
     let mut page = fixture.screen();
-    let key = page.key(page.pair.detail.elem_at(5 * super::layout::COLS).unwrap());
+    let key = page.key(page.pair.detail.elem_at(5 * super::layout::GRID_COLS).unwrap());
     page.relayout(Some(key));
     page.scroll_target = page.target_layout.row_reveal(5);
     page.scroll.jump(page.scroll_target);
@@ -135,7 +135,7 @@ fn saved_last_all_row_opens_before_the_bookmark_scroll_is_clamped() {
     let mut fixture = Fixture::new();
     let saved_scroll = fixture.screen().layout.with_grid_focus(Some(5)).max_scroll();
     fixture.listing = fixture.listing.clone().with_cursor(crate::stores::browse::Cursor {
-        at: crate::stores::browse::CursorAt::SlotIndex(5 * super::layout::COLS), scroll: saved_scroll,
+        at: crate::stores::browse::CursorAt::SlotIndex(5 * super::layout::GRID_COLS), scroll: saved_scroll,
     });
     let mut page = fixture.screen();
     let mut output = Vec::new();
@@ -155,7 +155,7 @@ fn all_grid_moves_open_only_the_destination_band_and_use_settled_reveal() {
     let mut page = fixture.screen();
     page.initial = false;
     let mut engine = FocusEngine::new();
-    let first = page.key(page.pair.detail.elem_at(2 * super::layout::COLS).unwrap());
+    let first = page.key(page.pair.detail.elem_at(2 * super::layout::GRID_COLS).unwrap());
     page.relayout(Some(first));
     engine.set(OWNER, first, Some(page.pair.groups_config().detail), By::Restore);
     direction(&mut page, &mut engine, &fixture, Dir::Down);
@@ -179,7 +179,7 @@ fn grid_paint_window_keeps_cards_above_the_centered_tab_track() {
     let fixture = Fixture::new();
     let mut page = fixture.screen();
     let layout = page.layout;
-    let index = 2 * COLS;
+    let index = 2 * GRID_COLS;
     let y = crate::ui::widgets::TOP_BAR_BOTTOM - crate::ui::consts::CARD_H - 8.0;
     let scroll = layout.row_y(2, 0.0) - y;
     page.pair.detail.set_geometry(layout, scroll, layout, scroll);
@@ -343,13 +343,13 @@ fn down_from_a_missing_final_row_column_clamps_to_the_last_item() {
     let mut fixture = Fixture::new();
     let sid = crate::registry::ServerId::from_raw(0);
     // One card short of a full second row: the last column of the first row has nothing under it.
-    let last = super::layout::COLS + 2;
+    let last = super::layout::GRID_COLS + 2;
     fixture.listing = crate::browse::view::ListingSnapshot::fixture(sid,
         (0..=last).map(|i| Some(crate::catalog::CatalogMovie { sid, rk: format!("{i}"), ..Default::default() })).collect(),
         Vec::new());
     let mut page = fixture.screen();
     let mut engine = FocusEngine::new();
-    let key = page.key(page.pair.detail.elems[super::layout::COLS - 1]);
+    let key = page.key(page.pair.detail.elems[super::layout::GRID_COLS - 1]);
     engine.set(OWNER, key, Some(page.pair.groups_config().detail), By::Restore);
     direction(&mut page, &mut engine, &fixture, Dir::Down);
     assert_eq!(engine.current(OWNER), Some(page.key(page.pair.detail.elems[last])));
@@ -406,22 +406,28 @@ fn rail_eligibility_and_last_producer_hold_over_a_long_shelf() {
 }
 
 #[test]
-fn owned_rail_keeps_the_fixed_legacy_origin_and_short_window() {
+fn owned_rail_hangs_under_the_tab_band_with_the_whole_alphabet_and_no_scroll() {
     let _guard = crate::testlock::serial();
-    for n in [9, 30] {
-        let mut fixture = Fixture::new();
-        let sid = crate::registry::ServerId::from_raw(0);
-        fixture.listing = crate::browse::view::ListingSnapshot::fixture(sid,
-            (0..36).map(|i| Some(crate::catalog::CatalogMovie { sid, rk: format!("{i}"), ..Default::default() })).collect(),
-            (0..n).map(|i| (format!("{i}"), 1)).collect());
-        let page = fixture.screen();
-        let mut groups = Vec::new();
-        page.pair.master.groups(&fixture.cx(Some(page.key(page.pair.detail.elems[0]))), &mut groups);
-        let rail = groups.first().expect("the fixture has a real rail").extent;
-        assert_eq!(rail.y, 240.0, "the rail is not attached to the scrolling first grid row");
-        if n == 9 { assert_eq!(rail.h, 9.0 * layout::RAIL_PITCH); }
-        else { assert!(rail.h < n as f32 * layout::RAIL_PITCH, "long alphabets scroll at the same pitch"); }
-    }
+    let mut fixture = Fixture::new();
+    let sid = crate::registry::ServerId::from_raw(0);
+    fixture.listing = crate::browse::view::ListingSnapshot::fixture(sid,
+        (0..36).map(|i| Some(crate::catalog::CatalogMovie { sid, rk: format!("{i}"), ..Default::default() })).collect(),
+        (0..3).map(|i| (format!("{}", (b'A' + i) as char), 12)).collect());
+    let page = fixture.screen();
+    let mut groups = Vec::new();
+    page.pair.master.groups(&fixture.cx(Some(page.key(page.pair.detail.elems[0]))), &mut groups);
+    let rail = groups.first().expect("the fixture has a real rail").extent;
+    // The rail hangs from the top of the content band so the whole alphabet fits vertically
+    // (owner, 2026-12-15); the TYPE chip that pushed the controls into its strip is gone.
+    assert_eq!(rail.y, layout::CONTENT_TOP,
+        "the rail is not attached to the scrolling first grid row");
+    assert_eq!(page.pair.master.elems.len(), layout::RAIL_ALPHABET.len(),
+        "the rail carries the whole alphabet, whatever the server reported");
+    assert_eq!(rail.h, layout::RAIL_ALPHABET.len() as f32 * layout::RAIL_PITCH);
+    assert!(rail.h + 2.0 * layout::RAIL_CAP_PAD
+            <= crate::ui::consts::SCR_H - crate::ui::consts::MARGIN_Y - layout::CONTENT_TOP,
+        "the whole alphabet must fit one 1080 screen with no scroll");
+    assert_eq!(layout::rail_geom(layout::RAIL_ALPHABET.len()).3, 0.0, "nothing to scroll");
 }
 
 #[test]
@@ -527,6 +533,8 @@ fn owned_card_stops_clip_pointer_hits_and_hold_the_engine_item() {
     let fixture = Fixture::new();
     let mut page = fixture.screen();
     page.initial = false;
+    // The head is two lines (title + control row) now, so the grid that must show a genuinely
+    // clipped card sits higher than it did under the reference's tab band.
     page.scroll.jump(400.0);
     page.scroll_target = 400.0;
     let first = page.key(page.pair.detail.elems[0]);
@@ -724,7 +732,7 @@ fn failed_and_empty_readouts_offer_only_their_real_owned_controls() {
     let _guard = crate::testlock::serial();
     let mut fixture = Fixture::new();
     let original = fixture.listing.clone();
-    // An empty answer keeps the heading row (its TYPE chip is how the reader leaves the empty
+    // An empty answer keeps the heading row (its controls are how the reader leaves the empty
     // listing), so `head` is not `grid`.
     for (fetch, total, expected, grid, head, retry) in [
         (SecFetch::Failed, 36, Readout::Grid, true, true, false),
@@ -739,7 +747,7 @@ fn failed_and_empty_readouts_offer_only_their_real_owned_controls() {
         let mut groups = Vec::new();
         page.groups(&cx, &mut groups);
         assert_eq!(groups.iter().any(|g| g.id == page.pair.groups_config().detail), grid);
-        for control in [TYPE, SORT, FILTER] {
+        for control in [SORT, VIEW_MODE] {
             assert_eq!(page.place(&control, &cx, At::SpringTarget).is_some(), head);
         }
         assert_eq!(page.place(&RETRY, &cx, At::SpringTarget).is_some(), retry);
@@ -772,16 +780,61 @@ fn foreign_section_replacement_upgrades_a_grid_fade_once() {
 }
 
 #[test]
-fn toolbar_stops_use_the_shared_value_chip_measurement() {
+fn toolbar_stops_are_square_icon_pills_after_the_count() {
     let _guard = crate::testlock::serial();
     let fixture = Fixture::new();
     let page = fixture.screen();
     let cx = fixture.cx(None);
+    assert_eq!(page.toolbar_elems(), [SORT, FAVORITES, VIEW_MODE],
+        "sort, favorites and view mode: icon-only, no genres chip, no suggestions, no paging");
     let sort = page.place(&SORT, &cx, At::Drawn).unwrap().rect;
-    let filter = page.place(&FILTER, &cx, At::Drawn).unwrap().rect;
-    assert_eq!(sort.w, crate::ui::value_chip::ValueChip::width(cx.measure, c"Sort", c" · Title", None));
-    assert_eq!(filter.w, crate::ui::value_chip::ValueChip::width(cx.measure, c"Filter", c" · All", None));
-    assert_eq!(filter.x, sort.x + sort.w + 16.0);
+    let fav = page.place(&FAVORITES, &cx, At::Drawn).unwrap().rect;
+    let view = page.place(&VIEW_MODE, &cx, At::Drawn).unwrap().rect;
+    assert_eq!((sort.w, sort.h), (super::toolbar::TOOLBAR_BUTTON_W, super::layout::CHIP_H));
+    assert_eq!((fav.w, view.w), (sort.w, sort.w), "every control is the same square pill");
+    assert_eq!(fav.x, sort.x + sort.w + 16.0);
+    assert_eq!(view.x, fav.x + fav.w + 16.0);
+    let count = page.count_label(&cx);
+    let total = page.listed_total(&cx);
+    assert_eq!(count.to_str().unwrap(), format!("{total}"),
+        "the real total, never an x-de-y pair");
+    assert_eq!(sort.x, MARGIN_X + cx.measure.width(&count, crate::ui::theme::size::MICRO, false)
+        + super::toolbar::COUNT_GAP);
+    assert!(page.place(&GENRES, &cx, At::Drawn).is_none(), "Géneros is a section, not a toolbar control");
+    assert!(page.place(&SUGGESTIONS, &cx, At::Drawn).is_none());
+    assert!(page.place(&PAGING_NEXT, &cx, At::Drawn).is_none());
+}
+
+#[test]
+fn backdrop_pick_is_deterministic_and_skips_artless_rows() {
+    let _guard = crate::testlock::serial();
+    let sid = crate::registry::ServerId::from_raw(0);
+    // The first title carries no art; the pick must walk past it to one that has a backdrop.
+    let items: Vec<_> = (0..12).map(|i| Some(crate::catalog::CatalogMovie {
+        sid,
+        rk: format!("{}", i + 1),
+        title: format!("s{i:04x}"),
+        art: if i == 0 { String::new() } else { format!("/Items/{i}/Images/Backdrop/0") },
+        ..Default::default()
+    })).collect();
+    let mut fixture = Fixture::new();
+    fixture.listing = crate::browse::view::ListingSnapshot::fixture(sid, items, vec![("A".into(), 12)]);
+    let page = fixture.screen();
+    let cx = fixture.cx(None);
+    let first = page.backdrop_item(&cx).expect("a listing with art has a backdrop");
+    assert!(!first.art.is_empty(), "the pick skips an artless leading row");
+    // Same listing, same pick: the hash of the listing identity, not the wall clock.
+    let again = page.backdrop_item(&cx).expect("stable pick");
+    assert_eq!(first.rk, again.rk, "the pick is deterministic for one listing");
+}
+
+#[test]
+fn artless_listing_has_no_backdrop() {
+    let _guard = crate::testlock::serial();
+    let fixture = Fixture::new(); // every fixture row has empty art/thumb
+    let page = fixture.screen();
+    assert!(page.backdrop_item(&fixture.cx(None)).is_none(),
+        "a listing with no artwork keeps the flat ground");
 }
 
 #[test]
@@ -808,9 +861,52 @@ fn section_grid_memories_do_not_overwrite_one_another() {
     engine.enter(OWNER, &page, FocusTarget::ContainerGroup(group_a), None, &fixture.cx(engine.current(OWNER)));
     assert_eq!(engine.current(OWNER), Some(card_a), "Remembered seating restores the exact section card");
     // Enter the rail through a toolbar: projection must consult only this section's grid memory.
-    engine.set(OWNER, page.key(FILTER), Some(page.toolbar_group()), By::Dir);
+    // DOWN is the row's door to the GRID (its door to the rail is RIGHT, pinned on its own below).
+    engine.set(OWNER, page.key(*page.toolbar_elems().last().unwrap()), Some(page.toolbar_group()), By::Dir);
+    direction(&mut page, &mut engine, &fixture, Dir::Down);
+    assert!(page.pair.detail.elems.contains(&engine.current(OWNER).unwrap().elem),
+        "the row's DOWN door reaches this section's grid");
+}
+
+/// **The control row's own door to the alphabet rail, and the way back in through it.**
+///
+/// This was the plan's last open question on the library: whether the row needed a door declared,
+/// because the row "grew by two pills" and its right edge is a Stop. The premise went stale before
+/// the question was answered - Géneros became a section and Sugerencias and the paging chevrons went
+/// with the vertical scroll (owner, 2026-12-16), which left three icon-only controls ending at
+/// x=330 with nothing between them and the rail. The spatial move crosses on its own, and no door
+/// needs declaring. What this pins is that the next reshape of the row cannot close it by accident.
+#[test]
+fn the_control_row_already_opens_onto_the_rail_and_comes_back_to_the_same_control() {
+    let _guard = crate::testlock::serial();
+    let fixture = Fixture::new();
+    let mut page = fixture.screen();
+    let mut engine = FocusEngine::new();
+    let last = page.key(*page.toolbar_elems().last().unwrap());
+    engine.set(OWNER, last, Some(page.toolbar_group()), By::Dir);
+
     direction(&mut page, &mut engine, &fixture, Dir::Right);
-    assert_eq!(page.pair.master.start_for_elem(engine.current(OWNER).unwrap().elem), Some(0));
+    let in_rail = engine.current(OWNER).unwrap();
+    assert_eq!(
+        engine.current_group(OWNER),
+        Some(page.pair.groups_config().master),
+        "RIGHT from the row's last control has to reach the rail, not die on the row's edge"
+    );
+    assert_eq!(
+        page.pair.master.start_for_elem(in_rail.elem),
+        Some(0),
+        "it enters at the alphabet's head, the same letter the grid's own RIGHT enters by"
+    );
+
+    // A door that does not come back is a trap: the control the viewer left from is the control the
+    // viewer returns to, not the row's first one.
+    direction(&mut page, &mut engine, &fixture, Dir::Left);
+    assert_eq!(engine.current(OWNER), Some(last), "LEFT returns to the exact control it left");
+    assert_ne!(
+        page.toolbar_elems().first(),
+        page.toolbar_elems().last(),
+        "a one-control row would make the assertion above vacuous"
+    );
 }
 
 #[test]
@@ -975,8 +1071,9 @@ fn projected_entry_preserves_the_last_item_within_a_letter_then_live_move_jumps(
     let fixture = Fixture::new();
     let mut page = fixture.screen();
     let mut engine = FocusEngine::new();
-    // the last COLUMN of its row, which is where RIGHT leaves the grid for the rail
-    let exact = page.key(page.pair.detail.elem_at(4 * super::layout::COLS - 1).unwrap());
+    // the last COLUMN of its row, which is where RIGHT leaves the grid for the rail — the third
+    // row, so the card sits inside the fixture's first letter (the letters split at 20)
+    let exact = page.key(page.pair.detail.elem_at(3 * super::layout::GRID_COLS - 1).unwrap());
     engine.set(OWNER, exact, Some(page.pair.groups_config().detail), By::Restore);
     assert_eq!(direction(&mut page, &mut engine, &fixture, Dir::Right), 0);
     assert_eq!(engine.current_group(OWNER), Some(page.pair.groups_config().master));
@@ -987,26 +1084,58 @@ fn projected_entry_preserves_the_last_item_within_a_letter_then_live_move_jumps(
     direction(&mut page, &mut engine, &fixture, Dir::Right);
     assert_eq!(direction(&mut page, &mut engine, &fixture, Dir::Down), 1);
     direction(&mut page, &mut engine, &fixture, Dir::Left);
-    // DOWN from the rail lands on the row BELOW the remembered card's, which is the rail's own
-    // long-standing rule (`master`'s seat), then LEFT walks to the row's head.
-    assert_eq!(page.grid_position(engine.current(OWNER)), Some((4, 0)));
+    // DOWN walks the rail itself (it is a column of letters), so the second letter is where this
+    // LEFT enters the grid — at that letter's FIRST item, which is item 20 on this fixture and
+    // therefore row 3, column 2 of the six-column lattice.
+    assert_eq!(page.grid_position(engine.current(OWNER)), Some((3, 2)));
 }
 
 #[test]
-fn toolbar_rail_entry_uses_engine_grid_memory_and_returns_to_toolbar() {
+fn walking_the_control_row_leaves_the_grids_own_memory_alone() {
     let _guard = crate::testlock::serial();
     let fixture = Fixture::new();
     let mut page = fixture.screen();
     let mut engine = FocusEngine::new();
     let exact = page.key(page.pair.detail.elem_at(23).unwrap());
     engine.set(OWNER, exact, Some(page.pair.groups_config().detail), By::Restore);
-    engine.set(OWNER, page.key(FILTER), Some(page.toolbar_group()), By::Dir);
-    assert_eq!(direction(&mut page, &mut engine, &fixture, Dir::Right), 0);
-    // the second letter starts at card 20 in the fixture (two letters of twenty)
-    assert_eq!(page.pair.master.start_for_elem(engine.current(OWNER).unwrap().elem), Some(20));
+    // **The row's RIGHT edge is the last control**, and a step past it holds rather than walking
+    // into the grid. What matters — and what this pins — is that walking the row never disturbs
+    // the grid's remembered card.
+    let elems = page.toolbar_elems().to_vec();
+    let last = *elems.last().unwrap();
+    let prev = elems[elems.len() - 2];
+    engine.set(OWNER, page.key(last), Some(page.toolbar_group()), By::Dir);
+    assert_eq!(engine.current(OWNER), Some(page.key(last)));
     direction(&mut page, &mut engine, &fixture, Dir::Left);
-    assert_eq!(engine.current(OWNER), Some(page.key(FILTER)));
-    assert_eq!(engine.remembered_for(ENTRY).iter().find(|(g, _)| *g == page.pair.groups_config().detail).unwrap().1, exact.elem);
+    assert_eq!(engine.current(OWNER), Some(page.key(prev)), "LEFT walks the row");
+    assert_eq!(engine.remembered_for(ENTRY).iter()
+        .find(|(g, _)| *g == page.pair.groups_config().detail).unwrap().1, exact.elem,
+        "the toolbar's own walk leaves the grid's memory alone");
+}
+
+#[test]
+fn the_view_mode_control_cycles_and_is_a_remote_reachable_stop() {
+    let _guard = crate::testlock::serial();
+    // A temp session keys the persisted pick under a profile no other test reads.
+    let session = crate::server::session::TempSession::new("library-view-mode");
+    session.watching("u-view-mode");
+    let fixture = Fixture::new();
+    let mut page = fixture.screen();
+    assert_eq!(page.view_mode, super::layout::ViewMode::Illustration,
+        "a first visit defaults to Illustration");
+    let mut engine = FocusEngine::new();
+    engine.set(OWNER, page.key(VIEW_MODE), Some(page.toolbar_group()), By::Dir);
+    assert_eq!(engine.current(OWNER), Some(page.key(VIEW_MODE)),
+        "the view-mode chip is a remote-reachable stop");
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &VIEW_MODE,
+        &fixture.cx(engine.current(OWNER)), At::Drawn).is_some(),
+        "the chip answers a drawn rect");
+    let mut output = Vec::new();
+    let mut present = crate::ui::present::Present::new();
+    page.activate(VIEW_MODE, false, &fixture.cx(engine.current(OWNER)),
+        &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present));
+    assert_eq!(page.view_mode, super::layout::ViewMode::Card,
+        "OK cycles Illustration -> Card");
 }
 
 #[test]
@@ -1014,7 +1143,7 @@ fn removed_grid_key_keeps_its_typed_master_detail_reconciliation_path() {
     let _guard = crate::testlock::serial();
     let mut fixture = Fixture::new();
     let mut page = fixture.screen();
-    let original = page.key(page.pair.detail.elem_at(4 * super::layout::COLS - 1).unwrap());
+    let original = page.key(page.pair.detail.elem_at(4 * super::layout::GRID_COLS - 1).unwrap());
     let sid = crate::registry::ServerId::from_raw(0);
     fixture.listing = crate::browse::view::ListingSnapshot::fixture(sid,
         (0..40).map(|i| Some(crate::catalog::CatalogMovie { sid, rk: format!("{}", i + 100), ..Default::default() })).collect(),
@@ -1022,7 +1151,9 @@ fn removed_grid_key_keeps_its_typed_master_detail_reconciliation_path() {
     page.sync(&fixture.cx(Some(original)));
     assert_eq!(<LibraryScreen as Focusable<HostFixture>>::group_of(&page, &original.elem, &fixture.cx(Some(original))), None);
     let recovered = <LibraryScreen as Focusable<HostFixture>>::reconcile(&page, original, &fixture.cx(Some(original)));
-    assert_eq!(page.grid_position(Some(recovered)), Some((3, 4)));
+    // The recovered slot is the remembered index on THIS lattice: item 23 is row 3, column 5 of
+    // the six-column grid (it was row 3, column 4 of the old five).
+    assert_eq!(page.grid_position(Some(recovered)), Some((3, 5)));
 }
 
 #[test]
@@ -1031,7 +1162,7 @@ fn direct_rail_activation_jumps_even_when_the_letter_was_already_selected() {
     let fixture = Fixture::new();
     let mut page = fixture.screen();
     let mut engine = FocusEngine::new();
-    let exact = page.key(page.pair.detail.elem_at(4 * super::layout::COLS - 1).unwrap());
+    let exact = page.key(page.pair.detail.elem_at(3 * super::layout::GRID_COLS - 1).unwrap());
     engine.set(OWNER, exact, Some(page.pair.groups_config().detail), By::Restore);
     direction(&mut page, &mut engine, &fixture, Dir::Right);
     let letter = engine.current(OWNER).unwrap().elem;
@@ -1255,55 +1386,12 @@ fn the_page_glyph_and_the_librarys_live_tab_strip_never_overlap() {
 }
 
 #[test]
-fn global_home_shelves_never_enter_a_library_section() {
-    assert!(!shelf_allowed_for_section("home.continue", Some("jf.latest.movies")),
-        "Home's whole-server deck is not a Movies shelf");
-    assert!(!shelf_allowed_for_section("jf.nextup", Some("jf.latest.shows")),
-        "Home's Next Up is not a Shows shelf");
-    assert!(shelf_allowed_for_section("jf.latest.movies", Some("jf.latest.movies")));
-    assert!(!shelf_allowed_for_section("jf.latest.shows", Some("jf.latest.movies")),
-        "another view's latest shelf stays out");
-    assert!(shelf_allowed_for_section("s0", Some("jf.latest.movies")),
-        "free-form ids used by test seeds keep working");
-}
-
-/// #297: the section's own Recently Added shelf is opt-in, and the DECISION is pure — the screen
-/// feeds it `route::show_recently_added()`, so this is the whole rule without a store.
-#[test]
-fn the_sections_own_latest_shelf_is_opt_in() {
-    let wanted = Some("jf.latest.movies");
-    assert!(!shelf_visible("jf.latest.movies", wanted, false), "off by default");
-    assert!(shelf_visible("jf.latest.movies", wanted, true), "on shows it");
-    assert!(!shelf_visible("jf.latest.shows", wanted, true),
-        "another view's latest is never this section's shelf");
-    assert!(shelf_visible("movie.inprogress.1", wanted, false),
-        "ordinary shelves are unaffected by the switch");
-    assert!(!shelf_visible("home.continue", wanted, true), "Home's deck stays out");
-}
-
-/// #297: a preference flip alone must rebuild the document, because the publication object does
-/// not move when only the SETTING moved. This is the live half of the setting, as the comparison
-/// `sync` makes before trusting its cached shelves.
-#[test]
-fn a_preference_flip_rebuilds_even_when_the_publication_did_not_move() {
-    let hubs = vec![
-        crate::browse::section_hubs::Shelf {
-            id: "jf.latest.movies".into(), key: String::new(), total: 0,
-            title: String::new(), is_continue: false, landscape: false, items: Vec::new(),
-        },
-        crate::browse::section_hubs::Shelf {
-            id: "movie.inprogress.1".into(), key: String::new(), total: 0,
-            title: String::new(), is_continue: true, landscape: false, items: Vec::new(),
-        },
-    ];
-    let wanted = Some("jf.latest.movies");
-    assert!(shelves_match(["movie.inprogress.1"], &hubs, wanted, false),
-        "off and already built without the shelf: nothing to rebuild");
-    assert!(!shelves_match(["movie.inprogress.1"], &hubs, wanted, true),
-        "turning it ON must rebuild");
-    assert!(shelves_match(["jf.latest.movies", "movie.inprogress.1"], &hubs, wanted, true));
-    assert!(!shelves_match(["jf.latest.movies", "movie.inprogress.1"], &hubs, wanted, false),
-        "turning it OFF must rebuild");
+fn neither_homes_rows_nor_a_recently_added_shelf_enters_a_library_section() {
+    assert!(!shelf_visible("home.continue"), "Home's whole-server deck is not a Movies shelf");
+    assert!(!shelf_visible("jf.nextup"), "Home's Next Up is not a Shows shelf");
+    assert!(!shelf_visible("jf.latest.movies"), "Recently Added is Home's alone (#620)");
+    assert!(shelf_visible("movie.inprogress.1"), "ordinary shelves are unaffected");
+    assert!(shelf_visible("s0"), "free-form ids used by test seeds keep working");
 }
 
 mod type_tests { include!("type_tests.rs"); }

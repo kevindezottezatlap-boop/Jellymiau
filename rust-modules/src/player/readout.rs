@@ -180,9 +180,10 @@ mod tests {
                 "a reload to the very start is a target, not an absence"
             );
         });
-        // A fresh process has no route start in flight; anything else would mean the control
-        // outlived a session, which its own teardown settles.
+        // The control is process-wide and a route test may leave a prepared start in it, so this
+        // one starts from an idle session instead of relying on running first.
         let _serial = crate::testlock::serial();
+        crate::route::reset_player_control_for_test(&crate::route::PlaybackSession::IDLE);
         assert!(!start_pending());
     }
 }

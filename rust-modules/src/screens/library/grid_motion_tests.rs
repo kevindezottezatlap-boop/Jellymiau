@@ -52,10 +52,10 @@ fn an_all_grid_tile_and_its_rows_animate_back_when_focus_leaves() {
     assert!(strictly_between(page.layout.row_expansion(3), 0.0, 1.0), "leaving the grid closes its band over frames");
 }
 
-/// Owner report items 8 and 9: switching TYPE (Shows / Seasons / Episodes) in an All grid
-/// scrolled to its heading. The grid fades out, the store empties on the commit, and the answer
-/// lands some frames later. Across that wait the chrome around the dark grid — shelves, heading,
-/// TYPE chip — must not move, and the incoming cards must first draw where they settle.
+/// Owner report items 8 and 9: switching the listing type (Shows / Seasons / Episodes) in an All
+/// grid scrolled to its heading. The grid fades out, the store empties on the commit, and the
+/// answer lands some frames later. Across that wait the chrome around the dark grid — shelves,
+/// heading, toolbar — must not move, and the incoming cards must first draw where they settle.
 #[test]
 fn a_type_switch_never_draws_the_empty_interim_layout() {
     use crate::browse::LibraryType;
@@ -65,7 +65,7 @@ fn a_type_switch_never_draws_the_empty_interim_layout() {
     page.initial = false;
     let mut engine = FocusEngine::new();
     settle(&mut page, &mut engine, &fixture, 0);
-    let chip = page.key(TYPE);
+    let chip = page.key(SORT);
     engine.set(OWNER, chip, Some(page.toolbar), By::Restore);
     deliver(&mut page, &mut engine, &fixture, ScreenEvent::FocusMoved { from: None, to: chip, by: By::Dir });
     settle(&mut page, &mut engine, &fixture, 2000);

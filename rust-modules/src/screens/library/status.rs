@@ -83,7 +83,12 @@ impl LibraryScreen {
             Readout::Empty => {
                 let caption = if self.wanted_kind.is_some() { crate::i18n::msg::browse_library_no_matches().into() }
                     else if directory.sections().is_empty() { crate::i18n::msg::browse_library_empty().into() }
-                    else if listing.unwatched() || listing.genre().is_some() { crate::i18n::msg::browse_library_no_matches().into() }
+                    // **Any filter of this row's own that is ON means "no matches", not "empty
+                    // library".** Unwatched and genre were the two that existed when this read
+                    // `listing.unwatched() || !genres_on().is_empty()`; Favoritos is a filter with
+                    // the same meaning, and without it an empty-hearted library told the viewer
+                    // "No films in Movies" while 27 of them sat behind the filter (#504).
+                    else if listing.unwatched() || listing.favorites() || !listing.genres_on().is_empty() { crate::i18n::msg::browse_library_no_matches().into() }
                     else if let Some(section) = directory.current().and_then(|i| directory.sections().get(i)) {
                         listing.library_type().empty_readout(section.kind, &section.row.title)
                     } else { crate::i18n::msg::browse_library_no_matches().into() };

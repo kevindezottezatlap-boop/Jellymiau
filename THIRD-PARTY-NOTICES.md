@@ -179,9 +179,12 @@ The house is Heroicons v1 `optimized/outline/home.svg`, re-expressed as one path
 rasterizer's even-odd rule cannot knock the doorway out of the wall. *Modified*: stroke width
 2 → 2.4, stroke colour set to white.
 
-**Lucide** - the `settings` icon (`assets/icons/settings.svg`)
+**Lucide** - the `settings`, `arrow-up-down`, `list`, `layout-grid` and `square` icons
+(`assets/icons/settings.svg`, `assets/icons/arrow-up-down.svg`, `assets/icons/list.svg`,
+`assets/icons/layout-grid.svg`, `assets/icons/square.svg`)
 Copyright (c) 2026 Lucide Icons and Contributors. Licence: **ISC** (`licenses/lucide.txt`).
-The path data comes from Lucide's `settings` icon. *Modified*: stroke colour set to white.
+The path data comes from Lucide's icons of the same names. *Modified*: stroke colour set to
+white, and each mark's subpaths folded into one path element.
 
 The remaining icons in the application are original work by the Butaca author. See section 4
 for a trademark note that applies to some of them.
@@ -258,6 +261,55 @@ Hangul, Kana or Han, so without this face every Korean, Japanese and Chinese tit
 renders as empty boxes. See `rust-modules/src/text.rs` for the chain and
 `rust-modules/src/fontcov.rs` for the coverage each face is required to have.
 
+**Noto Sans Arabic** - `appfont-arabic.ttf`
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic), per the font's own
+name table. Version 2.013, from `github.com/notofonts/arabic` release `NotoSansArabic-v2.013`,
+asset `NotoSansArabic/hinted/ttf/NotoSansArabic-Regular.ttf`.
+Licence: **SIL Open Font License 1.1** - the same text that ships in this package as `OFL.txt`.
+*Unmodified*: the hinted Regular static face ships byte-for-byte as upstream publishes it. Unlike
+`appfont-cjk.ttf`, no table is removed and no codepoint is subset, because the bundled libass
+subtitle worker shapes through the face's own `GSUB`/`GPOS`/`GDEF` tables - that is how Arabic
+letters join. The recipe is `tools/cut-noto-script.py`, which pins the input by sha256.
+Checksum: `appfont-arabic.ttf`
+`bdff3e5659d67e67def05b33f749683b9376ae819d65d3dd62ac4640b3aaef48`.
+
+**Noto Sans Hebrew** - `appfont-hebrew.ttf`
+Copyright 2024 The Noto Project Authors (https://github.com/notofonts/hebrew), per the font's own
+name table. Version 3.001, from `github.com/notofonts/hebrew` release `NotoSansHebrew-v3.001`,
+asset `NotoSansHebrew/hinted/ttf/NotoSansHebrew-Regular.ttf`.
+Licence: **SIL Open Font License 1.1**. *Unmodified*, for the same shaping-table reason as the
+Arabic face above. The recipe is `tools/cut-noto-script.py`.
+Checksum: `appfont-hebrew.ttf`
+`cdefaf8efd47045f6820928eba84db5bed7557539328952b5f828315485e02ee`.
+
+**Noto Sans Thai** - `appfont-thai.ttf`
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/thai), per the font's own
+name table. Version 2.002, from `github.com/notofonts/thai` release `NotoSansThai-v2.002`, asset
+`NotoSansThai/hinted/ttf/NotoSansThai-Regular.ttf`.
+Licence: **SIL Open Font License 1.1**. *Unmodified*, for the same shaping-table reason. The
+recipe is `tools/cut-noto-script.py`.
+Checksum: `appfont-thai.ttf`
+`61cf814eec46b294d6ea4401ac295d0cecd5207bd2331dcc5a15e7301d30ee44`.
+
+**Noto Sans Devanagari** - `appfont-devanagari.ttf`
+Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari), per the font's
+own name table. Version 2.007, from `github.com/notofonts/devanagari` release
+`NotoSansDevanagari-v2.007`, asset `NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Regular.ttf`.
+Licence: **SIL Open Font License 1.1**. *Unmodified*, for the same shaping-table reason. The
+recipe is `tools/cut-noto-script.py`.
+Checksum: `appfont-devanagari.ttf`
+`4e3c66638958c3e2ab5d37f47a8deb89fffeb7be9985c665a519bbc7ba762313`.
+
+Every one of these four declares **"Noto"** as its Reserved Font Name (name ID 7). Because each
+face is redistributed UNMODIFIED, OFL §3 imposes no rename and the family names "Noto Sans
+Arabic", "Noto Sans Hebrew", "Noto Sans Thai" and "Noto Sans Devanagari" are retained.
+
+*Why they ship:* the bundled libass subtitle worker has no system font provider by construction,
+so a subtitle outside Latin and CJK drew as a row of missing-glyph boxes (issue #584). Each face
+is the last-resort fallback (`path_default`) for its script, chosen per track in
+`rust-modules/src/player/ass.rs`; `rust-modules/src/fontcov.rs` asserts the coverage each one is
+required to have, and `rust-modules/src/player/ass/tests.rs` grades the Arabic joining in pixels.
+
 ### 2.4 Rust code statically linked into `butaca`
 
 The application core is Rust. The Rust standard library is compiled from source
@@ -300,7 +352,7 @@ stated; election does not alter your rights under the other arms.
 | rustc-demangle | 0.1.27 | MIT/Apache-2.0 | Alex Crichton |
 | serde | 1.0.228 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
-| serde_json | 1.0.150 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
 | smallvec | 1.16.2 | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | Copyright (c) 2017 Robert Grosse |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | Copyright (c) 2019 Daniel "Lokathor" Gee |
@@ -447,6 +499,28 @@ daemon: both left with the telemetry.
 `tools/butaca-stackwalk.c` reads those records offline. It is a development tool and is not part of
 the package.
 
+### 2.7 Code adapted from Native Jelly
+
+Two units are adapted, not copied verbatim, from **Native Jelly**
+(https://github.com/sostk/native-jelly), a Jellyfin client for LG webOS built on PlxNative.
+Licence: **GPL-3.0-or-later**, the same as Butaca.
+
+- `rust-modules/src/jellyfin/trickplay.rs` (manifest selection and tile addressing) and
+  `rust-modules/src/ui/trickplay_preview.rs` (the scrub preview worker), adapted from
+  `jf/trickplay.rs`, `appkit/scrub_preview.rs` and `app/adapters/poster/trickplay.rs`.
+- `rust-modules/src/ff_audio_convert.rs` and its tests, adapted from `ff_audio_convert.rs`.
+
+The AC-3 conversion idea itself is **SchulzCode/WebOS-Jellyfin-Native**'s, released under 0BSD,
+as Native Jelly's own header records. No code from that project is included.
+
+### 2.8 Translations adapted from Fin Native and Native Jelly
+
+Part of the French, German, Italian, Portuguese (Brazil), Dutch, Polish, Russian, Chinese
+(Simplified) and Korean catalogs in `locales/` comes from **Fin Native**
+(https://github.com/tiper/fin-native) and **Native Jelly**, corrected and completed here. The
+line-breaking rules for Chinese and Japanese in `rust-modules/src/ui/text_view.rs` are adapted from
+Native Jelly's file of the same name. Licence of both: **GPL-3.0-or-later**.
+
 ---
 
 ## 3. Dynamically linked, not redistributed
@@ -513,7 +587,7 @@ runtime notices listed below:
 |---|---|
 | `licenses/LGPL-2.1.txt` | FFmpeg, FriBidi, GLib, GNU C Library (§1) — GNU Lesser General Public License, version 2.1 |
 | `licenses/MIT.txt` | Feather Icons, Heroicons, the MIT-elected Rust packages, Sentry Native and libunwind (§2.2, §2.4, §2.6). One copy of the MIT text; the copyright holders it refers to are the ones named in this file |
-| `licenses/lucide.txt` | Lucide Settings icon (§2.2) |
+| `licenses/lucide.txt` | Lucide icons: settings, sort, list, grid (§2.2) |
 | `licenses/Apache-2.0.txt` | Google Material Design Icons; calendrical_calculations; moxcms; pxfm; compiler_builtins (§2.2, §2.4) |
 | `licenses/LLVM-exception.txt` | compiler_builtins (§2.4) |
 | `licenses/Unicode-3.0.txt` | Unicode Character Database tables in Rust `core` (§2.4) — UNICODE LICENSE V3, "Copyright © 1991-2024 Unicode, Inc." |

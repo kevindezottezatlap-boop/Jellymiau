@@ -769,6 +769,7 @@ impl Screen<FixtureHost> for FixtureModal {
         self.last_navigation = super::screen::NavPresentation {
             page_alpha: f.page_alpha, chrome_alpha: f.chrome_alpha,
             view_tab: f.view_tab, blur_amount: f.blur_amount, page_scroll: f.page_scroll(),
+            surface_open: false,
         };
         let p = f.painter;
         let r = Rect::new(600.0, 200.0, 720.0, 600.0);
@@ -1005,6 +1006,7 @@ impl Rig<FixtureHost> for FixtureRig {
         super::screen::NavPresentation {
             page_alpha: self.page_alpha, chrome_alpha: self.chrome_alpha,
             view_tab: self.view_tab, blur_amount: self.blur_amount, page_scroll: 0.0,
+            surface_open: false,
         }
     }
     fn draw_chrome(&mut self, _arg: &FixtureArg, _parts: &CxParts<u32>,

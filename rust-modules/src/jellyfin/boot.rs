@@ -244,14 +244,38 @@ pub(crate) fn load_servers() -> Option<ServerList> {
 /// picker's).
 fn load_servers_persistent() -> Option<ServerList> {
     let path = persistent_config_path();
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = read_config(&path)?;
     parse_config(&raw, &path.display().to_string())
 }
 
+/// Read one config candidate. The runtime dir is `/tmp` on a television, where any co-resident app
+/// can create files, so what is found THERE counts only when this process wrote it: a regular file,
+/// ours, reached without following a link. Anything else would let another app pick the server this
+/// one signs in to.
+fn read_config(path: &std::path::Path) -> Option<String> {
+    if in_shared_dir(path) {
+        return String::from_utf8(crate::server::session::read_owned_regular(path)?).ok();
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn in_shared_dir(path: &std::path::Path) -> bool {
+    path.parent() == Some(crate::paths::runtime_dir().as_ref())
+}
+
+/// Whether a candidate already holds a config of ours (see [`read_config`]).
+fn holds_config(path: &std::path::Path) -> bool {
+    if in_shared_dir(path) {
+        return crate::server::session::open_owned_regular(path).is_ok();
+    }
+    path.exists()
+}
+
 /// Parse either the list shape or the flat legacy shape into a [`ServerList`], validating that
-/// every entry names a url and a user.
+/// every entry names a url and a user. An entry that does not is dropped by itself: the others hold
+/// tokens nobody can type back in.
 fn parse_config(raw: &str, where_from: &str) -> Option<ServerList> {
-    let list = match serde_json::from_str::<ConfigFile>(raw) {
+    let mut list = match serde_json::from_str::<ConfigFile>(raw) {
         Ok(ConfigFile::List(list)) => list,
         Ok(ConfigFile::Flat(c)) => ServerList {
             servers: vec![ServerEntry {
@@ -268,18 +292,23 @@ fn parse_config(raw: &str, where_from: &str) -> Option<ServerList> {
             return None;
         }
     };
-    if list
-        .servers
-        .iter()
-        .all(|c| !c.url.is_empty() && !c.user.is_empty())
-    {
-        Some(list)
-    } else {
+    let usable = |c: &ServerEntry| !c.url.is_empty() && !c.user.is_empty();
+    let before = list.servers.len();
+    // The active pointer is an index, so it moves down by however many entries leave ahead of it.
+    let active_ok = list.servers.get(list.active).is_some_and(usable);
+    let ahead = list.servers.iter().take(list.active).filter(|c| usable(c)).count();
+    list.servers.retain(usable);
+    list.active = if active_ok { ahead } else { 0 };
+    if list.servers.len() < before {
         crate::log(&format!(
-            "jellyfin: {where_from} ignored — url and user must be non-empty"
+            "jellyfin: {where_from}: {} entries ignored, url and user must be non-empty",
+            before - list.servers.len()
         ));
-        None
+        if list.servers.is_empty() {
+            return None;
+        }
     }
+    Some(list)
 }
 
 /// The active server, if the configured list names one.
@@ -297,54 +326,49 @@ pub(crate) fn save_servers(servers: &[ServerEntry], active: usize) -> bool {
         "servers": servers,
         "active": active,
     });
-    let path = persistent_config_path();
-    // Created 0600 rather than chmodded after: this file holds an access token, and the window
-    // between a 0644 create and the chmod is a window where another app can read it (#346).
-    let ok = {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .and_then(|mut f| f.write_all(body.to_string().as_bytes()))
-            .is_ok()
-    };
-    if ok {
-        crate::log("jellyfin: config saved — the next boot signs in by itself");
-    } else {
-        crate::log("jellyfin: config NOT saved — the next boot will ask again");
+    match write_config(&persistent_config_path(), body.to_string().as_bytes()) {
+        Ok(()) => {
+            crate::log("jellyfin: config saved, the next boot signs in by itself");
+            true
+        }
+        Err(e) => {
+            crate::log(&format!(
+                "jellyfin: config NOT saved ({e:?}), the next boot will ask again"
+            ));
+            false
+        }
     }
-    ok
 }
 
-/// Write the config the boot arm reads, after the sign-in form's first successful auth — a fresh
-/// single server REPLACES the whole list and becomes active. What it keeps is the token the server
+/// Replace the config whole or not at all: a private 0600 sibling, synced and renamed into place, so
+/// a power cut mid-write leaves the previous list instead of half a JSON that reads as no servers.
+fn write_config(
+    path: &std::path::Path,
+    body: &[u8],
+) -> Result<(), crate::server::session::WriteFailure> {
+    use crate::server::session::{write_atomic, WriteFailure};
+    match write_atomic(path, body) {
+        // Outside the shared dir a file of another uid is this app's own, from before the jail (or
+        // the lack of one) changed the uid it runs as. In the shared dir it is a stranger's.
+        Err(WriteFailure::NotOwned) if !in_shared_dir(path) => {
+            let _ = std::fs::remove_file(path);
+            write_atomic(path, body)
+        }
+        other => other,
+    }
+}
+
+/// Keep a server that has just signed in, and make it the active one. Every sign-in lands here, the
+/// boot gate's form included: that form is also where a television goes when the ACTIVE server did
+/// not answer at boot, and the others configured beside it must survive the sign-in. A server
+/// already listed for the same user is refreshed in place. What it keeps is the token the server
 /// just minted: the password the user typed is not written anywhere.
-pub(crate) fn save_config(url: &str, user: &str, token: &str, device_id: &str) -> bool {
-    save_servers(
-        &[ServerEntry {
-            url: url.to_string(),
-            user: user.to_string(),
-            password: None,
-            token: Some(token.to_string()),
-            device_id: Some(device_id.to_string()),
-        }],
-        0,
-    )
-}
-
-/// Append a newly signed-in server to the list and make it active (the Settings "Conexión rápida"
-/// half of [`save_config`], which replaces instead).
-pub(crate) fn append_server(url: &str, user: &str, token: &str, device_id: &str) -> bool {
+pub(crate) fn remember_server(url: &str, user: &str, token: &str, device_id: &str) -> bool {
     let mut list = load_servers().unwrap_or(ServerList {
         servers: Vec::new(),
         active: 0,
     });
-    append_to(
+    upsert(
         &mut list,
         ServerEntry {
             url: url.to_string(),
@@ -379,10 +403,22 @@ fn remaining_after_disconnect(loaded: Option<ServerList>) -> ServerList {
     list
 }
 
-/// The pure append step: push an entry and point `active` at it.
-fn append_to(list: &mut ServerList, entry: ServerEntry) {
-    list.servers.push(entry);
-    list.active = list.servers.len() - 1;
+/// The pure half of [`remember_server`]: one entry per url and user, and `active` points at it.
+fn upsert(list: &mut ServerList, entry: ServerEntry) {
+    let known = list
+        .servers
+        .iter()
+        .position(|s| s.url == entry.url && s.user == entry.user);
+    list.active = match known {
+        Some(i) => {
+            list.servers[i] = entry;
+            i
+        }
+        None => {
+            list.servers.push(entry);
+            list.servers.len() - 1
+        }
+    };
 }
 
 /// The pure disconnect step: retire the active entry, the first survivor becomes the pointer.
@@ -393,11 +429,26 @@ fn remove_active_from(list: &mut ServerList) {
     list.active = 0;
 }
 
-/// Drop the persisted config — the sign-out path's half of [`save_config`], so a television that
-/// signs out asks for a server again instead of silently returning to the last one.
+/// Drop the persisted config, the sign-out path's half of [`remember_server`], so a television that
+/// signs out asks for a server again instead of silently returning to the last one. EVERY candidate
+/// is visited: a copy left on a location an earlier launch used is still a token on the disk.
 pub(crate) fn erase_config() {
-    if std::fs::remove_file(persistent_config_path()).is_ok() {
-        crate::log("jellyfin: config erased");
+    let current = persistent_config_path();
+    let mut paths = vec![current.clone()];
+    if !crate::paths::ENV_STEERABLE {
+        paths.extend(config_candidates().into_iter().filter(|p| *p != current));
+    }
+    for path in paths {
+        if !holds_config(&path) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::log("jellyfin: config erased"),
+            Err(e) => crate::log(&format!(
+                "jellyfin: config NOT erased at {} ({e}), a token is still on disk",
+                path.display()
+            )),
+        }
     }
 }
 
@@ -432,7 +483,7 @@ pub(crate) fn persistent_config_path() -> std::path::PathBuf {
     CHOSEN
         .get_or_init(|| {
             let candidates = config_candidates();
-            let path = pick_config_path(&candidates, |p| p.exists(), |p| dir_writable(p));
+            let path = pick_config_path(&candidates, holds_config, dir_writable);
             if path != candidates[0] {
                 crate::log(&format!(
                     "jellyfin: config lives at {} — the first candidate refuses writes on this jail",
@@ -491,10 +542,11 @@ fn dir_writable(path: &std::path::Path) -> bool {
         return false;
     }
     let probe = dir.join(format!(".butaca-probe-{}", std::process::id()));
+    // `create_new`: the name is predictable and the last candidate is a shared dir, so an existing
+    // entry (a planted link above all) must fail the probe rather than be opened and truncated.
     let made = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&probe)
         .is_ok();
     let _ = std::fs::remove_file(&probe);
@@ -690,14 +742,69 @@ mod tests {
         assert_eq!(back, list);
     }
 
-    /// `append_server` adds a server to the list and makes it active.
+    /// The boot gate's form signs in with the ACTIVE server down: the others must survive it, and the
+    /// same server and user must not be listed twice.
+    #[test]
+    fn signing_in_again_refreshes_the_entry_and_keeps_the_others() {
+        let mut list = ServerList {
+            servers: vec![entry("http://10.0.0.2:8096", "a"), entry("http://10.0.0.3:8096", "b")],
+            active: 1,
+        };
+        let mut again = entry("http://10.0.0.2:8096", "a");
+        again.token = Some("fresh".to_string());
+        upsert(&mut list, again);
+        assert_eq!(list.servers.len(), 2);
+        assert_eq!(list.active, 0);
+        assert_eq!(list.servers[0].token.as_deref(), Some("fresh"));
+        assert_eq!(list.servers[1].user, "b");
+        // another user of the same server is another entry
+        upsert(&mut list, entry("http://10.0.0.2:8096", "c"));
+        assert_eq!((list.servers.len(), list.active), (3, 2));
+    }
+
+    /// One unusable entry costs itself, not the list, and `active` keeps naming the same server.
+    #[test]
+    fn an_unusable_entry_does_not_take_the_others_with_it() {
+        let raw = r#"{"servers":[{"url":"","user":"x"},{"url":"http://10.0.0.2","user":"a"},
+            {"url":"http://10.0.0.3","user":"b"}],"active":2}"#;
+        let list = parse_config(raw, "t").expect("two usable servers remain");
+        assert_eq!(list.servers.len(), 2);
+        assert_eq!(list.servers[list.active].user, "b");
+    }
+
+    /// The runtime dir is shared: a link planted there is neither read nor written through.
+    #[test]
+    fn a_planted_link_in_the_shared_dir_is_not_our_config() {
+        let _guard = crate::testlock::serial();
+        let dir: std::path::PathBuf = crate::paths::in_runtime_dir("x").parent().unwrap().into();
+        let tag = std::process::id();
+        let target = std::env::temp_dir().join(format!("butaca-cfg-target-{tag}"));
+        let link = dir.join(format!("butaca-cfg-link-{tag}.json"));
+        std::fs::write(&target, "{}").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!holds_config(&link));
+        assert!(read_config(&link).is_none());
+        assert!(write_config(&link, b"token").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}", "the target is untouched");
+        let _ = std::fs::remove_file(&link);
+        // our own file round-trips, 0600
+        write_config(&link, b"mine").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&link).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_config(&link).as_deref(), Some("mine"));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// `remember_server` adds a server to the list and makes it active.
     #[test]
     fn append_activates_the_new_server() {
         let mut list = ServerList {
             servers: vec![entry("http://10.0.0.2:8096", "a")],
             active: 0,
         };
-        append_to(&mut list, entry("http://10.0.0.3:8096", "b"));
+        upsert(&mut list, entry("http://10.0.0.3:8096", "b"));
         assert_eq!(list.servers.len(), 2);
         assert_eq!(list.active, 1, "the appended server becomes active");
         assert_eq!(list.servers[list.active].user, "b");

@@ -80,7 +80,7 @@ pub(crate) fn rect(row: &mut crate::ui::player_hud::TransportRow, pr: Prompt, me
 }
 
 /// Draw the button in the control row. Called by `player_hud` INSTEAD of the two discs.
-pub(crate) fn draw(row: &mut crate::ui::player_hud::TransportRow, p: Painter, pr: Prompt, focused: bool, measure: &dyn crate::ui::machine::Measure) {
+pub(crate) fn draw(row: &mut crate::ui::player_hud::TransportRow, p: Painter, pr: Prompt, focused: bool, pointed: Option<u32>, measure: &dyn crate::ui::machine::Measure) {
     let Ok(label) = CString::new(pr.label()) else {
         return;
     };
@@ -89,7 +89,7 @@ pub(crate) fn draw(row: &mut crate::ui::player_hud::TransportRow, p: Painter, pr
     // Its slot's only item, so index 0 — the pop is the control ROW's (`TransportRow::scale`),
     // shared with the transport discs this pill stands in for.
     let slot = rect(row, pr, measure);
-    let pop = row.scale(0);
+    let pop = crate::ui::player_hud::pointed_scale(row.scale(0), focused, pointed, 0);
     Button::new(label.as_ptr(), theme::size::BODY, slot)
         .scale(pop)
         .focused(focused)

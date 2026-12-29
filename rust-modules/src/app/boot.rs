@@ -522,7 +522,18 @@ pub(crate) enum BootTo {
 /// typo.
 pub(crate) fn deeplink_item_id(params: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(params).ok()?;
-    let as_id = |v: &serde_json::Value| v.get("jellyfinItemId").and_then(|x| x.as_str()).map(str::to_owned);
+    // `jellyfinItemId` is this app's own spelling and wins where both are written. `itemId` is
+    // what third-party launchers send (the Jellyfin continue-watching add-on for CleanYourTV
+    // among them), and refusing it only means those launchers open the app on Home.
+    let as_id = |v: &serde_json::Value| {
+        ["jellyfinItemId", "itemId"]
+            .into_iter()
+            .find_map(|key| v.get(key).and_then(|x| x.as_str()))
+            // Any app on the television can launch this one with parameters, and the id goes into a
+            // request path. One that is not id-shaped is treated as absent: Home, no request.
+            .filter(|id| crate::jellyfin::valid_id(id))
+            .map(str::to_owned)
+    };
     as_id(&value).or_else(|| value.get("parameters").and_then(as_id))
 }
 
@@ -530,12 +541,47 @@ pub(crate) fn deeplink_item_id(params: &str) -> Option<String> {
 mod deeplink_tests {
     use super::deeplink_item_id;
 
+    /// The launcher is another app: an id that could reshape the request is no id at all.
+    #[test]
+    fn an_id_that_is_not_id_shaped_is_dropped() {
+        for bad in ["", "../Users", "a b", "a?x=1", "x HTTP/1.1\\r\\nHost: h", "a%0d%0a"] {
+            for key in ["jellyfinItemId", "itemId"] {
+                let params = format!("{{\"parameters\":{{\"{key}\":\"{bad}\"}}}}");
+                assert!(serde_json::from_str::<serde_json::Value>(&params).is_ok(), "{params}");
+                assert_eq!(deeplink_item_id(&params), None, "{bad:?} through {key}");
+            }
+        }
+    }
+
     #[test]
     fn parses_a_plain_item_id() {
         assert_eq!(
             deeplink_item_id("{\"jellyfinItemId\":\"a1b2c3\"}").as_deref(),
             Some("a1b2c3")
         );
+    }
+
+    /// #586: a third-party launcher spells it `itemId`. Accepted both bare and nested, with this
+    /// app's own spelling winning where a launcher writes both.
+    #[test]
+    fn a_third_party_launcher_may_spell_it_item_id() {
+        assert_eq!(
+            deeplink_item_id("{\"itemId\":\"a1b2c3\"}").as_deref(),
+            Some("a1b2c3")
+        );
+        assert_eq!(
+            deeplink_item_id(
+                "{\"event\":\"launch\",\"parameters\":{\"itemId\":\"f7e357\",\"serverId\":\"s1\"}}"
+            )
+            .as_deref(),
+            Some("f7e357")
+        );
+        assert_eq!(
+            deeplink_item_id("{\"itemId\":\"theirs\",\"jellyfinItemId\":\"ours\"}").as_deref(),
+            Some("ours"),
+            "this app's own spelling wins"
+        );
+        assert_eq!(deeplink_item_id("{\"itemId\":42}"), None, "a non-string is no id");
     }
 
     #[test]
@@ -584,6 +630,9 @@ pub(super) fn activate_server_owned(
     let _ = bridge.hubs_run(crate::stores::hubs::HubsCmd::Reset).changed;
     bridge.person_run(crate::stores::person::PersonCmd::Reset);
     bridge.collection_run(crate::stores::collection::CollectionCmd::Reset);
+    // Every Jellyfin server shares one `sid`, so without this the page reopens on the previous
+    // server's playlists (and a removal goes to the new server with the old one's ids).
+    bridge.playlists_run(crate::stores::playlists::PlaylistsCmd::Close);
     bridge.viewstate_run(crate::stores::viewstate::ViewStateCmd::Reset);
     bridge.metadata_run(crate::stores::metadata::MetadataCmd::Reset);
     let _ = bridge.hubs_run(crate::stores::hubs::HubsCmd::RefetchHubs);
@@ -661,7 +710,7 @@ pub(crate) unsafe fn construct(
     ));
     let controlled = preflight.controlled();
     if let Some(initial) = &initial {
-        super::bootstrap::stores::init(initial, preflight.replay());
+        super::bootstrap::stores::init(preflight.replay());
         initial.home.restore(&mt).map_err(|_| 1)?;
         crate::registry::restore_generation_seed(initial.primary_client).map_err(|_| 1)?;
     }
@@ -771,9 +820,9 @@ pub(crate) unsafe fn construct(
     // Relaunch-while-running deep links are lost until there is a conflict-free way to subscribe
     // to registerApp.
     crate::webos::lifecycle::start();
-    // The platform's own saver would blank the panel under a UI that is still painting, and Butaca
-    // draws its own idle screen — so the platform's is turned off for as long as this app is up.
-    // Best effort: a firmware that refuses the setting changes nothing else (issue #413).
+    // The platform's own saver would blank the panel under a UI that is still painting, so it is
+    // turned off for as long as this app is up. Best effort: a firmware that refuses the setting
+    // changes nothing else (issue #413).
     crate::webos::suppress_platform_screensaver();
     // vsync on → the frame rate locks to the panel refresh. `/tmp/butaca-novsync` uncaps it so
     // `fps=` reports the true GPU render rate. WSLg's X11/GLX swap accepts interval 1 without
@@ -923,11 +972,19 @@ pub(crate) unsafe fn construct(
     crate::route::restore_lip_sync_offset_ms(session.lip_sync_offset_ms());
     crate::route::restore_up_next_policy(session.up_next_policy());
     crate::route::restore_up_next_window_s(session.up_next_window_s());
+    crate::route::restore_still_watching(session.still_watching());
     crate::route::restore_marker_policy(session.marker_policy());
-    crate::route::restore_show_recently_added(session.show_recently_added());
-    crate::route::restore_idle_screen(session.idle_screen());
+    crate::route::restore_text_scale(session.text_scale());
+    crate::route::restore_card_labels(session.card_labels());
+    crate::route::restore_backdrop_blur(session.backdrop_blur());
+    crate::route::restore_show_clock(session.show_clock());
+    crate::route::restore_collections(session.collections());
     crate::route::restore_series_tracks(session.series_tracks.as_slice());
+    crate::route::restore_library_view_modes(session.library_view_modes.as_slice());
     restore_subtitle_appearance(&session);
+    // The install's look rides the same file and the same moment: a preference, restored once.
+    crate::ui::theme::set_accent_index(session.accent_index);
+    crate::ui::theme::set_theme_index(session.theme_index);
     // The subtitle tone rides the same file and the same moment: a preference, restored once.
     crate::player::restore_subtitle_tone(session.subtitle_tone());
     crate::player::restore_audio_enhancements(session.audio_enhancements());
@@ -1371,6 +1428,7 @@ pub(crate) unsafe fn construct(
     let quality_playing_since: Option<u32> = None;
     let detail_tried = false;
     let collection_tried = false;
+    let playlists_tried = false;
     let play_tried = false;
     let menu_tried = false;
     let menupick_tried = false;
@@ -1398,7 +1456,6 @@ pub(crate) unsafe fn construct(
     if !controlled { crate::lab::start_control(); }
     let mut app = App {
         last_input,
-        idle_pos: None,
         loop_t,
         iters_ct,
         loop_shown,
@@ -1487,6 +1544,7 @@ pub(crate) unsafe fn construct(
             quality_playing_since,
             detail_tried,
             collection_tried,
+            playlists_tried,
             content_boot: None,
             play_tried,
             play_await: None,

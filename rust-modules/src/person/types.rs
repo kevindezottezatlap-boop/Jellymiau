@@ -1,5 +1,4 @@
-//! The person screen's DTO vocabulary: `PersonProfile`, `CreditType`, `CreditGroup`, `Credit`,
-//! `CreditItem`.
+//! The person screen's DTO vocabulary: `PersonProfile` and `CreditType`.
 //!
 //! These are the wire DTOs `person/discover.rs` used to carry, modelled on the metadata provider's
 //! responses. That client is gone (Jellyfin-only) and the vocabulary is what survives:
@@ -7,11 +6,6 @@
 //! landings carry it. The wire facts in the field docs below describe the provider answers the
 //! types were modelled from. They stay verbatim as the reference for why each field is optional
 //! and what each id space meant, so re-reading a captured response remains possible.
-//!
-//! The types live in their own module rather than flat in `person` because the page's DISPLAY
-//! model already defines a `Credit` there; the qualified `types::Credit` keeps the two vocabularies
-//! unambiguous at every use site.
-use crate::media::de_i64;
 
 /// One person as the metadata provider knew them. Every field is optional: a living person has no
 /// [`died_at`](PersonProfile::died_at), a person the provider had no record for has nothing at all,
@@ -48,8 +42,7 @@ pub(crate) struct PersonProfile {
     pub thumb: String,
     /// The person's departments, wire order = most credits first: `[{type:"actor",title:"Actor"},
     /// {type:"producer",title:"Producer"}, …]`. This is the provider's "Actor, Producer" roles
-    /// line, and (via a `count` we deliberately do not model yet) the counts its Filmography tabs
-    /// show.
+    /// line.
     #[serde(rename = "CreditType", default)]
     pub credit_types: Vec<CreditType>,
 }
@@ -64,82 +57,4 @@ pub(crate) struct CreditType {
     pub kind: String,
     #[serde(default)]
     pub title: String,
-}
-
-// ---- the filmography ---------------------------------------------------------------------------
-
-/// One DEPARTMENT of a person's filmography — `actor`, `appeared`, `other`, `writer`, … in the
-/// provider's own order, which is most-credits-first.
-///
-/// `title` is the display form and repeats the raw `type` slug when the provider has no display
-/// name for a department (`"costume-makeup"`, live on Peter Sallis) — exactly the trap
-/// [`CreditType`] carries, and it is cleaned by the same [`crate::person::pretty_department`].
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CreditGroup {
-    #[serde(rename = "type", default)]
-    pub kind: String,
-    #[serde(default)]
-    pub title: String,
-    /// The group's own row count where the provider states one, `0` where it does not — in which
-    /// case `Credit.len()` IS the count. Never [`CreditType`]'s number; see the module doc.
-    #[serde(default, deserialize_with = "de_i64")]
-    pub size: i64,
-    #[serde(rename = "Credit", default)]
-    pub credits: Vec<Credit>,
-}
-
-/// One credit inside a department: what they were in it, and the item itself.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Credit {
-    /// The billing order the provider sorted the cast by. Modelled because it is on the wire and
-    /// costs nothing; the screen sorts by YEAR, so nothing reads it yet.
-    #[serde(default, deserialize_with = "de_i64")]
-    pub order: i64,
-    /// The character or the job — `"Wallace (voice)"`, `"Self"`, `"Soundtrack"`. Empty where the
-    /// provider names none, and the row then carries no second line rather than an empty one.
-    #[serde(default)]
-    pub role: String,
-    /// **A single object on the wire, not an array**, which is why this is an `Option`: a credit is
-    /// one item. A credit that somehow carries none is dropped by the store rather than drawn as a
-    /// row with no title.
-    #[serde(rename = "Metadata", default)]
-    pub item: Option<CreditItem>,
-}
-
-/// The item a credit is FOR: a **Discover** row, not a library one. Its `rating_key` is the
-/// provider's catalog id and its `thumb` an `image.tmdb.org` URL, so neither addresses anything on
-/// the server. What crosses is the catalog id, which the availability join matches against the tail
-/// of a library row's guid (`server::Metadata::guid` on the library side).
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CreditItem {
-    #[serde(rename = "type", default)]
-    pub kind: String,
-    #[serde(default)]
-    pub title: String,
-    /// `0` is the ONLY absent value the server and the provider have for a year, so "announced"
-    /// and "the metadata is missing" are the same wire fact. The screen states neither: an undated
-    /// credit reads as an em dash and sorts to the bottom.
-    #[serde(default, deserialize_with = "de_i64")]
-    pub year: i64,
-    /// **THE join key, and it is NOT a guid** — a bare catalog ID, `5d7768295af944001f1f7477`.
-    ///
-    /// This endpoint carries **no `guid` field at all** (measured 2026-09-06; the item's whole key
-    /// set is `art`/`key`/`originallyAvailableAt`/`publicPagesURL`/`ratingKey`/`slug`/`thumb`/
-    /// `title`/`type`/`year`). The library states the same identity as a catalog guid ending in
-    /// this id, so the join is against the TAIL of a local row's guid, `person::guid_tail`. A
-    /// `guid: String` was modelled here at first, defaulted to empty on every row, and the
-    /// availability join it fed therefore matched NOTHING while every count around it looked
-    /// healthy: `joinable=5`, 544 rows drawn, not one of them markable. If a `guid` ever does
-    /// appear on this wire, prefer it, but do not model it again without a response in front of
-    /// you.
-    #[serde(rename = "ratingKey", default)]
-    pub rating_key: String,
-    /// **An ABSOLUTE URL on somebody else's host**: `https://image.tmdb.org/…` or the provider's
-    /// own image host, never a path on the server. The photo transcoder that used to fetch such a
-    /// URL on the app's behalf (`/photo/:/transcode?url=…`) went with the wire layer. This module's
-    /// first draft asserted the opposite in a comment - "a tmdb URL no transcoder will serve" - and
-    /// hard-coded an empty plate on the strength of it, which is why the Filmography shipped with
-    /// no posters at all. Nothing was measured before that claim was written down.
-    #[serde(default)]
-    pub thumb: String,
 }

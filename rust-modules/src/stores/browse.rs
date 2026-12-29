@@ -78,10 +78,10 @@ pub(crate) enum BrowseCmd {
     Reset,
     HubsInvalidateAll,
     /// The optimistic half of a view-state write, on the grid and the shelves.
-    SetWatchedLocal {
+    EditLocal {
         sid: ServerId,
         rk: String,
-        on: bool,
+        edit: crate::catalog::LocalEdit,
     },
     LeftTheDeck {
         sid: ServerId,
@@ -353,6 +353,9 @@ pub(crate) struct SectionAddress {
 pub(crate) enum QueryEdit {
     Sort { key: String, desc: bool },
     Unwatched(bool),
+    /// The Favoritos filter: lists only the viewer's hearted items (`Filters=IsFavorite`).
+    Favorites(bool),
+    /// The Filter MENU's radio: replace the whole genre filter with this one, or clear it.
     Genre(Option<String>),
     LibraryType(LibraryType),
 }
@@ -375,6 +378,8 @@ pub(crate) enum LibraryWork {
     },
     Letters,
     Genres,
+    /// The viewer's suggestions (`/Users/{id}/Suggestions`) for the popover.
+    Suggestions,
     Hubs {
         may_publish: bool,
     },

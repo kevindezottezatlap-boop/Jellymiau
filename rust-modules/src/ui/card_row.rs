@@ -38,8 +38,7 @@ pub(crate) struct RowStyle {
     /// **How much of the panel's RIGHT edge is spoken for by something that is not this row** —
     /// zero everywhere but the Library grid, whose A–Z rail stands in that band.
     ///
-    /// It exists because a focused tile's label is deliberately WIDER than its tile
-    /// ([`under_budget`] reserves two tiles and two gaps so a long title has somewhere to go) and
+    /// It exists because a focused tile's label was once deliberately WIDER than its tile and
     /// was clamped against the PANEL. On every screen but one those two edges are the same line, so
     /// the shared rule quietly assumed it — and on the Library the last column's caption ran
     /// straight through the rail's letters and out to the panel edge. Photographed on the
@@ -48,7 +47,44 @@ pub(crate) struct RowStyle {
     /// A reserve from the physical edge, intersected with the shared safe area;
     /// [`RowStyle::with_right_reserve`] is how a screen declares one.
     pub right_reserve: f32,
+    /// **The row's own viewport width, for a row that does not span the two margins.**
+    ///
+    /// `0.0` — the default, and every row but Buscar's results — means "the panel less both
+    /// margins", which is what [`RowStyle::HOME`] has always meant and what keeps Home and the
+    /// Library exactly as they were. Buscar's results column starts to the RIGHT of a 600px aside,
+    /// so its viewport has a left edge and a width the symmetric rule cannot express: without this,
+    /// `margin_x` alone gives a centred row that would start at x 364 instead of x 656.
+    ///
+    /// It is the VIEWPORT only. A tile's x still comes from `margin_x` ([`tile_rect`]), so a style
+    /// declaring this must set both.
+    pub viewport_w: f32,
+    /// **The resume bar this row draws, when it has one of its own.** `None` keeps the shared rule
+    /// — 5px against a 375px poster, in [`theme::RESUME_FILL`] — which is what the Library's grid
+    /// and the detail page's episode strip draw. The Litefin reference states the bar itself on the
+    /// home deck (8px, in the accent), so the two facts ride the style rather than a call site.
+    pub bar: Option<BarSpec>,
 }
+
+/// One row's resume bar: its height in px and the ink it is filled with. See [`RowStyle::bar`].
+#[derive(Clone, Copy)]
+pub(crate) struct BarSpec {
+    pub h: f32,
+    pub ink: [f32; 4],
+    /// **Does the unfilled remainder draw a track?** The shared bar does (so the whole band reads
+    /// as one object on a poster), and the reference's home deck does NOT: there the bar is only
+    /// the part you have watched, laid on the card's own bottom edge.
+    pub track: bool,
+}
+/// **A row's viewport in px** — its own declared width when it has one, else the panel less both
+/// margins ([`RowStyle::viewport_w`]). The ONE place that question is answered.
+pub(crate) const fn viewport_w(sty: &RowStyle) -> f32 {
+    if sty.viewport_w > 0.0 {
+        sty.viewport_w
+    } else {
+        SCR_W - 2.0 * sty.margin_x
+    }
+}
+
 impl RowStyle {
     /// This style with `r` px of the panel's right edge reserved — see [`RowStyle::right_reserve`].
     /// A `const fn` so a screen can name the result once, beside the constant it derives it from,
@@ -73,11 +109,53 @@ impl RowStyle {
         gap: crate::ui::consts::GAP,
         margin_x: MARGIN_X,
         radius: theme::CARD_RING_RAD,
-        focus_scale: 1.09,
+        focus_scale: theme::CARD_FOCUS_SCALE,
         k_scale: K_SCALE,
         k_scroll: K_SCROLL,
         circular: false,
         right_reserve: 0.0,
+        viewport_w: 0.0,
+        bar: None,
+    };
+    /// **"Añadido recientemente" — the reference's 240x360 poster.** Radius 14 and `gap: 32px` are
+    /// the comp's own numbers, and the shelf's label carries the title (24/600) and the year
+    /// (22, 70% white) exactly as `focused_caption` already words it.
+    ///
+    /// A style of its own rather than a retune of [`HOME`]: the Library's grid is still the older
+    /// 300x450 poster and its own phase owns that change, so one screen moving must not resize the
+    /// other's lattice.
+    pub(crate) const HOME_POSTER: RowStyle = RowStyle {
+        w: 240.0,
+        h: 360.0,
+        gap: 32.0,
+        margin_x: crate::ui::consts::MARGIN_ART_X,
+        radius: 14.0,
+        focus_scale: theme::CARD_FOCUS_SCALE,
+        k_scale: K_SCALE,
+        k_scroll: K_SCROLL,
+        circular: false,
+        right_reserve: 0.0,
+        viewport_w: 0.0,
+        bar: None,
+    };
+    /// **"Continuar viendo" — the reference's 400x225 landscape card, with its own progress bar.**
+    /// Radius 14 and `gap: 36px` are the comp's; the bar is the comp's too: 8px, filled with the
+    /// ACCENT, sitting on the card's bottom edge. The Library's amber bar is the watched-STATE
+    /// vocabulary, and this row's bar states the same fact, so it wears the same ink
+    /// ([`theme::RESUME_FILL`], #629). Only its height and its missing track are the deck's own.
+    pub(crate) const HOME_CONTINUE: RowStyle = RowStyle {
+        w: 400.0,
+        h: 225.0,
+        gap: 36.0,
+        margin_x: crate::ui::consts::MARGIN_ART_X,
+        radius: 14.0,
+        focus_scale: theme::CARD_FOCUS_SCALE,
+        k_scale: K_SCALE,
+        k_scroll: K_SCROLL,
+        circular: false,
+        right_reserve: 0.0,
+        viewport_w: 0.0,
+        bar: Some(BarSpec { h: 8.0, ink: theme::RESUME_FILL, track: false }),
     };
     /// **A shelf of EPISODES: landscape stills.** Same motion as HOME — the spring magnification,
     /// the scroll, the glow ring and the heading lift are all one vocabulary — and a different
@@ -99,32 +177,37 @@ impl RowStyle {
         gap: 28.0,
         margin_x: MARGIN_X,
         radius: theme::CARD_RING_RAD,
-        focus_scale: 1.09,
+        focus_scale: theme::CARD_FOCUS_SCALE,
         k_scale: K_SCALE,
         k_scroll: K_SCROLL,
         circular: false,
         right_reserve: 0.0,
+        viewport_w: 0.0,
+        bar: None,
     };
-    /// Detail "Cast & Crew": circular headshots, the tight strip ring. Same motion as HOME (spring
-    /// magnification + scroll), so cast animates like the poster shelves.
+    /// Detail "Cast & Crew": PORTRAIT headshots with rounded corners (the owner's #500 pass, away
+    /// from circles to the Jellyfin shape — a 2:3 rectangle, name and role under it). Same motion
+    /// as HOME (spring magnification + scroll), so cast animates like the poster shelves.
     ///
     /// **1.13, not the original 1.06** — reported as too weak to read as a focus change at all
-    /// (owner punch list). At `w`/`gap` = 190/40 (slot 230) a popped circle's diameter is
+    /// (owner punch list). At `w`/`gap` = 190/40 (slot 230) a popped card's width is
     /// `190 × 1.13` = 214.7px, still 15.3px short of the neighbouring slot's centre-to-centre pitch
     /// with air on both sides — raise this further only after re-checking that headroom (`slot −
     /// w × focus_scale` must stay positive). `detail::cast_label` derives its focused-label drop
     /// from this same field, so the two can never drift apart.
     pub(crate) const CAST: RowStyle = RowStyle {
         w: 190.0, // = detail CAST_D
-        h: 190.0,
+        h: 285.0, // 2:3 portrait, the reference's cast-card aspect
         gap: 40.0, // w+gap = 230 = detail CAST_SLOT (per-member pitch)
         margin_x: MARGIN_X,
-        radius: 95.0, // = w/2 (circle); draw_* recomputes per-rect anyway when `circular`
-        focus_scale: 1.13,
+        radius: 14.0, // rounded corners (HOME_POSTER's), not a circle
+        focus_scale: theme::CARD_FOCUS_SCALE,
         k_scale: K_SCALE,
         k_scroll: K_SCROLL,
-        circular: true,
+        circular: false,
         right_reserve: 0.0,
+        viewport_w: 0.0,
+        bar: None,
     };
     /// "Who's watching" profile pictures: big circular avatars with a clear pop. Centered by the
     /// caller (a short roster), so the scroll spring stays put unless the row overflows.
@@ -145,6 +228,8 @@ impl RowStyle {
         k_scroll: K_SCROLL,
         circular: true,
         right_reserve: 0.0,
+        viewport_w: 0.0,
+        bar: None,
     };
     /// ring focus scalar denominator — `(s-1)/ring_denom` maps scale∈[1, focus_scale] to [0, 1].
     #[inline]
@@ -260,7 +345,7 @@ impl CardRow {
     /// The scroll offset [`scroll_into_view`] wants for `focused` — what `update` steers the
     /// spring to and `settle_lag` measures the live offset against.
     fn scroll_target(&self, focused: usize, n: usize, sty: &RowStyle) -> f32 {
-        let vw = SCR_W - 2.0 * sty.margin_x;
+        let vw = viewport_w(sty);
         scroll_into_view(self.scroll_x.pos, focused, n, sty.w, sty.gap, vw)
     }
     /// Cell `i`'s live focus-pop scale. Cells inside the spring array own a spring each; every cell
@@ -291,7 +376,7 @@ impl CardRow {
     /// Restore a saved viewport without animating from the constructor's origin. Clamp against
     /// current content because the row may have shrunk while its screen was covered or evicted.
     pub(crate) fn restore_scroll(&mut self, scroll: f32, n: usize, sty: &RowStyle) {
-        let viewport = SCR_W - 2.0 * sty.margin_x;
+        let viewport = viewport_w(sty);
         let max = (n as f32 * (sty.w + sty.gap) - sty.gap - viewport).max(0.0);
         self.scroll_x.jump(scroll.clamp(0.0, max));
     }
@@ -634,6 +719,20 @@ pub(crate) fn paint_visible(p: Painter, rect: Rect, scale: f32, labelled: bool) 
 /// The card's NAME is [`draw_tile_caption`], deliberately a second call rather than a parameter: the
 /// hero's poster and an episode's still are drawn through this same function and are not cards of a
 /// row, so the artwork and the row's caption are two decisions a surface makes separately.
+/// **A focused card's outline, the reference's `.fc` rule** (`outline: 4px solid var(--acc);
+/// outline-offset: 4px`): the ring's INNER edge sits one offset outside the card, so the stroke
+/// is centred half a width further out again. One function, so the shelves, the grids, the cast
+/// row and the person page cannot draw three different rings.
+pub(crate) fn focus_outline(p: Painter, rect: Rect, rad: f32) {
+    let out = theme::CARD_FOCUS_OFFSET + theme::CARD_FOCUS_W * 0.5;
+    p.rring(
+        rect.inset(-out),
+        rad + out,
+        theme::CARD_FOCUS_W,
+        theme::card_focus_ring(),
+    );
+}
+
 pub(crate) fn draw_tile(
     p: Painter,
     art: Art,
@@ -651,7 +750,7 @@ pub(crate) fn draw_tile(
     // tile's size (a fan's live name) must not re-layout on every frame of a pop.
     card(p, rect.scaled(1.0 / s), art, rad, true, s, f);
     if let Some(frac) = resume {
-        resume_bar(p, rect, frac, rad);
+        resume_bar(p, rect, frac, rad, sty.bar);
     }
 }
 
@@ -696,16 +795,31 @@ pub(crate) fn label_top(rect: Rect, s: f32) -> f32 {
 /// same width for every column of a row, the last one included.
 #[inline]
 pub(crate) fn resting_block(rect: Rect, sty: &RowStyle) -> (f32, f32) {
-    (rect.cx() - sty.w * 0.5, sty.w)
+    // The card's leading edge, floored at [`label_floor`] for the same reason [`place_label`] is:
+    // a card on the art margin does not drag its text into the overscan band with it.
+    ((rect.cx() - sty.w * 0.5).max(label_floor(sty)), sty.w)
+}
+
+/// **Where a label block may start.** `EDGE_PAD` is the panel's own air; a row whose CARDS sit on
+/// the reference's 72px frame ([`crate::ui::consts::MARGIN_ART_X`], so that a card shares a left
+/// edge with the bar's wordmark) raises that floor to the safe line
+/// ([`crate::ui::consts::MARGIN_X`], the 5% a panel may crop, LG App Self Checklist item 2). For
+/// every row already on the content margin this is the identity, which is why the Library's own
+/// label contract is untouched by the reference's page padding.
+fn label_floor(sty: &RowStyle) -> f32 {
+    if sty.margin_x < crate::ui::consts::MARGIN_X {
+        crate::ui::consts::MARGIN_X
+    } else {
+        EDGE_PAD
+    }
 }
 
 /// Which ink a label block is drawn in. Two values because there are two jobs: naming the card the
 /// remote is on, and identifying every other card in the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LabelInk {
-    /// The card that holds focus: `TEXT_PRIMARY` (and `TEXT_SECONDARY` for the caption), the wide
-    /// [`under_budget`] block that may bleed into its neighbours, and the marquee for a run that
-    /// still does not fit.
+    /// The card that holds focus: `TEXT_PRIMARY` (and `TEXT_SECONDARY` for the caption), the card-wide
+    /// [`under_budget`] block, and the marquee for a run that does not fit it.
     Focus,
     /// Any other card of the same row: the same block at the same height, bounded by its own card,
     /// in `TEXT_SECONDARY` over `TEXT_TERTIARY` - the existing dimming step, no new colour - and
@@ -770,18 +884,22 @@ impl TileLabel {
         self.settle_lag = lag;
         self
     }
-    /// Title only — the plain poster shelf.
+    /// Title only — the plain poster shelf. *Etiquetas de tarjeta: Ocultas* (2) leaves no title.
     pub(crate) fn title(t: &str) -> Self {
         TileLabel {
-            title: std::ffi::CString::new(t).ok(),
+            title: (crate::route::card_labels() != 2)
+                .then(|| std::ffi::CString::new(t).ok())
+                .flatten(),
             ..Default::default()
         }
     }
-    /// Title + a caption line; an empty caption is simply absent (never a blank row).
+    /// Title + a caption line; an empty caption is simply absent (never a blank row). *Solo título*
+    /// (1) and *Ocultas* (2) drop the caption, and `height` drops its room with it.
     pub(crate) fn titled(t: &str, caption: &str) -> Self {
         TileLabel {
-            caption: std::ffi::CString::new(caption)
-                .ok()
+            caption: (crate::route::card_labels() == 0)
+                .then(|| std::ffi::CString::new(caption).ok())
+                .flatten()
                 .filter(|_| !caption.is_empty()),
             ..Self::title(t)
         }
@@ -799,6 +917,9 @@ impl TileLabel {
     /// budget marquees in place rather than growing the block, so this no longer varies with the
     /// row style at all.
     pub(crate) fn height(caption: bool) -> f32 {
+        if crate::route::card_labels() == 2 {
+            return 0.0;
+        }
         UNDER_DROP
             + UNDER_LINE_H
             + if caption {
@@ -844,8 +965,11 @@ pub(crate) fn draw_focused(
     // `card` takes the RESTING rect and the scale, not the popped rect: whatever it sets from the
     // tile's size (a fan's live name) must not re-layout on every frame of a pop.
     card(p, rect.scaled(1.0 / s), art, rad, true, s, f);
+    // **The mockup's `.fc` focus outline**: 4px in the accent, 4px outside the card's own edge,
+    // ramped in with the pop so it arrives with the tile rather than blinking on.
+    focus_outline(p.alpha(f), rect, rad);
     if let Some(frac) = resume {
-        resume_bar(p, rect, frac, rad);
+        resume_bar(p, rect, frac, rad, sty.bar);
     }
     // The label block anchors to the UNSCALED card bottom (rect is scaled about its center, so
     // base bottom = cy + (h/s)/2). In the mock the label is normal-flow BELOW the transformed
@@ -964,11 +1088,16 @@ pub(crate) fn strip<'a>(
 /// season names its show, and anything else is its title over its [`focused_caption`]. The
 /// Library grid and the Collection page share it, so one item reads the same on both.
 pub(crate) fn poster_label(item: &crate::catalog::CatalogMovie) -> TileLabel {
+    if crate::route::card_labels() == 2 {
+        return TileLabel::default();
+    }
     if item.kind == 2 && !item.show_title.is_empty() {
         return TileLabel::titled(&item.title, &item.show_title);
     }
     let mut label = TileLabel::title(&item.title);
-    label.caption = focused_caption(item, false);
+    if crate::route::card_labels() == 0 {
+        label.caption = focused_caption(item, false);
+    }
     label
 }
 
@@ -1047,24 +1176,19 @@ const UNDER_CAPTION_H: f32 = 28.0;
 /// Home's and Library's row spacing.
 pub(crate) const UNDER_LABEL_H: f32 = UNDER_DROP + UNDER_LINE_H + UNDER_LINE_GAP + UNDER_CAPTION_H;
 
-/// **What an UNFOCUSED shelf reserves where the focused one reserves [`UNDER_LABEL_H`]** — the
-/// collapsed half of the band, and the reason it is a subtraction rather than a taste number.
+/// **What an UNFOCUSED shelf reserves for its label block.**
 ///
-/// A shelf's label block only exists while that shelf holds focus. Reserving all 92px of it on
-/// every shelf all the time — which is what `consts::ROW_PITCH` did until 2026-09-05 — spends most
-/// of a 1080 panel's vertical budget on emptiness: on a three-shelf screen it is 184px of nothing,
-/// two thirds of a poster. The owner reported it as "the gap from the previous shelf feels a bit
-/// too large".
+/// It used to be the collapsed half of a band that OPENED on focus (a shelf only named its cards
+/// while the cursor was on it, with the band's 92px spent only then). The reference names EVERY
+/// card, always, and the owner asked for that on 2026-12-07: a row of anonymous posters with one
+/// caption under the cursor reads as a grid whose labels follow the pointer rather than as a wall
+/// of titled films.
 ///
-/// So the band OPENS on focus and closes again behind it ([`CardRow::under_band`]), and what stays
-/// behind is the only thing an unfocused shelf actually owes its neighbour: the air between a
-/// poster's bottom edge and the next section's heading. That distance is a REGION gap in the design
-/// system's own vocabulary — one titled block of content to the next — so it is `space::LG`, and
-/// this constant is whatever is left of it once `consts::UNDER_LABEL_AIR` (already inside the pitch,
-/// below the block) is taken out. Authoring the 18 directly would be a number nobody could check;
-/// authoring the rung makes the claim falsifiable, and the test beside it does.
-pub(crate) const LABEL_BAND_COLLAPSED: f32 =
-    crate::ui::theme::space::LG - crate::ui::consts::UNDER_LABEL_AIR;
+/// So the band no longer travels: the collapsed reservation IS the whole block, [`BAND_OPEN`] is
+/// zero, and [`band_reveal`] answers 1 at every expansion. The travel machinery is kept because it
+/// still *expresses* the rule in one place (`under_band`/`band_reveal`/`settled_top` all read this
+/// constant), not because any screen is meant to use less than the full band again.
+pub(crate) const LABEL_BAND_COLLAPSED: f32 = UNDER_LABEL_H;
 
 /// The label band a shelf reserves at expansion `e` (0 collapsed → 1 focused) — **the ONE
 /// expression every screen's row pitch is built from**, so Home, the Library, Search and the person
@@ -1096,6 +1220,9 @@ pub(crate) fn under_band(e: f32) -> f32 {
 /// title fading up. On the way out it is the reverse and it is FAST — the block is gone inside the
 /// first third of the collapse, well before the shelf below arrives where it was.
 pub(crate) fn band_reveal(e: f32) -> f32 {
+    // The band never travels any more (see [`LABEL_BAND_COLLAPSED`]): every row has the room, so
+    // every caption is drawn, and `e` only names which row the cursor is on.
+    let _ = e;
     let room = crate::ui::consts::UNDER_LABEL_AIR + under_band(e);
     let holds = UNDER_LABEL_H; // the room at which the block is fully clear of the next heading
     let settled = crate::ui::consts::UNDER_LABEL_AIR + UNDER_LABEL_H;
@@ -1132,7 +1259,7 @@ pub(crate) fn settled_top(r: usize, focus: Option<usize>, pitch_fixed: f32) -> f
 
 // ---- The focused single-line title's marquee (item 10) ---------------------------------------
 //
-// Widening the budget ([`under_budget`]) is enough for most real titles; a handful still overflow
+// The block is as wide as its card ([`under_budget`]) and a long title overflows
 // it ("Everything Everywhere All at Once" under a 250px card at LABEL-bold), and eliding those to
 // "Everything Ev…" is exactly the defect item 10 reports. So the single-line title falls through
 // to a looping marquee whenever it still does not fit: a beat of rest so the couch can start
@@ -1325,13 +1452,21 @@ const EDGE_PAD: f32 = 16.0;
 /// so a focus pop never moves the block or re-keys the width-keyed wrap/elide caches.
 pub(crate) fn place_label(p: Painter, rect: Rect, sty: &RowStyle, w: f32, lag: f32) -> LabelPlace {
     let settled_dx = p.dx() + lag;
-    let lo = EDGE_PAD - settled_dx;
+    let lo = label_floor(sty) - settled_dx;
     let hi = SCR_W - sty.right_reserve - EDGE_PAD - settled_dx;
     let x = rect.cx() - w * 0.5;
     if x >= lo && x + w <= hi {
         return LabelPlace { x, w, centred: true };
     }
+    // …and the left-aligned branch is the one that CAN reach the panel's edge, so a card on the
+    // ART margin carries the safe floor here too. A card on the content margin keeps its own
+    // leading edge exactly (the Library's contract, and its own tests grade it there).
     let lead = rect.cx() - sty.w * 0.5;
+    let lead = if sty.margin_x < crate::ui::consts::MARGIN_X {
+        lead.max(crate::ui::consts::MARGIN_X - settled_dx)
+    } else {
+        lead
+    };
     // Whole pixels: the room left before the panel edge is what the runs are elided to, and a
     // gliding shelf must not re-key the elide cache with every sub-pixel of travel.
     LabelPlace { x: lead, w: (hi - lead).min(w).max(0.0).floor(), centred: false }
@@ -1422,14 +1557,10 @@ fn title_w(text: *const c_char, measure: &dyn crate::ui::machine::Measure) -> f3
     }
 }
 
-/// The under-tile text budget: the tile, a gap either side, PLUS half of each neighbouring tile's
-/// width (item 10) — a focused label may bleed into the gap and up to the midpoint of the next
-/// tile without visually colliding with it, which is what makes a long real title ("Wallace &
-/// Gromit: The Curse of the Were-Rabbit") legible instead of "Wallace & Gr…". Two neighbours
-/// contributing half their width each is one extra tile-width overall, hence `+ sty.w` once more
-/// on top of the plain tile-plus-gaps budget. [`place_label`] only ever narrows it where the panel
-/// ends — widening the budget never lets a block run off the panel, it only lets it reach further
-/// into open space before [`title_marquee`] takes over for whatever still does not fit.
+/// The under-tile text budget: **the card's own width, focused or not** (#620). It used to reach a
+/// gap and half a neighbour either side, from the days when only the focused card wore a label.
+/// Every card wears one now, so a long focused title was drawn straight over its neighbours' and
+/// neither could be read. What does not fit is [`title_marquee`]'s job.
 ///
 /// **Unscaled is load-bearing, not tidiness.** `rect` is the focus-popped tile, so a budget taken
 /// from it sweeps ~310→332px across a pop — which re-keys `TextView`'s and `elide`'s width-keyed
@@ -1438,7 +1569,7 @@ fn title_w(text: *const c_char, measure: &dyn crate::ui::machine::Measure) -> f3
 /// breaks mid-pop. The block's y anchor is already unscaled two lines up, for the same reason.
 #[inline]
 fn under_budget(sty: &RowStyle) -> f32 {
-    2.0 * sty.w + 2.0 * sty.gap
+    sty.w
 }
 
 /// **Where a focused tile's label block actually lands on the panel** — its left edge and its
@@ -1455,9 +1586,8 @@ pub(crate) fn label_band(p: Painter, rect: Rect, sty: &RowStyle) -> (f32, f32) {
 /// card together, or starting together at the card's leading edge.
 ///
 /// **One implementation, two inks** ([`LabelInk`]). What differs is the block's WINDOW and the ink:
-/// the focused card may reach into the gaps either side ([`under_budget`]) and marquee a run that
-/// still overflows; every other card of the row is bounded by [`RowStyle::w`] and elided into it, so
-/// five of them can stand side by side. The two lines' OFFSETS do not differ at all, which is what
+/// both are bounded by the card ([`under_budget`]), so five of them can stand side by side; the
+/// focused one marquees a run that overflows and every other is elided. The two lines' OFFSETS do not differ at all, which is what
 /// keeps a row's captions on one baseline whether or not the card is focused.
 fn draw_label_block(
     p: Painter,
@@ -1532,16 +1662,35 @@ fn draw_label_block(
 /// the detail page's episode filmstrip now make the identical call, and its doc carries the two
 /// pixel-level rules (snapped band, disjoint track/fill) that a hand-rolled copy here kept getting
 /// subtly wrong. Only the HEIGHT is local, because it is poster-relative.
-pub(crate) fn resume_bar(p: Painter, r: Rect, frac: f32, rad: f32) {
+pub(crate) fn resume_bar(p: Painter, r: Rect, frac: f32, rad: f32, spec: Option<BarSpec>) {
     // 5px on a resting poster (and it rides the focus pop): the band's bottom ~1.5px are the card
     // edge's own SDF AA ramp, so a 4px band reads ~2.5px — 5px leaves the mock's ~4px of solid color.
-    let bh = (r.h * 5.0 / 375.0).max(4.0);
-    crate::ui::widgets::progress_bar(p, r, rad, bh, frac);
+    let (bh, ink, track) = match spec {
+        Some(spec) => (spec.h, spec.ink, spec.track),
+        None => ((r.h * 5.0 / 375.0).max(4.0), theme::RESUME_FILL, true),
+    };
+    crate::ui::widgets::progress_bar(p, r, rad, bh, frac, ink, track);
 }
 
 // ---------------------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    /// **A row without a declared viewport keeps the symmetric one**, so Home and the Library are
+    /// untouched by the field's arrival; a row WITH one uses exactly its width, which is the only
+    /// way Buscar's results column can start right of its aside. Both halves matter: the default
+    /// alone would pass with a broken declared path, and the declared path alone passes with a
+    /// broken default.
+    #[test]
+    fn a_row_uses_its_own_viewport_only_when_it_declares_one() {
+        let symmetric = super::RowStyle::HOME;
+        assert_eq!(super::viewport_w(&symmetric), super::SCR_W - 2.0 * symmetric.margin_x);
+        let owned = super::RowStyle { margin_x: 656.0, viewport_w: 1192.0, ..super::RowStyle::HOME };
+        assert_eq!(super::viewport_w(&owned), 1192.0);
+        // A stray NEGATIVE is a lie, not a viewport: it falls back to the symmetric rule.
+        let broken = super::RowStyle { viewport_w: -1.0, ..super::RowStyle::HOME };
+        assert_eq!(super::viewport_w(&broken), super::SCR_W - 2.0 * broken.margin_x);
+    }
+
     /// A collection's caption is its size — "1 item", "3 items" — never a year it does not have.
     #[test]
     fn a_collection_caption_counts_its_items() {
@@ -1616,7 +1765,7 @@ mod tests {
                 let sty = RowStyle::HOME.with_right_reserve(reserve);
                 for screen_x in [-120.0, MARGIN_X, 700.0, SCR_W - MARGIN_X - CARD_W, SCR_W - CARD_W] {
                     let rect = Rect::new(screen_x - dx, 300.0, sty.w, sty.h);
-                    for w in [120.0, 280.0, under_budget(&sty)] {
+                    for w in [120.0, under_budget(&sty), 2.0 * sty.w + 2.0 * sty.gap] {
                         let at = place_label(p, rect, &sty, w, 0.0);
                         if at.centred {
                             assert_eq!(at.x + at.w * 0.5, rect.cx(), "a centred block shares the card's centre");
@@ -1640,7 +1789,7 @@ mod tests {
     fn title_and_caption_share_the_leading_edge_when_constrained() {
         let sty = RowStyle::HOME;
         let rect = Rect::new(SCR_W - MARGIN_X - sty.w, 300.0, sty.w, sty.h);
-        let at = place_label(Painter::root(), rect, &sty, under_budget(&sty), 0.0);
+        let at = place_label(Painter::root(), rect, &sty, 2.0 * sty.w, 0.0);
         assert!(!at.centred);
         assert_eq!(at.run_x(60.0), rect.x);
         assert_eq!(at.run_x(at.w), rect.x);
@@ -1662,8 +1811,19 @@ mod tests {
             let rect = Rect::new(screen_x - dx, 300.0, sty.w, sty.h);
             let (x, width) = label_band(p, rect, &sty);
             assert_eq!(x, rect.x, "the label leads from its card, not from the safe area");
-            assert!(width > sty.w, "the label keeps the usable room beyond the card");
+            assert_eq!(width, sty.w, "and is exactly as wide as its card");
             assert!(x + dx + width <= SCR_W, "the label still ends on the panel");
+        }
+    }
+
+    /// #620: every card of a row wears a label, so two neighbours' blocks may never meet, however
+    /// long the focused title is.
+    #[test]
+    fn a_focused_label_never_reaches_its_neighbours() {
+        for sty in [RowStyle::HOME, RowStyle::EPISODE] {
+            let at = |i: f32| Rect::new(MARGIN_X + i * (sty.w + sty.gap), 300.0, sty.w, sty.h);
+            let (x, w) = label_band(Painter::root(), at(1.0), &sty);
+            assert!(x >= at(0.0).x + at(0.0).w && x + w <= at(2.0).x, "{x}+{w} meets a neighbour");
         }
     }
 
@@ -1677,26 +1837,26 @@ mod tests {
 
     const DT: f32 = 1.0 / 60.0;
 
+    /// **A shelf's caption no longer depends on the cursor, so its band holds still.** This used to
+    /// certify that the opening band deferred poster work with a fast displacement; with the block
+    /// always reserved there is no displacement and the cards never move for a focus move.
     #[test]
-    fn a_label_band_reveal_defers_art_and_then_settles() {
+    fn a_shelfs_label_band_holds_still_and_never_moves_its_cards() {
         use crate::ui::card_motion::{History, Identity, Verdict};
         let mut row = CardRow::new();
         let mut history = History::default();
-        let mut saw_fast = false;
         let mut last = Verdict::Unknown;
         for frame in 0..600 {
             let before = row.under_band();
             row.update(3, Some(0), &RowStyle::HOME, DT);
             assert_eq!(row.scroll_x(), 0.0);
+            assert_eq!(row.under_band(), before, "the band is a constant, not a spring");
             history.begin();
             last = history.observe(Identity { owner: 1, asset: 1 },
                 Rect::new(0.0, ROW_PITCH_FIXED + row.under_band(), 250.0, 375.0), frame * 16);
-            if frame > 0 && (row.under_band() - before).abs() / DT > 120.0 {
-                assert_eq!(last, Verdict::Moving, "band-only displacement must defer poster work");
-                saw_fast = true;
-            }
         }
-        assert!(saw_fast, "the fixture must exercise a fast band reveal");
+        assert_eq!(row.under_band(), UNDER_LABEL_H);
+        assert_eq!(row.band_reveal(), 1.0, "and the caption is drawn from the first frame");
         assert_eq!(last, Verdict::Settled);
     }
 
@@ -2111,29 +2271,25 @@ mod tests {
     /// a poster's bottom edge and the next section's heading, which is the claim
     /// [`LABEL_BAND_COLLAPSED`] makes and the only reason it is a subtraction.
     #[test]
-    fn a_collapsed_shelf_still_leaves_the_region_gap_before_the_next_heading() {
-        assert_eq!(under_band(1.0), UNDER_LABEL_H);
-        assert_eq!(under_band(0.0), LABEL_BAND_COLLAPSED);
-        // clamped, so a spring's overshoot (there is none here — it is critically damped — or a
-        // caller's stray value) can never make a shelf taller than its focused self
-        assert_eq!(under_band(1.4), UNDER_LABEL_H);
-        assert_eq!(under_band(-0.2), LABEL_BAND_COLLAPSED);
+    fn every_shelf_reserves_its_whole_label_block_before_the_next_heading() {
+        // **The band no longer travels** (see [`LABEL_BAND_COLLAPSED`]): an unfocused shelf
+        // reserves exactly what the focused one does, which is what makes every card named.
+        for e in [0.0, 0.5, 1.0, 1.4, -0.2] {
+            assert_eq!(under_band(e), UNDER_LABEL_H, "band at expansion {e}");
+            assert_eq!(band_reveal(e), 1.0, "reveal at expansion {e}");
+        }
 
-        // a collapsed shelf: card bottom → the next section's heading cap top
+        // card bottom → the next section's heading cap top is the block PLUS its trailing air
         use crate::ui::consts::{CARD_DY, CARD_H, TITLE_DY, UNDER_LABEL_AIR};
         let pitch = ROW_PITCH_FIXED + under_band(0.0);
         let card_bottom = CARD_DY + CARD_H;
         let next_heading = pitch - TITLE_DY;
         assert_eq!(
             next_heading - card_bottom,
-            crate::ui::theme::space::LG,
-            "an unfocused shelf owes its neighbour one region gap and nothing more"
+            UNDER_LABEL_H + UNDER_LABEL_AIR,
+            "the room between a shelf and the next heading is the label block and its air"
         );
-        // …and that gap is exactly what the block's own trailing air grew into
-        assert_eq!(
-            LABEL_BAND_COLLAPSED + UNDER_LABEL_AIR,
-            crate::ui::theme::space::LG
-        );
+        assert_eq!(BAND_OPEN, 0.0, "a shelf grows no taller for holding focus");
     }
 
     /// The document is 74px shorter per unfocused shelf, and [`settled_top`] is the closed form of

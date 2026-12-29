@@ -410,3 +410,177 @@ fn an_hls_redirect_off_the_server_origin_is_refused_before_it_is_dialled() {
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(cdn.requests().is_empty(), "nothing may reach another origin");
 }
+
+/// #552 (upstream #1688): **the HLS source over TLS is confined to the playback origin.** The
+/// plaintext half already refuses a hop off the origin (`stream::redirect`'s `same_origin_only`),
+/// but the TLS half hands the chain to libcurl's `CURLOPT_FOLLOWLOCATION`, which follows a
+/// `Location` to ANY host and re-sends the URL — access token in the query — to it.
+///
+/// Graded over plaintext with two loopback servers, because confinement is origin arithmetic and
+/// has nothing to do with TLS: the refusal must happen while the 3xx block is being read, so the
+/// other origin records NO request at all.
+#[test]
+fn a_confined_curl_source_refuses_a_cross_origin_redirect() {
+    let Some(_gate) = test_support::curl_gate() else {
+        // No libcurl on this host. `curlio`'s own suite grades the pure decision unconditionally.
+        return;
+    };
+    let cdn = Scripted::start(|_head, _port| ok_body("LEAKED"));
+    let cdn_port = cdn.port;
+    let catalog = Scripted::start(move |head, _port| {
+        if request_line(head).starts_with("GET /master.m3u8") {
+            redirect(302, &format!("http://127.0.0.1:{cdn_port}/hand-off.m3u8"))
+        } else {
+            not_found()
+        }
+    });
+    let origin = crate::origin::Origin::http("127.0.0.1", catalog.port as i32);
+    let url = format!(
+        "http://127.0.0.1:{}/master.m3u8?api_key=tok",
+        catalog.port
+    );
+    let reservation = crate::curlio::CurlSource::reserve_open().expect("reservation");
+    let opened = crate::curlio::CurlSource::open_reserved_on_origin(
+        &url,
+        &origin,
+        reservation,
+        None,
+        &mut crate::checkpoint::NoCheckpoint,
+    );
+    assert!(
+        matches!(opened, Err(crate::curlio::OpenErr::Status(302))),
+        "the cross-origin hop is refused as the redirect it is: {:?}",
+        opened.map(|_| "opened")
+    );
+    assert!(
+        cdn.requests().is_empty(),
+        "the token must never be dialled at another origin, and the hop was refused before it was"
+    );
+    assert_eq!(
+        catalog.requests().len(),
+        1,
+        "exactly the one request that was asked for"
+    );
+}
+
+/// The same source still follows a redirect that stays ON the permitted origin: confinement is
+/// not "no redirects", which would break a server that normalises its own playlist paths.
+#[test]
+fn a_confined_curl_source_follows_a_same_origin_redirect() {
+    let Some(_gate) = test_support::curl_gate() else {
+        return;
+    };
+    let catalog = Scripted::start(|head, port| {
+        if request_line(head).starts_with("GET /master.m3u8") {
+            redirect(302, &format!("http://127.0.0.1:{port}/v2/master.m3u8"))
+        } else if request_line(head).starts_with("GET /v2/master.m3u8") {
+            ok_body("#EXTM3U")
+        } else {
+            not_found()
+        }
+    });
+    let origin = crate::origin::Origin::http("127.0.0.1", catalog.port as i32);
+    let url = format!("http://127.0.0.1:{}/master.m3u8?api_key=tok", catalog.port);
+    let reservation = crate::curlio::CurlSource::reserve_open().expect("reservation");
+    let opened = crate::curlio::CurlSource::open_reserved_on_origin(
+        &url,
+        &origin,
+        reservation,
+        None,
+        &mut crate::checkpoint::NoCheckpoint,
+    );
+    let src = opened.expect("a same-origin hop is followed");
+    assert_eq!(src.status(), 200, "the open landed on the final response");
+    let heads = catalog.heads();
+    assert_eq!(heads.len(), 2, "both hops were dialled: {heads:?}");
+    assert!(
+        request_line(&heads[1]).starts_with("GET /v2/master.m3u8 "),
+        "on the hop the server spelled: {:?}",
+        request_line(&heads[1])
+    );
+    // Unlike the plaintext half (`stream::redirect` re-appends the token pair on a same-origin
+    // hop), libcurl sends exactly the `Location` it was given. A server that redirects a token
+    // out of the query is therefore answered without it. That is this path's existing behaviour
+    // and is the safe direction; it is asserted here so a change to it is deliberate.
+    assert!(
+        !request_line(&heads[1]).contains("api_key"),
+        "libcurl does not re-append the token the Location dropped"
+    );
+}
+
+/// A confined source may not even be ASKED for another origin, on the first open or on the reopen
+/// a playlist's segments go through.
+#[test]
+fn a_confined_curl_source_refuses_another_origin_outright() {
+    let Some(_gate) = test_support::curl_gate() else {
+        return;
+    };
+    let other = Scripted::start(|_head, _port| ok_body("LEAKED"));
+    let origin = crate::origin::Origin::http("127.0.0.1", other.port.wrapping_add(1) as i32);
+    let reservation = crate::curlio::CurlSource::reserve_open().expect("reservation");
+    let opened = crate::curlio::CurlSource::open_reserved_on_origin(
+        &format!("http://127.0.0.1:{}/seg.ts?api_key=tok", other.port),
+        &origin,
+        reservation,
+        None,
+        &mut crate::checkpoint::NoCheckpoint,
+    );
+    assert!(
+        matches!(opened, Err(crate::curlio::OpenErr::Local)),
+        "refused locally, without dialling: {:?}",
+        opened.map(|_| "opened")
+    );
+    assert!(other.requests().is_empty(), "nothing was dialled");
+}
+
+/// Fetch and parse a VOD media playlist of `segments` six-second segments, each carrying a query
+/// as long as Jellyfin's, through the real plaintext open.
+fn fetch_long_playlist(segments: usize) -> (usize, Result<usize, String>) {
+    let query = "x".repeat(600);
+    let mut text = String::from(
+        "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n",
+    );
+    for i in 0..segments {
+        text.push_str(&format!("#EXTINF:6.000000, nodesc\nhls1/main/{i}.ts?q={query}\n"));
+    }
+    text.push_str("#EXT-X-ENDLIST\n");
+    let bytes = text.len();
+    let srv = Scripted::start(move |_, _| ok_body(&text));
+    let resource = crate::hls::Resource {
+        origin: crate::origin::Origin::http("127.0.0.1", srv.port as i32),
+        path: "/videos/1/main.m3u8?api_key=k".into(),
+    };
+    let auth = crate::hls::InheritedAuth::capture(&resource).expect("one credential");
+    let mut hs = crate::stream::http_stream_boxed();
+    let mut aq = crate::aq::aq_new(1 << 20);
+    let mut net = HlsNet { hs: &mut *hs, curl: None };
+    let fetched = match hls_fetch_text(&resource, &auth, &mut *aq, &mut net, None) {
+        Ok((text, _, landed)) => crate::hls::parse_media(&landed, &text)
+            .map(|media| media.segments.len())
+            .map_err(|e| e.to_string()),
+        Err(HlsExit::Failed(why)) => Err(why.to_string()),
+        Err(_) => Err("another exit".to_string()),
+    };
+    // A refused body is still being written: hang up, or the server never finishes.
+    crate::stream::http_close(&mut *hs);
+    (bytes, fetched)
+}
+
+/// The server lists the whole film at once and repeats the query on every line, so three hours
+/// already pass 1 MiB.
+#[test]
+fn a_long_films_playlist_is_read_whole() {
+    for hours in [3, 8] {
+        let segments = hours * 600;
+        let (bytes, fetched) = fetch_long_playlist(segments);
+        assert!(bytes > 1024 * 1024, "{hours} h: {bytes} bytes");
+        assert_eq!(fetched, Ok(segments), "{hours} h");
+    }
+}
+
+#[test]
+fn a_runaway_playlist_is_still_refused() {
+    let (bytes, fetched) = fetch_long_playlist(28_000);
+    assert!(bytes > 16 * 1024 * 1024, "{bytes} bytes");
+    assert_eq!(fetched, Err("playlist exceeds size cap".to_string()));
+}

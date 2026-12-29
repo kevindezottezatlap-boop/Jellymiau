@@ -54,6 +54,7 @@ mod media; // media vocabulary (metadata/media container/stream and friends) sha
 mod playback; // backend-neutral playback vocabulary: encode contract, delivery/offset, audio DSP flags, quality ceiling, timeline state, queue rows
 mod person; // person/actor page data layer: the header handed in by the cast row + /library/people/{id}/media
 mod collection; // collection page model: tag resolution, header metadata and paged members
+mod playlists; // playlists page model: the account's playlists and one playlist's entries, read-only
 mod player; // buffer-feed video engine (was playback.c) — step 5
 mod server; // typed server API layer (rust-modules/src/server/): one method per server operation (the live READ layer; playback ops still in route.rs)
 mod catalog;

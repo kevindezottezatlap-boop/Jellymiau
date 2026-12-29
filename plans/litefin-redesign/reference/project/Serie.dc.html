@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Butaca · Detalle de serie</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:inherit;text-decoration:none}
+button{font-family:inherit;cursor:pointer}
+.cb{outline:3px solid transparent;outline-offset:3px;transition:outline-color 120ms,transform 120ms}
+.cb:hover,.cb:focus-visible{outline-color:#fff;transform:scale(1.06)}
+.ep{outline:4px solid transparent;outline-offset:2px;transition:outline-color 120ms,background 120ms}
+.ep:hover,.ep:focus-visible{outline-color:var(--acc);background:rgba(255,255,255,0.08) !important}
+.ss:hover,.ss:focus-visible{outline:3px solid #fff;outline-offset:2px}
+</style>
+</helmet>
+<div style="--acc: {{accent}}; width: 1920px; height: 1080px; overflow-y: auto; overflow-x: hidden; background: #101010; color: #fff; font-family: Poppins, sans-serif; position: relative">
+  <div aria-hidden="true" style="position: absolute; inset: 0 0 auto 0; height: 760px; background: linear-gradient(120deg, #0b1a24 0%, #1d4a5e 45%, #6a8a96 75%, #2a2018 100%)"></div>
+  <div aria-hidden="true" style="position: absolute; inset: 0 0 auto 0; height: 760px; background: linear-gradient(90deg, rgba(16,16,16,0.95) 0%, rgba(16,16,16,0.7) 45%, rgba(16,16,16,0.3) 100%), linear-gradient(0deg, #101010 0%, rgba(16,16,16,0) 45%)"></div>
+
+  <div style="position: relative; padding: 40px 104px 90px; display: flex; flex-direction: column; gap: 44px">
+    <div style="display: flex; justify-content: space-between; align-items: center">
+      <a class="cb" href="Main.dc.html" aria-label="Volver" style="width: 64px; height: 64px; border-radius: 50%; background: rgba(255,255,255,0.12); border: 2px solid rgba(255,255,255,0.25); box-sizing: border-box; display: flex; align-items: center; justify-content: center">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"></path></svg></a>
+      <span style="font-size: 28px">18:17</span>
+    </div>
+
+    <div style="display: flex; gap: 56px; align-items: flex-start">
+      <div style="flex: 0 0 300px; height: 450px; border-radius: 18px; background: linear-gradient(160deg, #6a8a96 0%, #1d4a5e 50%, #0b1a24 100%); box-shadow: 0 30px 60px rgba(0,0,0,0.5); display: flex; align-items: flex-end; justify-content: center; padding-bottom: 36px; box-sizing: border-box; font-size: 36px; font-weight: 300; letter-spacing: 0.3em">EL FARO</div>
+      <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 22px">
+        <h1 style="margin: 0; font-size: 72px; font-weight: 600; line-height: 1.05">El Faro</h1>
+        <div style="display: flex; gap: 20px; align-items: center; font-size: 26px">
+          <span>2021–2024</span><span>3 temporadas</span>
+          <span style="padding: 2px 14px; border-radius: 10px; background: rgba(255,255,255,0.16); font-weight: 600">TV-14</span>
+          <span style="padding: 2px 12px; border-radius: 8px; border: 2px solid rgba(255,255,255,0.4); font-weight: 600">4K</span>
+          <span style="padding: 2px 12px; border-radius: 8px; border: 2px solid rgba(255,255,255,0.4); font-weight: 600">HDR10</span>
+          <span style="color: rgba(255,255,255,0.75)">Drama · Misterio</span>
+        </div>
+        <div style="display: flex; gap: 20px; align-items: center; margin: 6px 0">
+          <a class="cb" href="Reproductor.dc.html" style="display: inline-flex; align-items: center; gap: 14px; height: 76px; padding: 0 40px; border-radius: 18px; background: {{accent}}; color: {{accentInk}}; font-size: 28px; font-weight: 600">
+            <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4l14 8-14 8z" fill="currentColor"></path></svg>Continuar T2:E3</a>
+          <button class="cb" aria-label="Aleatorio" style="width: 76px; height: 76px; border-radius: 50%; background: rgba(255,255,255,0.08); border: 2px solid rgba(255,255,255,0.3); color: #fff; display: flex; align-items: center; justify-content: center">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"></path></svg></button>
+          <button class="cb" aria-label="Favorito" onClick="{{toggleFav}}" style="width: 76px; height: 76px; border-radius: 50%; background: rgba(255,255,255,0.08); border: 2px solid rgba(255,255,255,0.3); color: {{favFg}}; display: flex; align-items: center; justify-content: center">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="{{favFill}}" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 20s-7-4.4-9.2-8.6C1.2 8.2 3.2 4.5 6.8 4.5c2.1 0 3.6 1.2 5.2 3 1.6-1.8 3.1-3 5.2-3 3.6 0 5.6 3.7 4 6.9C19 15.6 12 20 12 20z"></path></svg></button>
+          <button class="cb" aria-label="Más opciones" style="width: 76px; height: 76px; border-radius: 50%; background: rgba(255,255,255,0.08); border: 2px solid rgba(255,255,255,0.3); color: #fff; display: flex; align-items: center; justify-content: center">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M12 5h.01 M12 12h.01 M12 19h.01"></path></svg></button>
+        </div>
+        <p style="margin: 0; max-width: 1200px; font-size: 26px; line-height: 1.55; color: rgba(255,255,255,0.88)">[Sinopsis de la serie. Datos de ejemplo para el mockup: la pantalla real tomará título, temporadas y capítulos del servidor Jellyfin.]</p>
+      </div>
+    </div>
+
+    <div style="display: flex; gap: 48px; align-items: flex-start">
+      <nav aria-label="Temporadas" style="flex: 0 0 320px; display: flex; flex-direction: column; gap: 10px; position: sticky; top: 24px">
+        <span style="font-size: 20px; font-weight: 600; letter-spacing: 0.12em; color: rgba(255,255,255,0.6); padding: 0 0 6px 24px">TEMPORADAS</span>
+        <sc-for list="{{seasons}}" as="s" hint-placeholder-count="3">
+          <button class="ss" onClick="{{s.go}}" aria-pressed="{{s.on}}" style="display: flex; flex-direction: column; gap: 4px; padding: 18px 24px; border-radius: 16px; border: 0; text-align: left; background: {{s.bg}}; color: {{s.fg}}">
+            <span style="font-size: 26px; font-weight: 600">{{s.label}}</span>
+            <span style="font-size: 20px; opacity: 0.8">{{s.sub}}</span>
+          </button>
+        </sc-for>
+      </nav>
+
+      <section aria-label="Capítulos" style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px">
+        <div style="display: flex; align-items: baseline; gap: 18px; padding-left: 16px; margin-bottom: 6px">
+          <h2 style="margin: 0; font-size: 36px; font-weight: 600">{{seasonTitle}}</h2>
+          <span style="font-size: 22px; color: rgba(255,255,255,0.7)">{{seasonSub}}</span>
+        </div>
+        <sc-for list="{{episodes}}" as="e" hint-placeholder-count="6">
+          <a class="ep" href="Reproductor.dc.html" style="display: flex; gap: 32px; align-items: center; padding: 16px; border-radius: 18px; background: {{e.rowBg}}">
+            <div style="position: relative; flex: 0 0 320px; height: 180px; border-radius: 12px; overflow: hidden; background: {{e.bg}}">
+              <sc-if value="{{e.watched}}" hint-placeholder-val="{{ false }}">
+                <span aria-label="Visto" style="position: absolute; top: 10px; right: 10px; width: 38px; height: 38px; border-radius: 50%; background: {{accent}}; color: {{accentInk}}; display: flex; align-items: center; justify-content: center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg></span>
+              </sc-if>
+              <sc-if value="{{e.partial}}" hint-placeholder-val="{{ false }}">
+                <div style="position: absolute; left: 0; right: 0; bottom: 0; height: 8px; background: rgba(0,0,0,0.5)"><div style="height: 8px; width: {{e.pct}}; background: {{accent}}"></div></div>
+              </sc-if>
+            </div>
+            <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px">
+              <div style="display: flex; gap: 18px; align-items: baseline">
+                <span style="font-size: 28px; font-weight: 600">{{e.n}}. {{e.t}}</span>
+                <sc-if value="{{e.partial}}" hint-placeholder-val="{{ false }}"><span style="font-size: 20px; font-weight: 600; padding: 2px 10px; border-radius: 8px; background: {{accent}}; color: {{accentInk}}">EN CURSO</span></sc-if>
+              </div>
+              <span style="font-size: 22px; color: rgba(255,255,255,0.7)">{{e.meta}}</span>
+              <span style="font-size: 22px; line-height: 1.45; color: rgba(255,255,255,0.82)">[Sinopsis del capítulo {{e.n}}]</span>
+            </div>
+            <svg width="40" height="40" viewBox="0 0 24 24" aria-hidden="true" style="flex: 0 0 40px; margin-right: 16px; opacity: 0.85"><path d="M7 4l13 8-13 8z" fill="#fff"></path></svg>
+          </a>
+        </sc-for>
+      </section>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#aa5cc3","options":["#aa5cc3","#00a4dc","#c6f432","#ff2d7a"]},"$preview":{"width":1920,"height":1080}}'>
+class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { season: 1, fav: false }; }
+  renderVals() {
+    const accent = this.props.accent ?? '#aa5cc3';
+    const h = accent.replace('#', '');
+    const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16);
+    const ink = (0.299 * (n >> 16 & 255) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) / 255 > 0.6 ? '#101010' : '#ffffff';
+    const S = this.state;
+    const data = [
+      { year: '2021', cols: ['#0b1a24', '#3f7f96'], eps: ['Piloto', 'La niebla', 'Señales', 'Marea baja', 'El guardián', 'Tormenta'], mins: [52, 47, 49, 51, 46, 58] },
+      { year: '2023', cols: ['#1a1410', '#b0805a'], eps: ['Regreso', 'Cartas', 'El muelle', 'Faros apagados', 'La isla', 'Rescate', 'Memoria', 'Final de temporada'], mins: [55, 48, 50, 47, 49, 52, 46, 61] },
+      { year: '2024', cols: ['#12101c', '#7a6ab0'], eps: ['Luz nueva', 'Herencia', 'Corrientes', 'El mapa', 'Último aviso'], mins: [50, 49, 47, 52, 63] }
+    ];
+    const progress = (si, ei) => si === 0 ? 'w' : si === 1 ? (ei < 2 ? 'w' : ei === 2 ? 'p' : 'n') : 'n';
+    const seasons = data.map((d, k) => {
+      const seen = d.eps.filter((_, i) => progress(k, i) === 'w').length;
+      const on = k === S.season;
+      return { label: 'Temporada ' + (k + 1), sub: d.eps.length + ' capítulos · ' + (seen === d.eps.length ? 'vista' : seen + ' vistos'), on: String(on),
+        go: () => this.setState({ season: k }), bg: on ? accent : 'rgba(255,255,255,0.06)', fg: on ? ink : '#fff' };
+    });
+    const d = data[S.season];
+    const episodes = d.eps.map((t, i) => {
+      const p = progress(S.season, i);
+      const left = p === 'p' ? ' · quedan 21 min' : '';
+      return { n: i + 1, t, meta: d.mins[i] + ' min · ' + d.year + left, watched: p === 'w', partial: p === 'p', pct: '58%',
+        rowBg: p === 'p' ? 'rgba(255,255,255,0.06)' : 'transparent',
+        bg: 'linear-gradient(' + (120 + i * 25) + 'deg, ' + d.cols[1] + ' 0%, ' + d.cols[0] + ' 80%)' };
+    });
+    return {
+      accent, accentInk: ink, seasons, episodes,
+      seasonTitle: 'Temporada ' + (S.season + 1), seasonSub: d.eps.length + ' capítulos · ' + d.year,
+      toggleFav: () => this.setState({ fav: !S.fav }), favFill: S.fav ? '#ff4d6d' : 'none', favFg: S.fav ? '#ff4d6d' : '#fff'
+    };
+  }
+}
+</script>
+</body>
+</html>

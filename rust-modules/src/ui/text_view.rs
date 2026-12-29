@@ -369,11 +369,7 @@ impl<'a> TextView<'a> {
         // property, which includes it — so the standard glue character silently did nothing.
         // `detail`'s people column is the case: the atoms of "Starring A B, C D" are the PEOPLE,
         // and a break inside one puts a surname alone on the next line.
-        let words: Vec<&str> = self
-            .text
-            .split(|c: char| c.is_whitespace() && c != '\u{a0}')
-            .filter(|w| !w.is_empty())
-            .collect();
+        let (words, spaced) = break_atoms(&self.text);
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
         let mut i = 0;
@@ -410,8 +406,10 @@ impl<'a> TextView<'a> {
             }
             let trial = if cur.is_empty() {
                 word.to_string()
-            } else {
+            } else if spaced[i] && word_offset == 0 {
                 format!("{cur} {word}")
+            } else {
+                format!("{cur}{word}")
             };
             if !cur.is_empty() && self.measure(&trial) > avail(lines.len()) {
                 lines.push(std::mem::take(&mut cur));
@@ -693,8 +691,111 @@ impl<'a> TextView<'a> {
     }
 }
 
+/// An East Asian wide character: one the CJK face draws a full em wide, two columns where text is
+/// counted in columns. Han ideographs, kana, Hangul, Bopomofo, Yi, CJK punctuation and symbols,
+/// and the fullwidth forms.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F     // Hangul jamo (leading consonants)
+        | 0x2E80..=0xA4CF   // CJK radicals .. kana, Bopomofo, Hangul compatibility jamo, Han, Yi
+        | 0xA960..=0xA97F   // Hangul jamo extended-A
+        | 0xAC00..=0xD7A3   // Hangul syllables
+        | 0xF900..=0xFAFF   // CJK compatibility ideographs
+        | 0xFE30..=0xFE4F   // CJK compatibility forms
+        | 0xFF00..=0xFF60   // fullwidth forms
+        | 0xFFE0..=0xFFE6   // fullwidth signs
+        | 0x20000..=0x3FFFF) // CJK ext-B and beyond
+}
+
+/// Hangul: wide, but Korean separates words with spaces, so it is never split between characters.
+fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF)
+}
+
+/// The atoms a line may break between, each with whether a space separates it from the previous
+/// atom. Spaces are break opportunities (except U+00A0, see `wrap_uncached`); so is the boundary
+/// on either side of a CJK character, because Chinese and Japanese write no spaces between words.
+/// The basic line-start/line-end prohibitions hold at those boundaries: closing punctuation
+/// (`，。、：！？）」》…` and friends) never starts a line and opening punctuation never ends one,
+/// so such a mark stays glued to its neighbour. Korean breaks at spaces, so Hangul is not split.
+fn break_atoms(text: &str) -> (Vec<&str>, Vec<bool>) {
+    // Halfwidth katakana is narrow but, like the fullwidth kana, takes no spaces between words.
+    fn cjk(c: char) -> bool {
+        (is_wide(c) || matches!(c as u32, 0xFF61..=0xFF9F)) && !is_hangul(c)
+    }
+    // U+00A0 joins what it sits between, so a break never falls on either side of it.
+    fn no_start(c: char) -> bool {
+        // The halfwidth forms too: the (semi-)voiced sound marks belong to the kana before them.
+        "，。、：；！？）」』】》〉〕”’…·%),.:;!?]}｡､｣ﾞﾟ\u{a0}".contains(c)
+    }
+    fn no_end(c: char) -> bool {
+        "（「『【《〈〔“‘([{｢\u{a0}".contains(c)
+    }
+    let mut atoms = Vec::new();
+    let mut spaced = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() && c != '\u{a0}').filter(|w| !w.is_empty()) {
+        let mut start = 0;
+        let mut prev: Option<char> = None;
+        for (at, c) in word.char_indices() {
+            if let Some(p) = prev {
+                if (cjk(p) || cjk(c)) && !no_start(c) && !no_end(p) {
+                    spaced.push(start == 0);
+                    atoms.push(&word[start..at]);
+                    start = at;
+                }
+            }
+            prev = Some(c);
+        }
+        spaced.push(start == 0);
+        atoms.push(&word[start..]);
+    }
+    (atoms, spaced)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cjk_text_breaks_between_characters_but_not_before_closing_punctuation() {
+        struct Measure;
+        impl crate::ui::machine::Measure for Measure {
+            fn width(&self, s: &std::ffi::CStr, _: i32, _: bool) -> f32 {
+                s.to_string_lossy().chars().count() as f32 * 10.0
+            }
+            fn cap_h(&self, _: i32) -> f32 { 20.0 }
+            fn line_h(&self, _: i32) -> f32 { 28.0 }
+        }
+        let _guard = ForbidLive::enter();
+        let lines = |text: &str, width: f32| {
+            TextView::new(text, theme::size::BODY, theme::TEXT_PRIMARY)
+                .with_measure(&Measure)
+                .wrap(width)
+                .lines
+                .iter()
+                .map(|l| l.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        // An unspaced sentence wraps at the column instead of eliding to one line.
+        assert_eq!(lines("服务器未加密连接需要你的同意", 50.0), ["服务器未加", "密连接需要", "你的同意"]);
+        // `，` and `。` never begin a line: they travel with the character before them.
+        assert_eq!(lines("一二三四，五六七八。", 40.0), ["一二三", "四，五六", "七八。"]);
+        // `（` never ends a line, and mixed Latin keeps its spaces and stays whole.
+        assert_eq!(lines("使用 Jellyfin 登录（推荐）", 90.0), ["使用", "Jellyfin", "登录（推荐）"]);
+        assert_eq!(lines("一二（三", 30.0), ["一二", "（三"]);
+        // Joining the lines loses nothing but spaces.
+        let text = "第1季第3集 · 剩余12分钟，继续播放？";
+        assert_eq!(lines(text, 60.0).concat().replace(' ', ""), text.replace(' ', ""));
+        // Korean breaks at spaces, as before.
+        assert_eq!(lines("한국어 문장", 40.0), ["한국어", "문장"]);
+        // Halfwidth katakana is narrow but still breaks between characters, like fullwidth kana.
+        assert_eq!(lines("ｱｲｳｴｵｶｷｸ", 30.0), ["ｱｲｳ", "ｴｵｶ", "ｷｸ"]);
+        // A halfwidth voiced mark stays with its kana, and halfwidth punctuation keeps the rules.
+        assert_eq!(lines("ｱｲｶﾞ", 30.0), ["ｱｲ", "ｶﾞ"]);
+        assert_eq!(lines("ｱｲｳ｡", 30.0), ["ｱｲ", "ｳ｡"]);
+        // A no-break space never sits at a line edge: it stays between the characters it joins
+        // (without the rule this read "导演 宮崎" / "\u{a0}駿", a line opening on a blank).
+        assert_eq!(lines("导演 宮崎\u{a0}駿", 50.0), ["导演 宮", "崎\u{a0}駿"]);
+    }
+
     #[test]
     fn long_word_wrapping_preserves_utf8_and_respects_line_limits() {
         struct Measure;
@@ -734,7 +835,7 @@ mod tests {
     /// silently drifting one screen away from every other.
     #[test]
     fn the_more_mark_is_uppercase_in_supported_locales() {
-        for preference in [crate::i18n::Preference::En, crate::i18n::Preference::Es, crate::i18n::Preference::Be] {
+        for &preference in crate::i18n::Preference::ALL {
         let locale = crate::i18n::LocaleContext::resolve(preference, None, None, None, None);
         let s = crate::i18n::msg::browse_action_more_in(&locale);
         assert_eq!(

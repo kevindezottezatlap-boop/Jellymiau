@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Butaca · Ajustes de apariencia</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:inherit;text-decoration:none}
+button{font-family:inherit;cursor:pointer}
+.h:hover,.h:focus-visible{outline:3px solid #fff;outline-offset:2px}
+</style>
+</helmet>
+<div style="width: 1920px; height: 1080px; overflow: hidden; background: {{bg}}; color: #fff; font-family: Poppins, sans-serif; display: flex; flex-direction: column">
+  <dc-import name="TopBar" active="ajustes" accent="{{acc}}" hint-size="1920px,112px"></dc-import>
+  <div style="flex: 1; min-height: 0; display: flex">
+  <nav aria-label="Secciones de ajustes" style="flex: 0 0 460px; padding: 32px 0; box-sizing: border-box; background: {{panel}}; display: flex; flex-direction: column; gap: 6px">
+    <h1 style="margin: 0 0 24px 72px; font-size: 48px; font-weight: 600">Ajustes</h1>
+    <sc-for list="{{sections}}" as="s" hint-placeholder-count="7">
+      <button class="h" onClick="{{s.go}}" style="height: 72px; padding: 0 72px; border: 0; text-align: left; font-size: 26px; background: {{s.bg}}; color: {{s.fg}}">{{s.label}}</button>
+    </sc-for>
+  </nav>
+  <main style="flex: 1; min-width: 0; padding: 40px 72px; box-sizing: border-box; display: flex; flex-direction: column; gap: 34px; overflow-y: auto">
+    <div style="display: flex; justify-content: space-between; align-items: center">
+      <h2 style="margin: 0; font-size: 40px; font-weight: 600">{{section}}</h2>
+      
+    </div>
+
+    <sc-if value="{{isLook}}" hint-placeholder-val="{{ true }}">
+      <div style="display: flex; flex-direction: column; gap: 34px">
+        <div style="display: flex; flex-direction: column; gap: 16px">
+          <span style="font-size: 24px; color: rgba(255,255,255,0.7)">Tema</span>
+          <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px">
+            <sc-for list="{{themes}}" as="t" hint-placeholder-count="4">
+              <button class="h" onClick="{{t.go}}" aria-pressed="{{t.on}}" style="display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: 18px; background: rgba(255,255,255,0.05); border: 3px solid {{t.bd}}; color: #fff; text-align: left">
+                <div style="height: 150px; border-radius: 12px; background: {{t.sw}}; display: flex; gap: 10px; padding: 14px; box-sizing: border-box">
+                  <div style="width: 26px; border-radius: 6px; background: rgba(255,255,255,0.12)"></div>
+                  <div style="flex: 1; display: flex; flex-direction: column; gap: 10px">
+                    <div style="height: 50px; border-radius: 8px; border: 2px solid {{acc}}; background: rgba(255,255,255,0.08)"></div>
+                    <div style="display: flex; gap: 8px"><div style="flex: 1; height: 50px; border-radius: 6px; background: rgba(255,255,255,0.14)"></div><div style="flex: 1; height: 50px; border-radius: 6px; background: rgba(255,255,255,0.14)"></div><div style="flex: 1; height: 50px; border-radius: 6px; background: rgba(255,255,255,0.14)"></div></div>
+                  </div>
+                </div>
+                <span style="font-size: 24px; font-weight: 600">{{t.label}}</span>
+                <span style="font-size: 20px; color: rgba(255,255,255,0.7)">{{t.desc}}</span>
+              </button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 16px">
+          <span style="font-size: 24px; color: rgba(255,255,255,0.7)">Color de acento</span>
+          <div style="display: flex; gap: 22px; align-items: center">
+            <sc-for list="{{accents}}" as="a" hint-placeholder-count="6">
+              <button class="h" onClick="{{a.go}}" aria-label="{{a.label}}" aria-pressed="{{a.on}}" style="width: 72px; height: 72px; border-radius: 50%; background: {{a.c}}; border: 5px solid {{a.ring}}"></button>
+            </sc-for>
+            <span style="font-size: 24px; margin-left: 12px">{{accName}}</span>
+          </div>
+        </div>
+
+        <sc-for list="{{segs}}" as="g" hint-placeholder-count="2">
+          <div style="display: flex; align-items: center; justify-content: space-between; padding: 18px 0; border-top: 1px solid rgba(255,255,255,0.1)">
+            <span style="font-size: 26px">{{g.label}}</span>
+            <div style="display: flex; gap: 8px; padding: 6px; border-radius: 16px; background: rgba(255,255,255,0.06)">
+              <sc-for list="{{g.opts}}" as="o" hint-placeholder-count="3">
+                <button class="h" onClick="{{o.go}}" style="height: 52px; padding: 0 24px; border-radius: 12px; border: 0; font-size: 22px; background: {{o.bg}}; color: {{o.fg}}">{{o.label}}</button>
+              </sc-for>
+            </div>
+          </div>
+        </sc-for>
+
+        <sc-for list="{{toggles}}" as="t" hint-placeholder-count="3">
+          <button class="h" role="switch" aria-checked="{{t.on}}" onClick="{{t.go}}" style="display: flex; align-items: center; justify-content: space-between; padding: 18px 0; border: 0; border-top: 1px solid rgba(255,255,255,0.1); background: transparent; color: #fff; text-align: left">
+            <span style="display: flex; flex-direction: column; gap: 4px"><span style="font-size: 26px">{{t.label}}</span><span style="font-size: 20px; color: rgba(255,255,255,0.65)">{{t.desc}}</span></span>
+            <span style="width: 84px; height: 46px; border-radius: 23px; background: {{t.track}}; position: relative; flex: 0 0 84px"><span style="position: absolute; top: 5px; left: {{t.x}}; width: 36px; height: 36px; border-radius: 50%; background: #fff"></span></span>
+          </button>
+        </sc-for>
+      </div>
+    </sc-if>
+    <sc-if value="{{notLook}}" hint-placeholder-val="{{ false }}">
+      <p style="font-size: 26px; color: rgba(255,255,255,0.7)">Esta sección no se ha maquetado en el mockup. Prueba con Apariencia.</p>
+    </sc-if>
+  </main>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1920,"height":1080}}'>
+class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { sec: 'Apariencia', theme: 0, acc: 1, text: 1, labels: 0, blur: true, trailer: false, clock: true }; }
+  renderVals() {
+    const S = this.state; const set = (o) => this.setState(o);
+    const accList = [['Jellyfin azul', '#00a4dc'], ['Jellyfin morado', '#aa5cc3'], ['Lima', '#c6f432'], ['Rosa', '#ff2d7a'], ['Ámbar', '#f5b800'], ['Rojo', '#ef4444']];
+    const acc = accList[S.acc][1];
+    const h = acc.replace('#', ''); const n = parseInt(h, 16);
+    const ink = (0.299 * (n >> 16 & 255) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) / 255 > 0.6 ? '#101010' : '#ffffff';
+    const tdef = [
+      ['Jellyfin oscuro', 'El gris #101010 de Jellyfin', '#101010', '#181818'],
+      ['Negro puro', 'Negro OLED, sin retroiluminación', '#000000', '#0a0a0a'],
+      ['Tintado', 'Fondo teñido con el acento', 'tint', 'tint'],
+      ['Ambiente', 'Toma el color de la portada', '#14100c', '#1e1812']
+    ];
+    const mix = (a) => 'color-mix(in srgb, ' + acc + ' ' + a + '%, #0c0c0c)';
+    const pick = (v, a) => v === 'tint' ? mix(a) : v;
+    const cur = tdef[S.theme];
+    const themes = tdef.map(([label, desc, b], k) => ({ label, desc, on: String(k === S.theme), go: () => set({ theme: k }),
+      bd: k === S.theme ? acc : 'transparent', sw: k === 3 ? 'linear-gradient(135deg, #3a2414, #14100c 60%, #0d2238)' : pick(b, 14) }));
+    const accents = accList.map(([label, c], k) => ({ label, c, on: String(k === S.acc), go: () => set({ acc: k }), ring: k === S.acc ? '#ffffff' : 'transparent' }));
+    const seg = (label, key, opts) => ({ label, opts: opts.map((o, k) => ({ label: o, go: () => set({ [key]: k }), bg: S[key] === k ? acc : 'transparent', fg: S[key] === k ? ink : '#fff' })) });
+    const tg = (label, desc, key) => ({ label, desc, on: String(S[key]), go: () => set({ [key]: !S[key] }), track: S[key] ? acc : 'rgba(255,255,255,0.2)', x: S[key] ? '43px' : '5px' });
+    const sections = ['Cuenta', 'Apariencia', 'Pantalla de inicio', 'Reproducción', 'Subtítulos', 'Servidor', 'Acerca de'].map((label) => {
+      const on = label === S.sec;
+      return { label, go: () => set({ sec: label }), bg: on ? acc : 'transparent', fg: on ? ink : '#fff' };
+    });
+    return {
+      acc, bg: pick(cur[2], 10), panel: pick(cur[3], 16), sections, section: S.sec,
+      isLook: S.sec === 'Apariencia', notLook: S.sec !== 'Apariencia',
+      themes, accents, accName: accList[S.acc][0] + ' · ' + acc.toUpperCase(),
+      segs: [seg('Tamaño del texto', 'text', ['Pequeño', 'Normal', 'Grande']), seg('Etiquetas de tarjeta', 'labels', ['Título y año', 'Solo título', 'Ocultas'])],
+      toggles: [tg('Fondo difuminado', 'Usa la imagen de fondo del elemento enfocado', 'blur'), tg('Tráiler automático', 'Reproduce el tráiler en Detalle tras 3 s', 'trailer'), tg('Reloj en pantalla', 'Muestra la hora arriba a la derecha', 'clock')]
+    };
+  }
+}
+</script>
+</body>
+</html>

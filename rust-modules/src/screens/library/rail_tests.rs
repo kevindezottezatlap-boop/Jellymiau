@@ -1,7 +1,6 @@
 //! Original fixed-pitch and reveal assertions, exercised against the production rail geometry.
-use super::layout::{rail_geom, rail_scroll_target, RAIL_PITCH};
-use crate::ui::consts::SCR_H;
-const GRID_TOP: f32 = 232.0;
+use super::layout::{rail_geom, rail_scroll_target, CONTENT_TOP, RAIL_ALPHABET, RAIL_CAP_PAD, RAIL_PITCH};
+use crate::ui::consts::{MARGIN_Y, SCR_H};
 
     #[test]
     fn a_long_alphabet_scrolls_rather_than_squeezing_its_letters() {
@@ -19,7 +18,16 @@ const GRID_TOP: f32 = 232.0;
             "30 letters must not fit the band at {RAIL_PITCH} px"
         );
         assert_eq!(win_long + max_long, 30.0 * RAIL_PITCH);
-        assert!(win_long <= SCR_H - GRID_TOP - 40.0);
+        assert!(win_long <= SCR_H - MARGIN_Y - CONTENT_TOP - RAIL_CAP_PAD);
+    }
+
+    #[test]
+    fn the_whole_alphabet_fits_one_screen_without_scrolling() {
+        let (y, _, h, max) = rail_geom(RAIL_ALPHABET.len());
+        assert_eq!(max, 0.0, "the fixed alphabet never scrolls");
+        assert_eq!(h, RAIL_ALPHABET.len() as f32 * RAIL_PITCH);
+        assert!(y + h + RAIL_CAP_PAD <= SCR_H - MARGIN_Y,
+            "the rail's foot stays above the safe bottom margin");
     }
 
     #[test]

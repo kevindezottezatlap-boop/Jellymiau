@@ -557,6 +557,14 @@ pub(crate) struct Shared {
     // stream 0-based (its PTS loses the seek offset), so playpos = fed - pts_shift + this.
     // 0 for direct-play (file PTS already IS content time) and for the initial transcode.
     pub disp_base: AtomicI64,
+    /// One-shot start offset for the NEXT HLS playlist read (-1 = none), in content-ns.
+    ///
+    /// A transcoded stream cannot be seeked by URL: the server starts the encode at the segment
+    /// the client asks for, and at nothing else (see `hls::MediaPlaylist::segment_at`). The pump
+    /// publishes the target here before the reload and the HLS cursor consumes it on its first
+    /// playlist, seeding itself at the covering segment. One-shot on purpose: a later variant
+    /// switch opens the same stream mid-playback and must NOT jump back to this offset.
+    pub hls_start_ns: AtomicI64,
 
     // main/pump (M) -> demux (D)
     // The demux seek target in content-ns (-1 = none). The pump publishes it and the demux
@@ -956,6 +964,7 @@ impl Shared {
             source_info: Mutex::new(None),
             pts_shift: AtomicI64::new(0),
             disp_base: AtomicI64::new(0),
+            hls_start_ns: AtomicI64::new(-1),
             seek_to_ns: AtomicI64::new(-1),
             seek_target_ns: AtomicI64::new(-1),
             seeking: AtomicBool::new(false),
@@ -1553,6 +1562,7 @@ impl Shared {
         *self.source_info.lock().unwrap() = None;
         self.pts_shift.store(0, Ordering::Relaxed);
         self.disp_base.store(0, Ordering::Relaxed);
+        self.hls_start_ns.store(-1, Ordering::Relaxed);
         self.seek_to_ns.store(-1, Ordering::Relaxed);
         self.seek_target_ns.store(-1, Ordering::Relaxed);
         self.seeking.store(false, Ordering::Relaxed);

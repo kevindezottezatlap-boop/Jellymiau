@@ -111,13 +111,16 @@ mod tests {
         // default in the only test claiming complete row preservation.
         let m = CatalogMovie {
             sid: crate::registry::ServerId::from_raw(3), sec: 8, title: "Episode".into(), year: 2026,
-            rating: "TV-14".into(), dur_ns: i64::MAX, part: "/part".into(), thumb: "/poster".into(),
+            rating: "TV-14".into(), genres: vec!["Drama".into(), "Short".into()],
+            width: 1920, height: 1080,
+            dur_ns: i64::MAX, part: "/part".into(), thumb: "/poster".into(),
             still: "/still".into(), art: "/art".into(), summary: "Summary".into(), rk: "17".into(),
             vcodec: "hevc".into(), acodec: "aac".into(),
             blur: [[-0.0, f32::from_bits(0x7fc01234), f32::INFINITY]; 4], has_blur: true,
             kind: 3, resume_ms: 12345, show_rk: "10".into(), season_index: 2,
             show_title: "Show".into(), ep_index: 4, unwatched: false, watched: true,
-            aired: "2026-09-08".into(), child_count: i64::MAX,
+            aired: "2026-09-08".into(), child_count: i64::MAX, favorite: true,
+            streams: Some(crate::catalog::StreamCounts { audio: 2, subtitles: 3, versions: 1 }),
         };
         Landing { gen: 7, seq: 19, sid: m.sid, client: None, token_gen: 5,
             build: Some(SourceBuild {

@@ -50,10 +50,30 @@ const CAPS_TABLE: &str = "/etc/umediaserver/device_codec_capability_config.json"
 /// [`is_dp_audio_track`] for membership and channel bounds, shared with the device profile.
 pub const DP_AUDIO_CODECS: &str = "aac,ac3,eac3,dts";
 
+/// The AUDIO codecs the app decodes ITSELF and feeds to the pipeline as AC-3
+/// (`ff_audio_convert.rs`): lossless and raw formats no webOS decoder takes. A track in one of
+/// these direct-plays instead of making the server convert its audio, and the pipeline is told
+/// the fed audio is AC-3 (`player::engine::load_audio_codec`). Names are FFmpeg's, which Jellyfin
+/// repeats in `MediaStream.Codec`.
+pub const CONVERTED_AUDIO_CODECS: &str =
+    "truehd,mlp,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd";
+
+/// The widest source the converter takes: 7.1, folded into AC-3's 5.1.
+pub const CONVERTED_AUDIO_MAX_CHANNELS: u32 = 8;
+
+/// Does this selected track get converted on the TV? Only when the set itself decodes AC-3, which
+/// is the format the converter feeds; without that there is no point decoding anything here.
+pub fn converted_audio(codec: &str) -> bool {
+    let id = codec.to_ascii_lowercase();
+    caps().audio_has("ac3") && CONVERTED_AUDIO_CODECS.split(',').any(|c| c == id)
+}
+
 /// Codec and channel check for an actual selected track. Codec-only membership is insufficient
 /// on devices whose DTS decoder stops at 5.1 or whose AAC decoder stops at stereo.
 pub fn is_dp_audio_track(codec: &str, channels: i64) -> bool {
     caps().audio_supports(codec, channels)
+        || (converted_audio(codec)
+            && (channels <= 0 || channels <= i64::from(CONVERTED_AUDIO_MAX_CHANNELS)))
 }
 
 /// The decode-capability snapshot the playback stack derives from. `OnceLock` for the same
@@ -113,6 +133,22 @@ impl Caps {
             audio: "aac,ac3,eac3".to_string(),
             audio_channels: Default::default(),
         }
+    }
+
+    /// The `AudioCodec` list the Jellyfin profile advertises: the direct-playable subset plus,
+    /// when the set decodes AC-3, every format the app converts to AC-3 itself. Advertising them
+    /// is what makes Jellyfin send the file's own bytes instead of transcoding its audio.
+    pub(crate) fn dp_audio_profile(&self) -> String {
+        let mut list = self.audio.clone();
+        if self.audio_has("ac3") {
+            for codec in CONVERTED_AUDIO_CODECS.split(',') {
+                if !list.split(',').any(|c| c == codec) {
+                    list.push(',');
+                    list.push_str(codec);
+                }
+            }
+        }
+        list
     }
 
     /// Membership test on [`Caps::audio`] - `codec` already lowercase (server codec ids are).

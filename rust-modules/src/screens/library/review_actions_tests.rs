@@ -165,7 +165,7 @@ fn fresh_bookmarks_follow_stable_items_then_slots_and_keep_the_returned_card_vis
                 rk: if scenario == 2 { "36" } else { "18" }.into(),
                 slot,
             },
-            scroll: original.target_layout.row_reveal(slot / COLS),
+            scroll: original.target_layout.row_reveal(slot / GRID_COLS),
         });
         let mut page = fixture.screen();
         let mut engine = FocusEngine::new();
@@ -420,7 +420,7 @@ fn switch_diagnostic_requests_type_sort_filter_and_rail_actions() {
             &mut present,
         ),
     );
-    for (step, kind) in [(2, LibraryMenuKind::Sort), (7, LibraryMenuKind::Filter)] {
+    for (step, kind) in [(2, LibraryMenuKind::Sort)] {
         output.clear();
         page.command(
             LibraryCmd::SwitchStep(step),
@@ -458,7 +458,7 @@ fn rail_keyboard_ok_and_back_return_the_exact_engine_remembered_item() {
         let mut page = fixture.screen();
         let mut engine = FocusEngine::new();
         // the last COLUMN of a row: RIGHT is what leaves the grid for the rail
-        let grid = page.key(page.pair.detail.elems[4 * layout::COLS - 1]);
+        let grid = page.key(page.pair.detail.elems[4 * layout::GRID_COLS - 1]);
         engine.set(
             OWNER,
             grid,
@@ -522,85 +522,3 @@ fn rail_keyboard_ok_and_back_return_the_exact_engine_remembered_item() {
     }
 }
 
-#[test]
-fn rapid_filter_activations_invert_the_pending_desired_value() {
-    let _guard = crate::testlock::serial();
-    let fixture = Fixture::new();
-    let mut menu = LibraryMenu::new(
-        EntryId(99),
-        LibraryMenuArg {
-            host: InstanceId(19),
-            kind: LibraryMenuKind::Filter,
-            target: SectionAddress {
-                epoch: 1,
-                sid: crate::registry::ServerId::from_raw(0),
-                section: 1,
-            },
-            anchor: [0; 4],
-        },
-    );
-    let cx = fixture.cx(None);
-    menu.refresh(&cx);
-    let elem = menu
-        .rows
-        .iter()
-        .find(|row| matches!(row.action, Action::Edit(QueryEdit::Unwatched(_))))
-        .unwrap()
-        .key;
-    let mut output = Vec::new();
-    let mut present = crate::ui::present::Present::new();
-    for _ in 0..2 {
-        menu.step(
-            &ScreenEvent::Activate(elem),
-            &cx,
-            &mut Effects::new(
-                &mut output,
-                MachineId::Instance(InstanceId(99)),
-                &mut present,
-            ),
-        );
-        menu.refresh(&cx);
-    }
-    let desired: Vec<_> = output
-        .iter()
-        .filter_map(|effect| match &effect.fx {
-            Fx::Deliver(
-                _,
-                Delivery::Screen(ScreenEvent::App(AppMsg::LibraryEdit {
-                    edit: QueryEdit::Unwatched(value),
-                    ..
-                })),
-            ) => Some(*value),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(desired, vec![true, false]);
-    let mut page = fixture.screen();
-    for effect in output {
-        if let Fx::Deliver(_, Delivery::Screen(ev)) = effect.fx {
-            page.step(
-                &ev,
-                &cx,
-                &mut Effects::new(
-                    &mut Vec::new(),
-                    MachineId::Instance(InstanceId(19)),
-                    &mut present,
-                ),
-            );
-        }
-    }
-    let mut commits = Vec::new();
-    page.step(
-        &ScreenEvent::WillLeave(crate::ui::machine::Leave::Deeper),
-        &cx,
-        &mut Effects::new(
-            &mut commits,
-            MachineId::Instance(InstanceId(19)),
-            &mut present,
-        ),
-    );
-    assert!(
-        commits.is_empty(),
-        "returning to committed filter must not requery"
-    );
-}

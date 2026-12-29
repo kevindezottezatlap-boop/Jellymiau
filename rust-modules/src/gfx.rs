@@ -400,6 +400,13 @@ pub(crate) fn clip_clear() {
 
 /// clear the framebuffer to an opaque color — the retui frame's first op, so the
 /// framework doesn't have to link GLES itself (it draws only through gfx/text).
+/// [`frame_clear`] in the install's own THEME — the background Ajustes picks. One call shape for
+/// every page that clears the frame, so a theme reaches all of them or none.
+pub(crate) fn frame_clear_theme() {
+    let (r, g, b) = crate::ui::theme::clear_rgb();
+    frame_clear(r, g, b);
+}
+
 pub(crate) fn frame_clear(r: f32, g: f32, b: f32) {
     frame_clear_alpha(r, g, b, 1.0);
 }

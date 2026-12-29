@@ -186,13 +186,22 @@ impl CredentialPolicy {
     }
 }
 
-/// **One server's address, completely.** Scheme, host and port — no path, no query, no trailing
-/// slash. See the module doc for the bracket invariant on [`Origin::host`] vs [`Origin::authority`].
+/// **One server's address, completely.** Scheme, host, port and an optional path prefix (a server
+/// behind a reverse proxy at `https://host/jellyfin`) — no query, no trailing slash. See the module
+/// doc for the bracket invariant on [`Origin::host`] vs [`Origin::authority`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     scheme: Scheme,
     /// **Always UNBRACKETED**, even for a v6 literal — this is the `getaddrinfo` node argument.
     host: String,
+    /// The path prefix the server answers under, normalised: `""` for a server at the root, else
+    /// one leading `/` and no trailing one (`/jellyfin`, `/media/jf`). It is part of [`base`], so
+    /// every URL this app builds from an origin carries it, and it is what makes a Jellyfin server
+    /// behind a reverse-proxy subpath reachable at all.
+    ///
+    /// It is NOT percent-decoded or validated beyond shape: the server's own routing decides what
+    /// the segments mean, and re-encoding somebody else's path is how a `/` inside a segment breaks.
+    path: String,
     /// The port to dial.
     ///
     /// **Read this as "the transport's argument", not as "a validated port".** [`Origin::parse`]
@@ -214,6 +223,7 @@ impl Origin {
             scheme,
             host: unbracket(host).to_owned(),
             port,
+            path: String::new(),
         }
     }
 
@@ -235,16 +245,33 @@ impl Origin {
     /// URL (module doc).
     ///
     /// `None` when there is no host, when the scheme is one this app does not speak, or when a
-    /// port is written and is not dialable ([`dial_port`]). A path is ignored: an origin is the
-    /// prefix, and [`split`] is the entry point for a caller that wants the rest of the URL too.
+    /// port is written and is not dialable ([`dial_port`]). A path is KEPT as the server's prefix:
+    /// a Jellyfin server behind a reverse proxy is addressed at `https://host/jellyfin`, and an
+    /// origin that dropped the path reached the proxy's root instead (404 on every request).
     ///
     /// A MISSING scheme is read as `http`. That is not laxity for its own sake — it is what
     /// `StreamUrl::parse` has always done with the `/tmp/butaca-url` override, and this
     /// function replaced that parser.
     pub fn parse(url: &str) -> Option<Origin> {
         let p = Parts::of(url);
-        (p.scheme_known && !p.host.is_empty() && !p.port_bad)
-            .then(|| Origin::new(p.scheme, p.host, p.port.unwrap_or(DEFAULT_PORT)))
+        let mut origin =
+            (p.scheme_known && !p.host.is_empty() && !p.port_bad)
+                .then(|| Origin::new(p.scheme, p.host, p.port.unwrap_or(DEFAULT_PORT)))?;
+        origin.path = origin_path(p.path);
+        Some(origin)
+    }
+
+    /// The path prefix this server answers under: `""` at the root, else one leading `/` and no
+    /// trailing one. See the field's own note for what it is and is not.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Is `other` the same transport target, whatever path either one carries? A media resource's
+    /// own URL names no prefix (its path, prefix included, is the resource's), so comparing whole
+    /// origins there would reject every segment of a subpath install as cross-origin.
+    pub fn same_server(&self, other: &Origin) -> bool {
+        self.scheme == other.scheme && self.host == other.host && self.port == other.port
     }
 
     /// Parse an advertised `Connection.uri`, but fall back to the connection's own advertised
@@ -295,10 +322,11 @@ impl Origin {
             format!("{}:{}", self.host, self.port)
         }
     }
-    /// `"{scheme}://{authority}"` — no trailing slash, no path. Round-trips through
-    /// [`Origin::parse`], and is the form persisted in the session file.
+    /// `"{scheme}://{authority}{path}"` — no trailing slash. Round-trips through
+    /// [`Origin::parse`] (the path prefix included), and is the form persisted in the session
+    /// file and concatenated with every request path this app builds.
     pub fn base(&self) -> String {
-        format!("{}://{}", self.scheme.as_str(), self.authority())
+        format!("{}://{}{}", self.scheme.as_str(), self.authority(), self.path)
     }
 
     /// **How an origin is written in the EVENT LOG** — the authority alone for a plaintext origin,
@@ -316,12 +344,14 @@ impl Origin {
     /// would make an https run byte-identical to an http one.
     ///
     /// It carries no path, no query and no token — the same redaction the address-only lines it
-    /// replaces already observed.
+    /// replaces already observed. **The origin's own path prefix is left out too**, on purpose:
+    /// a subpath install is not a secret, but the log is the surface every archived run is
+    /// compared on, and a prefix would make the same host read as two different servers.
     pub fn log_form(&self) -> String {
         if self.scheme == Scheme::Http {
             self.authority()
         } else {
-            self.base()
+            format!("{}://{}", self.scheme.as_str(), self.authority())
         }
     }
 }
@@ -449,6 +479,28 @@ pub fn url_port(url: &str) -> Option<i32> {
         return None;
     }
     p.port.or(Some(if p.scheme.is_tls() { 443 } else { 80 }))
+}
+
+/// The path prefix an [`Origin`] keeps from a URL, normalised: `""` at the root, else one leading
+/// `/` and no trailing one. A query or fragment is cut off — neither is part of a server's address,
+/// and carrying one into every request would append it to the request path.
+///
+/// `..` is left alone rather than resolved: this is the address its owner typed, and the server's
+/// own router is the only authority on what a segment means. Re-serialising somebody else's path is
+/// how a percent-encoded segment gets rewritten and stops matching.
+fn origin_path(path: &str) -> String {
+    let cut = path
+        .find(['?', '#'])
+        .map_or(path, |i| &path[..i]);
+    let trimmed = cut.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
 }
 
 /// The raw reading of a URL, before any policy is applied to it. Two callers with two different
@@ -658,6 +710,39 @@ mod tests {
         assert!(Origin::parse_connection("ftp://media.example.com", 443).is_none());
     }
 
+    /// A server behind a reverse-proxy subpath (`https://host/jellyfin`, what AIOStreams and a
+    /// `location /jellyfin` proxy produce) keeps the prefix in the origin, so every URL this app
+    /// builds carries it. The prefix is normalised once here and then never re-read, and a path it
+    /// cannot mean (a query, a fragment, a trailing slash) is cut rather than concatenated.
+    #[test]
+    fn a_subpath_origin_keeps_its_prefix_and_every_url_built_on_it_carries_it() {
+        let o = Origin::parse("https://media.example.com/jellyfin").unwrap();
+        assert_eq!((o.host(), o.port(), o.path()), ("media.example.com", DEFAULT_PORT, "/jellyfin"));
+        assert_eq!(o.base(), "https://media.example.com:32400/jellyfin");
+        assert_eq!(format!("{}/System/Info/Public", o.base()), "https://media.example.com:32400/jellyfin/System/Info/Public");
+
+        // A trailing slash is one slash too many, a query is not part of an address, and the
+        // root path is no prefix at all.
+        assert_eq!(Origin::parse("https://h.example/jellyfin/").unwrap().path(), "/jellyfin");
+        assert_eq!(Origin::parse("https://h.example/jellyfin?x=1").unwrap().path(), "/jellyfin");
+        assert_eq!(Origin::parse("https://h.example/jellyfin#frag").unwrap().path(), "/jellyfin");
+        assert_eq!(Origin::parse("https://h.example/").unwrap().path(), "");
+        assert_eq!(Origin::parse("https://h.example").unwrap().path(), "");
+        assert_eq!(Origin::parse("https://h.example//").unwrap().path(), "");
+
+        // The round trip the session file relies on: `base()` parses back to the same origin.
+        let stored = o.base();
+        let back = Origin::parse(&stored).unwrap();
+        assert_eq!(back, o);
+        assert_eq!(back.base(), stored);
+
+        // An origin built from parts (the pre-origin fallbacks) carries no prefix.
+        assert_eq!(Origin::new(Scheme::Http, "192.0.2.10", 32400).base(), "http://192.0.2.10:32400");
+
+        // The event log stays pathless, so the same host does not read as two servers in it.
+        assert_eq!(o.log_form(), "https://media.example.com:32400");
+    }
+
     /// **The bracket invariant, as a round trip.** `host()` is the resolver's node and is bare;
     /// `authority()` is URL serialization and is bracketed; `base()` reproduces the input exactly.
     ///
@@ -736,17 +821,20 @@ mod tests {
 
     /// A path is not part of an origin — `base()` never grows one, whatever came in.
     #[test]
-    fn a_path_is_not_part_of_the_origin() {
-        assert_eq!(
-            Origin::parse("http://192.0.2.10:32400/library/sections?x=1")
-                .unwrap()
-                .base(),
-            "http://192.0.2.10:32400"
-        );
-        assert_eq!(
-            Origin::parse("http://192.0.2.10:32400/").unwrap().base(),
-            "http://192.0.2.10:32400"
-        );
+    fn a_resource_url_is_split_into_a_pathless_origin_and_its_path() {
+        // A RESOURCE URL (an endpoint, a segment) is read with `split`, and `split`'s origin is
+        // pathless: the path comes back separately, so `base() + path` rebuilds the URL once.
+        let (origin, path) = split("http://192.0.2.10:32400/library/sections?x=1");
+        assert_eq!(origin.base(), "http://192.0.2.10:32400");
+        assert_eq!(path, "/library/sections?x=1");
+        assert_eq!(format!("{}{}", origin.base(), path), "http://192.0.2.10:32400/library/sections?x=1");
+
+        // A SERVER ADDRESS (what the owner types, what the session file stores) is read with
+        // `parse`, and it keeps the prefix. The two readings differ on purpose: one describes a
+        // request, the other a server.
+        let server = Origin::parse("http://192.0.2.10:32400/jellyfin").unwrap();
+        assert_eq!(server.path(), "/jellyfin");
+        assert_eq!(server.base(), "http://192.0.2.10:32400/jellyfin");
     }
 
     /// What [`Origin::parse`] refuses. Each of these has a caller that would otherwise dial

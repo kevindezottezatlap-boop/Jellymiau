@@ -263,7 +263,10 @@ mod tests {
         let closing = geometry.iter().find(|b| b.row == 0).unwrap().expansion;
         assert!(opened > 0.0 && opened < 1.0 && closing > 0.0 && closing < 1.0);
         assert!((opened + closing - 1.0).abs() < 0.0001);
-        assert_eq!(card_row::band_reveal(opened), 0.0, "caption waits until its space is open");
+        // **Every row's caption is drawn from the first frame** now that the band no longer
+        // closes; the springs still run, but what they move is nothing.
+        assert_eq!(card_row::band_reveal(opened), 1.0, "the caption never waits for its space");
+        assert_eq!(card_row::BAND_OPEN, 0.0, "and no row's pitch changes with focus");
         for _ in 0..120 { bands.tick(k, 1.0 / 60.0); }
         let (_, moving) = crate::ui::idle::scoped_motion(|| bands.tick(k, 1.0 / 60.0));
         assert!(!moving, "a settled grid lets idle suppression sleep");

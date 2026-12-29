@@ -127,7 +127,7 @@ fn every_tab_pill_round_trips_through_the_focus_packing() {
         assert_eq!(HomeScreen::request_for_strip(elem), Some(want));
     }
     assert_eq!(HomeScreen::request_for_strip(STRIP_FAVORITES_ELEM + 1), None);
-    for page_key in [HERO_PLAY_ELEM, HERO_INFO_ELEM, FIRST_ITEM_ELEM] {
+    for page_key in [HERO_PLAY_ELEM, HERO_CARD_ELEM, FIRST_ITEM_ELEM] {
         assert_eq!(HomeScreen::request_for_strip(page_key), None);
     }
 }
@@ -157,6 +157,50 @@ fn set_hero_focus_clamps_onto_the_last_drawable_pill() {
         .all(|g| g.id != crate::ui::containers::tabs::STRIP));
 }
 
+/// Holding OK on Play opens the film's page, and so does a click anywhere on the card.
+#[test]
+fn the_hero_opens_the_films_page_from_a_hold_and_from_its_card() {
+    let _guard = crate::testlock::serial();
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 3, crate::catalog::HubState::Ready);
+    let snapshot = crate::catalog::hubs_snapshot(&state);
+    let events = [
+        (HERO_PLAY_ELEM, ScreenEvent::PressHold(crate::ui::machine::PressId(1))),
+        (HERO_CARD_ELEM, ScreenEvent::PressHold(crate::ui::machine::PressId(1))),
+        (HERO_CARD_ELEM, ScreenEvent::PressCommit(crate::ui::machine::PressId(1))),
+    ];
+    for (elem, event) in events {
+        let mut s = screen(snapshot.view());
+        let focus = Some(FocusKey { entry: s.entry, elem });
+        let (handled, out, _) = step(&mut s, snapshot.view(), focus, &event);
+        assert_eq!(handled, Handled::Yes);
+        assert!(has_home(&out, |req| matches!(req, HomeReq::Detail { .. })));
+        assert!(!has_home(&out, |req| matches!(req, HomeReq::Play { .. })));
+    }
+}
+
+/// The film cannot change under a click: a pointer moving over the hero restarts its dwell.
+#[test]
+fn a_pointer_over_the_hero_restarts_its_dwell() {
+    let _guard = crate::testlock::serial();
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 3, crate::catalog::HubState::Ready);
+    let snapshot = crate::catalog::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    for (hit, want) in [(None, 0.1), (Some(LIBRARY_ELEM), 0.1), (Some(HERO_PLAY_ELEM), HERO_AUTO_S), (Some(HERO_CARD_ELEM), HERO_AUTO_S)] {
+        s.hero_auto = 0.1;
+        let event = ScreenEvent::Input(InputEvent {
+            at: Tick::default(),
+            kind: InputKind::Pointer { x: 900.0, y: 300.0, hit },
+            source: Source::Sdl,
+        });
+        step(&mut s, snapshot.view(), None, &event);
+        assert_eq!(s.hero_auto, want, "{hit:?}");
+    }
+}
+
 #[test]
 fn the_pager_is_not_a_focus_stop_and_the_rows_end_pages_instead() {
     let _guard = crate::testlock::serial();
@@ -169,7 +213,7 @@ fn the_pager_is_not_a_focus_stop_and_the_rows_end_pages_instead() {
         snapshot.view(),
         Some(FocusKey {
             entry: s.entry,
-            elem: HERO_INFO_ELEM,
+            elem: HERO_CARD_ELEM,
         }),
     );
     let owner = InputOwner::Entry(s.entry);
@@ -189,7 +233,7 @@ fn the_pager_is_not_a_focus_stop_and_the_rows_end_pages_instead() {
     let before = s.carousel.clone();
     assert!(s.flip(snapshot.view(), 1));
     assert_ne!(s.carousel, before);
-    assert_eq!(engine.current(owner).unwrap().elem, HERO_INFO_ELEM);
+    assert_eq!(engine.current(owner).unwrap().elem, HERO_CARD_ELEM);
 }
 
 #[test]
@@ -313,25 +357,34 @@ fn observe_card(h: &mut crate::ui::card_motion::History, s: &HomeScreen, ms: u32
 
 #[test]
 fn a_retained_shelf_offset_makes_the_late_dive_read_as_fast() {
-    use crate::ui::card_motion::{History, Verdict};
     let _guard = crate::testlock::serial();
     let mut state = crate::catalog::CatalogState::default();
     let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
     crate::catalog::seed_for_test(&mut state, &adapter, 3, crate::catalog::HubState::Ready);
     let snapshot = crate::catalog::hubs_snapshot(&state);
-    let late_dive_frame = |offset: f32| {
+    // **The speed, not just the verdict.** The head grew (a 470px hero card plus the library
+    // row), so the same spring now carries the shelves ~930px instead of ~520 — a late dive is
+    // legitimately quicker than it was when the budget below was first written, and a verdict of
+    // `Moving` alone would stop telling the two cases apart. What this test owns is the
+    // RELATIONSHIP: a retained offset must dominate the dive's own travel, by a wide margin.
+    let late_dive_speed = |offset: f32| -> f32 {
         let mut s = screen(snapshot.view());
         s.snap.jump(0.9);
         s.snap_target = 1.0;
         s.grid.shelves[0].restore_scroll(offset, card_row::MAX_ROW_ITEMS, &RowStyle::HOME);
         s.layout_grid();
-        let mut h = History::default();
-        assert_eq!(observe_card(&mut h, &s, 0), Verdict::Unknown);
+        let before = s.drawn_card_geometry(0, 0, 1.0).0;
         step(&mut s, snapshot.view(), None, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 }));
-        observe_card(&mut h, &s, 16)
+        let after = s.drawn_card_geometry(0, 0, 1.0).0;
+        // The observer's own rule (`card_motion::History`): the faster of the two axes, because a
+        // retained offset moves the shelf SIDEWAYS while the dive moves it up.
+        (after.cx() - before.cx()).abs().max((after.cy() - before.cy()).abs()) * 1000.0 / 16.0
     };
-    assert_eq!(late_dive_frame(0.0), Verdict::Settled, "vertical late-dive control is under 120px/s");
-    assert_eq!(late_dive_frame(4000.0), Verdict::Moving, "the retained-offset product moves the card fast");
+    let plain = late_dive_speed(0.0);
+    let retained = late_dive_speed(4000.0);
+    assert!(plain < 240.0, "the head's own late-dive travel stays under 240px/s, got {plain}");
+    assert!(retained > plain * 2.0,
+        "a retained offset dominates the dive: retained {retained}, plain {plain}");
 }
 
 #[test]
@@ -357,6 +410,27 @@ fn the_hero_to_grid_dive_is_observed_from_card_placement_and_then_settles() {
         last = observe_card(&mut h, &s, i * 16);
     }
     assert_eq!(last, Verdict::Settled);
+}
+
+/// Issue #600: the shared strip is drawn at any scroll, so it stays reachable below the hero.
+/// It answered `snap.pos < 0.5`, which the dispatcher turns into `Hover::Ignore` on every strip
+/// stop and into a strip left out of the arrow composition — the bar lit nothing and the arrows
+/// could not reach it while the page was snapped to the shelves.
+#[test]
+fn the_strip_stays_reachable_below_the_hero() {
+    let _guard = crate::testlock::serial();
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 3, crate::catalog::HubState::Ready);
+    let snapshot = crate::catalog::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    assert!(<HomeScreen as Screen<TestHost>>::strip_reachable(&s));
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    assert!(
+        <HomeScreen as Screen<TestHost>>::strip_reachable(&s),
+        "the bar stays reachable while the page is snapped to the shelves"
+    );
 }
 
 #[test]
@@ -768,20 +842,26 @@ fn the_ground_is_skipped_only_when_opaque_art_covers_it() {
     );
 }
 
-/// **The billboard's head is the tallest logo's own clearance, and no logo can reach the tab
-/// track.** The block is TOP-anchored since the owner's 2026-11-10 pass, so this is the term that
-/// DECIDES where the title sits rather than a check on a stack computed upward from the bottom.
+/// **The card's title cannot reach the card's own edge, let alone the tab track.** The billboard
+/// became a 470px plate with an 82px content inset, so the term that decides where the title sits
+/// is now the card's ring: a logo at the compact rung rises its own overflow ABOVE the band's
+/// head, and that mark plus the inset is what has to clear the plate.
 #[test]
-fn the_home_hero_logo_never_reaches_the_top_bar() {
-    let band = hero_logo::band_h(LogoRung::Hero);
-    let ink_top = crate::ui::landing_hero::TEXT_TOP - (theme::logo::HERO_H_MAX - band);
+fn the_home_hero_logo_never_reaches_the_card_edge_or_the_top_bar() {
+    let band = hero_logo::band_h(HERO_TITLE_RUNG);
+    let ink_top = crate::ui::landing_hero::TEXT_TOP - (theme::logo::COMPACT_H_MAX - band);
     assert!(
-        ink_top >= crate::ui::widgets::TOP_BAR_BOTTOM - 0.01,
-        "a square emblem's ink starts at {ink_top}, the chrome ends at {}",
-        crate::ui::widgets::TOP_BAR_BOTTOM
+        ink_top >= crate::ui::landing_hero::CARD_INNER.y,
+        "a square emblem's ink starts at {ink_top}, the card's art starts at {}",
+        crate::ui::landing_hero::CARD_INNER.y
     );
-    // …and the block's head is still below the chrome, so no TEXT can reach it either.
-    assert!(crate::ui::landing_hero::TEXT_TOP > crate::ui::widgets::TOP_BAR_BOTTOM);
+    let lowest = crate::ui::landing_hero::CARD_INNER.y + crate::ui::landing_hero::CARD_INNER.h;
+    let block = crate::ui::landing_hero::TEXT_TOP + band + theme::space::MD + 34.0
+        + theme::space::SM + 3.0 * crate::ui::HERO_SYN_LEAD + theme::space::LG + HERO_CTRL_D;
+    assert!(
+        block <= lowest - 40.0,
+        "the block's foot {block} must keep clear of the card's foot {lowest}"
+    );
 }
 
 #[test]
@@ -913,7 +993,8 @@ fn every_settled_row_keeps_its_focused_label_block_above_the_overscan_bottom() {
                 settled_scroll(rows, focus_row, from_below(rows)),
             ] {
                 let row_y = GRID_TOP_Y + shelf_top_settled(focus_row, focus_row) - scroll;
-                assert!(row_y + CARD_DY + CARD_H + card_row::UNDER_LABEL_H <= SCR_H - MARGIN_Y);
+                // The tallest row of THIS page is the reference's 240x360 poster.
+                assert!(row_y + CARD_DY + 360.0 + card_row::UNDER_LABEL_H <= SCR_H - MARGIN_Y);
             }
         }
     }
@@ -1821,7 +1902,7 @@ fn loading_has_no_phantom_hero_and_terminal_status_has_one_action() {
             Step::Edge
         ));
         assert_eq!(
-            Focusable::<TestHost>::group_of(&s, &HERO_INFO_ELEM, &context),
+            Focusable::<TestHost>::group_of(&s, &HERO_CARD_ELEM, &context),
             None
         );
     }
@@ -2112,12 +2193,14 @@ fn a_shelf_heading_on_screen_is_drawn_while_its_cards_are_still_below_the_edge()
     assert!(!drawn(&s), "a shelf entirely below the screen draws nothing");
 }
 
-/// **Continue Watching is a poster row like every other shelf** (the owner's 2026-11-10 pass:
-/// "alinear para que TODAS se vean igual"). It was the app's one landscape row, and the Library's
-/// own deck shelf had already disagreed with it for months. What stays the deck's own is its
-/// BEHAVIOUR, not its tile: it plays on OK and its label leads with the amber triangle.
+/// **The deck is the reference's landscape card and every other shelf its poster.** This REPLACES
+/// the owner's 2026-11-10 verdict ("alinear para que TODAS se vean igual"), and the replacement is
+/// the same owner's: the Litefin comp draws "Continuar viendo" as 400x225 stills with an 8px
+/// bar and "Añadido recientemente" as 240x360 posters (`plan: litefin-redesign`, phase 2). What
+/// stays the deck's own either way is its BEHAVIOUR: it plays on OK and its label leads with the
+/// play glyph.
 #[test]
-fn continue_watching_is_a_poster_row_like_every_other_shelf() {
+fn the_deck_is_the_references_landscape_card_and_the_shelves_its_posters() {
     let _guard = crate::testlock::serial();
     let mut state = crate::catalog::CatalogState::default();
     let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
@@ -2129,17 +2212,285 @@ fn continue_watching_is_a_poster_row_like_every_other_shelf() {
         .iter()
         .position(|r| r.identity == HomeHubIdentity::ContinueWatching)
         .expect("the demo library seeds Continue Watching");
-    assert_eq!(s.row_card(cw), (CARD_W, CARD_H), "the deck wears the shared poster");
-    assert_eq!(s.row_card_dy(cw), CARD_DY, "no shorter art to sit on the band's foot");
+    assert_eq!(s.row_card(cw), (400.0, 225.0), "the reference's landscape still");
+    let bar = s.row_style(cw).bar.expect("the deck states its own bar");
+    assert_eq!(bar.h, 8.0, "8px, the reference's own height");
+    assert_eq!(bar.ink, crate::ui::theme::RESUME_FILL, "one progress colour in the whole app (#629)");
     let poster = s
         .rows
         .iter()
         .position(|r| r.identity != HomeHubIdentity::ContinueWatching)
         .unwrap_or(usize::MAX);
-    assert_eq!(s.row_card(poster), (CARD_W, CARD_H));
-    assert_eq!(
-        s.row_pitch(cw),
-        s.row_pitch(poster),
-        "one stride for the whole stack: this is the alignment the owner asked for"
+    assert_eq!(s.row_card(poster), (240.0, 360.0), "the reference's poster");
+    assert!(s.row_style(poster).bar.is_none(), "a poster carries no bar");
+    // Both start where their band does: the page is a stack of sections, not a column of labels
+    // pretending to share a baseline across differently-sized rows.
+    assert_eq!(s.row_card_dy(cw), CARD_DY);
+    assert_eq!(s.row_card_dy(poster), CARD_DY);
+    // **Each row takes the space it needs.** The pitch is per row, built from that row's own card,
+    // so the shorter deck does not leave a poster-sized hole under itself; the tallest row's slot
+    // is the one `HOME_PITCH` names, and it is what the clearances are graded against.
+    assert!(s.row_pitch(cw) < s.row_pitch(poster),
+        "the deck's slot is its own height: {} vs {}", s.row_pitch(cw), s.row_pitch(poster));
+    assert_eq!(s.row_pitch(poster), HOME_PITCH);
+}
+
+// ---- "Mis medios" ------------------------------------------------------------------------------
+//
+// The row is built from the retained Browse directory, so these tests need a host that publishes
+// ONE. `TestHost` carries hubs only (the row's default is `None`); `RowHost` carries the pair.
+
+#[derive(Clone, PartialEq, Eq)]
+struct RowArg;
+impl LogicalState for RowArg {
+    fn write(&self, c: &mut Canon) { c.u32(0); }
+    fn probe(&self, _: &mut String) {}
+}
+impl ScreenArg for RowArg {
+    fn chrome(&self) -> Chrome { Chrome::TabBar }
+    fn id(&self) -> ScreenId { ScreenId(801) }
+    fn title(&self) -> Option<&str> { None }
+    fn same_instance(&self, other: &Self) -> bool { self == other }
+}
+
+struct RowHost;
+
+impl Host for RowHost {
+    type Arg = RowArg;
+    type Fx = AppFx;
+    type Msg = super::super::registry::AppMsg;
+    type Elem = u32;
+    type Views<'a> = (HubsView<'a>, crate::stores::browse::DirectoryView<'a>);
+    type Init = super::super::family::NoInit;
+    type Memory = PageMemory;
+}
+
+impl HomeLike for RowHost {
+    fn hubs<'a>(cx: &Cx<'a, Self>) -> HubsView<'a> { cx.views.0 }
+    fn browse_directory<'a>(cx: &Cx<'a, Self>)
+        -> Option<crate::stores::browse::DirectoryView<'a>> { Some(cx.views.1) }
+}
+
+fn row_cx<'a>(hubs: HubsView<'a>, dir: crate::stores::browse::DirectoryView<'a>)
+    -> Cx<'a, RowHost> {
+    static MEASURE: FixtureMeasure = FixtureMeasure;
+    Cx {
+        views: (hubs, dir),
+        tick: Tick::default(),
+        measure: &MEASURE,
+        press: PressRead::default(),
+        focus: FocusRead::default(),
+        owner: InputOwner::Entry(EntryId(7)),
+    }
+}
+
+fn row_step(s: &mut HomeScreen, hubs: HubsView<'_>,
+    dir: crate::stores::browse::DirectoryView<'_>, event: &ScreenEvent<RowHost>)
+    -> (Handled, Vec<Stamped<RowHost>>) {
+    let context = row_cx(hubs, dir);
+    let mut out = Vec::new();
+    let mut present = crate::ui::present::Present::new();
+    let _ = {
+        let mut fx = Effects::new(&mut out, crate::ui::machine::MachineId::Instance(InstanceId(9)),
+            &mut present);
+        Machine::<RowHost>::step(s, event, &context, &mut fx)
+    };
+    (Handled::Yes, out)
+}
+
+fn has_tab(out: &[Stamped<RowHost>], want: HomeTab) -> bool {
+    out.iter().any(|stamped| matches!(&stamped.fx,
+        Fx::App(AppFx::Home(HomeReq::Tab(tab))) if *tab == want))
+}
+
+/// A directory with two Movie libraries and one Show: the row names the libraries the server has,
+/// one card per DESTINATION — a second movie library would open the same section, so it does not
+/// get a card that promises otherwise.
+fn row_directory() -> crate::stores::browse::DirectorySnapshot {
+    use crate::stores::browse::{DirectorySnapshot, SecKind, SectionView, SrcRow};
+    let section = |i: usize, kind: SecKind, title: &str| SectionView {
+        sid: Some(crate::registry::ServerId::from_raw(1)),
+        key: i as i64 + 1,
+        kind,
+        row: SrcRow { section: i, title: title.into(), pinned: true, ..Default::default() },
+    };
+    DirectorySnapshot::fixture(7, 0, vec![
+        section(0, SecKind::Movie, "Peliculas"),
+        section(1, SecKind::Show, "Series"),
+        section(2, SecKind::Movie, "Animacion"),
+    ])
+}
+
+#[test]
+fn my_media_names_one_card_per_library_kind() {
+    let _guard = crate::testlock::serial();
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 4, crate::catalog::HubState::Ready);
+    let hubs = crate::catalog::hubs_snapshot(&state);
+    let dir = row_directory();
+    let mut s = HomeScreen::new(EntryId(7), InstanceId(9));
+    s.sync_catalog(&row_cx(hubs.view(), dir.view()));
+    assert_eq!(s.libraries.len(), 2, "one card per destination, not per section");
+    assert_eq!(s.libraries[0].title, "Peliculas");
+    assert_eq!(s.libraries[0].tab, HomeTab::Movies);
+    assert_eq!(s.libraries[1].title, "Series");
+    assert_eq!(s.libraries[1].tab, HomeTab::Shows);
+}
+
+/// **A library card wears the library's own cover when the server has one** (#545): the card
+/// carries the `view_image_path` of its section's UserView (the Jellyfin-generated library image
+/// the official client shows), and an artless library keeps its kind's gradient (empty thumb).
+/// **The cover already spells the library's name** (owner, 2026-12-16: "películas y series en
+/// home están escritas dos veces, una encima de otra"): a card that painted the server's cover
+/// must not paint our 40/600 label over it; an artless card keeps its own label.
+#[test]
+fn a_library_cover_takes_no_overlay_label() {
+    let card = LibraryCard {
+        tab: HomeTab::Movies,
+        title: "Películas".to_owned(),
+        thumb: "lib-cover".to_owned(),
+    };
+    assert_eq!(crate::screens::home::library_overlay_label(&card, true), None,
+        "the cover carries the name; no second copy on top");
+    assert_eq!(crate::screens::home::library_overlay_label(&card, false), Some("Películas"),
+        "the gradient fallback still names its library");
+}
+
+#[test]
+fn my_media_carries_the_library_cover_when_the_server_has_one() {
+    use crate::stores::browse::{DirectorySnapshot, SecKind, SectionView, SrcRow};
+    let _guard = crate::testlock::serial();
+    let sid = crate::jellyfin::SERVER_ID;
+    let cover_key = crate::jellyfin::browse::key_for_view("guid-home-cover-library");
+    crate::jellyfin::browse::remember_view_image(
+        cover_key,
+        Some("/Items/lib-1/Images/Primary?tag=abc".into()),
     );
+    let section = |key: i64, kind: SecKind, title: &str| SectionView {
+        sid: Some(sid),
+        key,
+        kind,
+        row: SrcRow { section: 0, title: title.into(), pinned: true, ..Default::default() },
+    };
+    let dir = DirectorySnapshot::fixture(7, 0, vec![
+        section(cover_key, SecKind::Movie, "Peliculas"),
+        section(999_999, SecKind::Show, "Series"),
+    ]);
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 4, crate::catalog::HubState::Ready);
+    let hubs = crate::catalog::hubs_snapshot(&state);
+    let mut s = HomeScreen::new(EntryId(7), InstanceId(9));
+    s.sync_catalog(&row_cx(hubs.view(), dir.view()));
+    assert_eq!(s.libraries.len(), 2);
+    assert_eq!(s.libraries[0].thumb, "/Items/lib-1/Images/Primary?tag=abc",
+        "the Movies card carries its library's own cover");
+    assert!(s.libraries[1].thumb.is_empty(),
+        "a library with no image keeps its kind's gradient");
+    crate::jellyfin::browse::remember_view_image(cover_key, None);
+}
+
+#[test]
+fn my_media_cards_open_their_kinds_destination() {
+    let _guard = crate::testlock::serial();
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 4, crate::catalog::HubState::Ready);
+    let hubs = crate::catalog::hubs_snapshot(&state);
+    let dir = row_directory();
+    let mut s = HomeScreen::new(EntryId(7), InstanceId(9));
+    s.sync_catalog(&row_cx(hubs.view(), dir.view()));
+    let (_, out) = row_step(&mut s, hubs.view(), dir.view(),
+        &ScreenEvent::Activate(LIBRARY_ELEM));
+    assert!(has_tab(&out, HomeTab::Movies), "the first card opens Movies");
+    let (_, out) = row_step(&mut s, hubs.view(), dir.view(),
+        &ScreenEvent::Activate(LIBRARY_ELEM + 1));
+    assert!(has_tab(&out, HomeTab::Shows), "the second card opens Shows");
+}
+
+#[test]
+fn my_media_cards_are_their_own_focus_group_and_stop_being_one_once_the_grid_owns_the_panel() {
+    let _guard = crate::testlock::serial();
+    let mut state = crate::catalog::CatalogState::default();
+    let adapter = std::sync::Arc::new(crate::catalog::CatalogAdapter::default());
+    crate::catalog::seed_for_test(&mut state, &adapter, 4, crate::catalog::HubState::Ready);
+    let hubs = crate::catalog::hubs_snapshot(&state);
+    let dir = row_directory();
+    let mut s = HomeScreen::new(EntryId(7), InstanceId(9));
+    s.sync_catalog(&row_cx(hubs.view(), dir.view()));
+    s.layout_grid();
+    let cx = row_cx(hubs.view(), dir.view());
+    let mut groups = Vec::new();
+    Focusable::<RowHost>::groups(&s, &cx, &mut groups);
+    let row = groups.iter().find(|g| g.id == LIBRARY_GROUP)
+        .expect("the row is a group of its own");
+    assert_eq!(row.len, 2, "one element per card");
+    // Its placement is the reference's grid: four columns, this card's own.
+    let placed = Focusable::<RowHost>::place(&s, &LIBRARY_ELEM, &cx, At::SpringTarget)
+        .expect("the card is placed");
+    let want = crate::ui::landing_hero::library_card(0);
+    assert_eq!((placed.rect.x, placed.rect.y), (want.x, want.y),
+        "the card sits where the geometry says");
+    let second = crate::ui::landing_hero::library_card(1);
+    assert_eq!(second.x, want.x + want.w + crate::ui::landing_hero::LIBRARY_GAP,
+        "…and the next column is one gap away");
+    // DIVE: the row is part of the page's HEAD, so it stops being a focus stop.
+    s.snap.jump(1.0);
+    let mut groups = Vec::new();
+    Focusable::<RowHost>::groups(&s, &cx, &mut groups);
+    assert!(groups.iter().all(|g| g.id != LIBRARY_GROUP),
+        "a row that is drawn out must not hold the remote");
+    let mut links = Vec::new();
+    <HomeScreen as crate::ui::screen::Screen<RowHost>>::links(&s, &mut links);
+    assert!(links.iter().any(|l| l.from == HERO_GROUP && l.dir == Dir::Down
+        && s.rows.first().is_some_and(|r| r.group == l.to)),
+        "DOWN from the hero goes straight to the shelves once the row is gone");
+}
+
+/// **The reference's identity row, as parts**: the year and the runtime are text, the age rating,
+/// the file's quality and the genres are chips, and the quality speaks the SAME vocabulary the
+/// detail hero and the version picker use.
+#[test]
+fn the_hero_meta_row_is_the_reference_chips() {
+    let movie = CatalogMovie {
+        title: "Sintel".into(),
+        year: 2010,
+        rating: "PG".into(),
+        genres: vec!["Animation".into(), "Fantasy".into()],
+        dur_ns: 15 * 60 * 1_000_000_000,
+        width: 1920,
+        height: 1080,
+        ..Default::default()
+    };
+    let row = HeroMeta::of(&movie);
+    assert_eq!(row.year.as_deref(), Some("2010"));
+    assert_eq!(row.runtime.as_deref(), Some("15 min"));
+    assert_eq!(row.rating.as_deref(), Some("PG"));
+    assert_eq!(row.quality.as_deref(), Some("1080p"),
+        "the frame's WIDTH, the same fallback the picker badges with");
+    assert_eq!(row.genres.as_deref(), Some("Animation \u{b7} Fantasy"));
+    // An item whose payload carried nothing claims nothing: no empty chips.
+    let bare = HeroMeta::of(&CatalogMovie::default());
+    assert!(bare.year.is_none() && bare.rating.is_none() && bare.quality.is_none()
+        && bare.genres.is_none());
+    // A 4K file says so, and a portrait phone clip reads as SD rather than as a blank chip.
+    let uhd = HeroMeta::of(&CatalogMovie { width: 3840, height: 2160, ..movie.clone() });
+    assert_eq!(uhd.quality.as_deref(), Some("4K"));
+    let sd = HeroMeta::of(&CatalogMovie { width: 640, height: 360, ..movie });
+    assert_eq!(sd.quality.as_deref(), Some("SD"));
+    // The genres are the part the row drops when it would run off the panel.
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let mut long = HeroMeta::of(&CatalogMovie {
+        year: 2010,
+        rating: "PG".into(),
+        width: 1920,
+        height: 1080,
+        genres: (0..12).map(|i| format!("Genre{i}")).collect(),
+        dur_ns: 15 * 60 * 1_000_000_000,
+        ..Default::default()
+    });
+    long.genres = Some((0..12).map(|i| format!("Genre{i}")).collect::<Vec<_>>().join(" \u{b7} "));
+    assert!(long.width(&measure, false) > long.width(&measure, true),
+        "dropping the genres must actually make the row narrower");
 }

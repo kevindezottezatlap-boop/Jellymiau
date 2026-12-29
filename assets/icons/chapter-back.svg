@@ -1,0 +1,14 @@
+<!-- A bar and two triangles pointing LEFT — PREVIOUS CHAPTER, the player transport's
+     chapter-back disc.
+
+     Distinct from `skip-next.svg` on purpose: that one is a single triangle plus a bar and means
+     "leave this item for the next episode". A chapter hop stays INSIDE the item, so it carries the
+     doubled triangle (a jump, not a play) and the bar on the far side, and the two marks cannot be
+     mistaken for each other in one row at three metres. That discriminability rule is the one that
+     keeps `restart.svg` next to `play-start.svg` (see `Icon::Restart`).
+
+     Geometry: the transport band (y 5..19). Bar 2 wide at x 4.3..6.3, rect as its own element
+     with `rx` — permitted for `skip-next.svg`'s reason, it does not touch the triangles, so there
+     is no join for the alpha composite to crease along. Triangles: bases at x 13.7 and 19.7, apexes
+     at x 8.3 and 14.3 on y 12. Ink runs 4.3..19.7, centred on the viewBox. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M13.7 5L13.7 19L8.3 12z M19.7 5L19.7 19L14.3 12z"/><rect x="4.3" y="5" width="2" height="14" rx="1"/></svg>

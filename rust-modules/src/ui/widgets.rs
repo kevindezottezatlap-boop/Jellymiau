@@ -108,7 +108,7 @@ impl Glass {
 /// bar above it still read as one family of object.
 ///
 /// `field` is `None`, or not latched yet (the first frame, a refused sample, a panel over the video
-/// plane): the flat near-opaque sheet ([`theme::PANEL_TOP`]/[`theme::PANEL_BOT`]) with the same rim.
+/// plane): the flat near-opaque sheet ([`theme::panel_top()`]/[`theme::panel_bot()`]) with the same rim.
 /// Never a blank, and never the frost alone — [`theme::PANEL_FROST_TOP`] is only legal over the
 /// field it is frosting.
 ///
@@ -128,7 +128,7 @@ pub(crate) fn panel_ground(
     let (top, bot) = if drew {
         panel_frost()
     } else {
-        (theme::PANEL_TOP, theme::PANEL_BOT)
+        (theme::panel_top(), theme::panel_bot())
     };
     crate::ui::profile::phase("panel.frost", || {
         p.rect_rimmed(r, radius, top, bot, theme::GLASS_RIM, boost);
@@ -278,6 +278,11 @@ pub(crate) enum Art<'a> {
         key: &'a str,
         res: (c_int, c_int),
     },
+    /// A LANDSCAPE tile of a real catalog row that is NOT an episode — the detail page's Related
+    /// shelf. Resolves the item's backdrop first, its poster as the fallback ([`backdrop_key`]),
+    /// so a title with no landscape image still draws something readable. Wears the resume bar the
+    /// caller asks for and, like [`Art::Still`], no watched disc: one mark per landscape tile.
+    Landscape(Option<&'a CatalogMovie>),
 }
 
 impl Art<'_> {
@@ -286,6 +291,7 @@ impl Art<'_> {
         let (owner, sid, key, kind) = match self {
             Self::Poster(Some(m)) => (*m as *const CatalogMovie as usize, m.sid, m.thumb.as_str(), 0u8),
             Self::Still(Some(m)) => (*m as *const CatalogMovie as usize, m.sid, still_key(m), 1),
+            Self::Landscape(Some(m)) => (*m as *const CatalogMovie as usize, m.sid, backdrop_key(m), 4),
             // A path's ADDRESS is not an identity. The player republishes its whole session every
             // frame (`Bridge::publish_playback`), so the `String` behind this `&str` is a fresh
             // allocation each time and an address-keyed identity never matches twice: the placement
@@ -295,7 +301,7 @@ impl Art<'_> {
             // what two draws of the same object in one frame are.
             Self::Thumb { sid, key, .. } => (0, *sid, *key, 2),
             Self::Person { sid, key, .. } => (0, *sid, *key, 3),
-            Self::Poster(None) | Self::Still(None) => return None,
+            Self::Poster(None) | Self::Still(None) | Self::Landscape(None) => return None,
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (sid.raw(), key, kind).hash(&mut hash);
@@ -339,6 +345,19 @@ pub(crate) fn still_key(m: &CatalogMovie) -> &str {
         &m.thumb
     } else {
         &m.art
+    }
+}
+
+/// **Which artwork a LANDSCAPE tile of a non-episode row draws, in order of preference.** The
+/// item's own backdrop (16:9), then its poster as the last resort — a title with no landscape
+/// image still draws something readable, cover-cropped to the tile. The mirror of [`still_key`]'s
+/// episode-first order: a movie or show has no `still`, so this leads with `art` instead of the
+/// poster `still_key` would substitute first.
+pub(crate) fn backdrop_key(m: &CatalogMovie) -> &str {
+    if !m.art.is_empty() {
+        &m.art
+    } else {
+        &m.thumb
     }
 }
 
@@ -523,7 +542,7 @@ pub(crate) fn still_overlay(
         measure,
     );
     if let Some(frac) = bar {
-        crate::ui::card_row::resume_bar(p, card, frac, rad);
+        crate::ui::card_row::resume_bar(p, card, frac, rad, None);
     }
 }
 
@@ -538,7 +557,7 @@ pub(crate) fn poster_label(
     text: &str,
     measure: &dyn crate::ui::machine::Measure,
 ) {
-    if text.is_empty() { return; }
+    if text.is_empty() || crate::route::card_labels() == 2 { return; }
     const INSET_X: f32 = 16.0;
     const INSET_BOT: f32 = 14.0;
     const SCRIM_H: f32 = 72.0;
@@ -601,7 +620,7 @@ pub(crate) fn art_uv(art: &Art, tw: f32, th: f32, r: Rect) -> [f32; 4] {
 pub(crate) fn art_crop(art: &Art) -> crate::ui::Crop {
     match art {
         Art::Person { .. } => crate::ui::Crop::Headshot,
-        Art::Poster(_) | Art::Still(_) | Art::Thumb { .. } => crate::ui::Crop::Centre,
+        Art::Poster(_) | Art::Still(_) | Art::Landscape(_) | Art::Thumb { .. } => crate::ui::Crop::Centre,
     }
 }
 
@@ -616,6 +635,7 @@ pub(crate) fn resolve_card_art(p: Painter, rect: Rect, art: &Art<'_>) -> (u32, f
     let image = match art {
         Art::Poster(m) => m.map(|m| resolve_tex_wh_on(m.sid, &m.thumb, POSTER_RES.0, POSTER_RES.1, 0)).unwrap_or((0, 0.0, 0.0)),
         Art::Still(m) => m.map(|m| resolve_tex_wh_on(m.sid, still_key(m), STILL_RES.0, STILL_RES.1, 0)).unwrap_or((0, 0.0, 0.0)),
+        Art::Landscape(m) => m.map(|m| resolve_tex_wh_on(m.sid, backdrop_key(m), STILL_RES.0, STILL_RES.1, 0)).unwrap_or((0, 0.0, 0.0)),
         Art::Thumb { sid, key, res } | Art::Person { sid, key, res } => resolve_tex_wh_on(*sid, key, res.0, res.1, 0),
     };
     #[cfg(feature = "devtriggers")]
@@ -689,7 +709,7 @@ pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, s
             // of them).
             if let Some(m) = m {
                 if poster_mark(m) == PosterMark::Watched {
-                    watched_mark(p, r, rad);
+                    draw_watched_disc(p, r, if focused { scale } else { 1.0 });
                 }
             }
         }
@@ -731,6 +751,19 @@ pub(crate) fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, s
             // The row is still carried rather than dropped back to `Art::Thumb`: `still_key`'s
             // fallback chain is a property of the ITEM, and the resume bar the caller draws needs
             // it too.
+            let _ = m;
+        }
+        // A LANDSCAPE tile of a non-episode row (the detail page's Related shelf): the item's
+        // backdrop, its poster as the fallback. Like `Still` it wears no watched disc — one mark per
+        // landscape tile, and the resume bar the caller draws is the in-progress one. Unlike `Still`
+        // it draws no on-tile scrim ground: the shelf's label hangs BELOW the tile, not on it.
+        Art::Landscape(m) => {
+            let (t, tw, th) = image;
+            if t != 0 {
+                p.tex_carded(t, art_uv(&art, tw, th, r), r, rad, theme::TINT_WHITE, f);
+            } else {
+                p.rect_sheened(r, rad, theme::SKELETON_TOP, theme::SKELETON_BOT);
+            }
             let _ = m;
         }
         Art::Person { key, .. } => {
@@ -815,6 +848,24 @@ pub(crate) fn poster_mark<T: crate::ui::tile::Tile + ?Sized>(m: &T) -> PosterMar
     }
 }
 
+/// **The watched disc a poster wears** — the reference's 40px accent circle with a dark tick, in
+/// its top-right corner (`position: absolute; top: 12px; right: 12px`).
+///
+/// A STATEMENT, not a control: it says the item is DONE, which is why it is
+/// [`PosterMark::Watched`] and not "not unwatched" (see [`poster_mark`]). The caller decides
+/// whether the tile earns it; this only draws it, at the scale the tile was built with so it
+/// rides a focus pop instead of sliding out of its corner.
+pub(crate) fn draw_watched_disc(p: Painter, card: Rect, s: f32) {
+    let d = 40.0 * s;
+    let inset = 12.0 * s;
+    let disc = Rect::new(card.x + card.w - d - inset, card.y + inset, d, d);
+    p.rect(disc, d * 0.5, theme::accent(), theme::accent(), 0.0);
+    let glyph = d * 0.56;
+    crate::ui::icons::draw(p, crate::ui::icons::Icon::Check,
+        Rect::new(disc.x + (d - glyph) * 0.5, disc.y + (d - glyph) * 0.5, glyph, glyph),
+        theme::ink_on_accent());
+}
+
 /// The same three states asked as the **write-verb** question: which ends of the watch range can
 /// this row still be sent to — i.e. whether a menu offers *Mark as Watched*, *Mark as Unwatched*, or
 /// BOTH ([`crate::screens::item_menu`]'s state group).
@@ -874,95 +925,6 @@ pub(crate) fn mark_unwatched_verb() -> &'static str { crate::i18n::msg::widgets_
 /// what that surface has to tell apart.
 pub(crate) fn play_from_start_verb() -> &'static str { crate::i18n::msg::widgets_action_play_start() }
 pub(crate) fn play_trailer_verb() -> &'static str { crate::i18n::msg::widgets_action_play_trailer() }
-
-/// The **watched tick** on a poster, as fractions of the tile's DRAWN width: the tick's box, its
-/// corner inset, then the veil's box. Anchored on the design system's `ArtTile` — a 26px tick inset
-/// 12px under a 104px corner veil, on a 250-wide poster — and held as ratios rather than pixels so
-/// the whole mark rides the focus pop as one object (a fixed 26px tick inside a tile growing to 1.09
-/// visibly shrinks and drifts inward). The component's second rung (20px/76px on a tile under 200
-/// wide) has no poster in this product: every poster shelf, the Library grid and Related are all
-/// `consts::CARD_W` 250.
-const TICK_RATIO: f32 = 26.0 / 250.0;
-const TICK_INSET: f32 = 12.0 / 250.0;
-const VEIL_RATIO: f32 = 104.0 / 250.0;
-/// The tick's drop shadow, as fractions of the TICK's box (the design's `0 2px 7px`).
-const TICK_SHADOW_BLUR: f32 = 7.0 / 26.0;
-const TICK_SHADOW_DY: f32 = 2.0 / 26.0;
-/// Where the veil's falloff reaches zero, as a fraction of its box — CSS
-/// `radial-gradient(72% 72% at 100% 0%, veil, transparent 70%)` resolves to `.72 × .70`.
-const VEIL_EXTENT: f32 = 0.72 * 0.70;
-/// The veil texture's resolution. A power of two (NPOT sampling is a documented Mali trap) and far
-/// finer than the ~52px of falloff it is stretched across, so the ramp is smooth under GL_LINEAR.
-const VEIL_TEX_PX: usize = 64;
-/// A safe atomic rather than `static mut`: the texture NAME is a plain `u32` (GL's `c_uint`,
-/// identical on every platform this targets), written once on the 0→nonzero transition below and
-/// read everywhere else — the same shape the diagnostic counters already uses in this file.
-static VEIL_TEX: AtomicU32 = AtomicU32::new(0);
-
-/// The corner **veil** texture: white RGB with a radial alpha falloff peaking at the TOP-RIGHT
-/// corner, generated once and reused at every size. It is a texture rather than geometry because the
-/// renderer has no radial gradient, and the two alternatives both fail on this shape: a `grad4` quad
-/// is bilinear and, worse, square — it would spill past the tile's 14px corner ARC onto the shelf at
-/// full strength, exactly where the mark is strongest; and stepping it as N rounded-rect bands (the
-/// `art_scrim` fallback) is what `hero_scrim`'s doc already rejected for a field this wide, at a visible
-/// alpha staircase with `GL_DITHER` off. `Painter::tex` takes a corner radius, so ONE draw of this
-/// gets the tile's own silhouette for free — the veil's other three corners live in fully
-/// transparent territory, so rounding them changes nothing.
-fn veil_tex() -> std::os::raw::c_uint {
-    let cached = VEIL_TEX.load(Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-    let n = VEIL_TEX_PX;
-    let mut px = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            // distance from the top-right corner, in units of the box's width
-            let dx = (n - 1 - x) as f32 / (n - 1) as f32;
-            let dy = y as f32 / (n - 1) as f32;
-            let a = (1.0 - (dx * dx + dy * dy).sqrt() / VEIL_EXTENT).clamp(0.0, 1.0);
-            let i = (y * n + x) * 4;
-            px[i] = 255;
-            px[i + 1] = 255;
-            px[i + 2] = 255;
-            px[i + 3] = (a * 255.0).round() as u8;
-        }
-    }
-    let tex = crate::gfx::upload_rgba(0, n as std::os::raw::c_int, n as std::os::raw::c_int, px.as_ptr());
-    VEIL_TEX.store(tex, Relaxed);
-    tex
-}
-
-/// The **watched** mark on a poster: a corner veil, then a bare tick over it. `card` is the rect
-/// actually drawn (the SCALED one while the tile is popped) and `rad` its corner radius, which the
-/// veil is masked to so nothing lands outside the tile's own silhouette.
-///
-/// No disc and no plate — the artwork stays visible and only the falloff touches it. The white tick
-/// carries no contrast of its own, so legibility is the veil's job with the tick's own soft shadow
-/// inside it; between them the mark holds on a snowfield and on a black-and-white title card, which
-/// is the case that decided against a bare tick alone.
-pub(crate) fn watched_mark(p: Painter, card: Rect, rad: f32) {
-    let v = card.w * VEIL_RATIO;
-    p.tex(
-        veil_tex(),
-        Rect::new(card.x + card.w - v, card.y, v, v),
-        rad,
-        theme::TILE_MARK_VEIL,
-    );
-    // Quantized to 4px so the focus pop reuses a handful of cached masks instead of rasterizing +
-    // uploading one per rounded pixel, and proportional to the DRAWN tile so the mark rides the pop.
-    let d = ((card.w * TICK_RATIO) / 4.0).round() * 4.0; // 24px on a 250 card (26 → nearest rung)
-    let ins = card.w * TICK_INSET;
-    let tick = Rect::new(card.x + card.w - ins - d, card.y + ins, d, d);
-    p.shadow(
-        tick,
-        d * 0.5,
-        d * TICK_SHADOW_BLUR,
-        d * TICK_SHADOW_DY,
-        theme::TILE_MARK_SHADOW,
-    );
-    crate::ui::icons::draw(p, crate::ui::icons::Icon::Check, tick, theme::TILE_MARK_INK);
-}
 
 /// Person-glyph box as a fraction of a headshot tile — the [`Art::Person`] fallback's one ratio.
 /// Deliberately TIGHTER than [`DISC_ICON_RATIO`] (0.54, the ratio every disc *control* glyph uses,
@@ -1179,7 +1141,8 @@ const SCRIM_CORNER_BANDS: usize = 3;
 ///   sum came out brighter than either one alone: a 1–2px light fleck at the corner, which pulsed as
 ///   the focus pop moved the geometry. Splitting the band at the played fraction removes the overlap
 ///   rather than trying to tune around it.
-pub(crate) fn progress_bar(p: Painter, card: Rect, rad: f32, h: f32, frac: f32) {
+pub(crate) fn progress_bar(p: Painter, card: Rect, rad: f32, h: f32, frac: f32, ink: [f32; 4],
+    track: bool) {
     let snap = |y: f32| crate::gfx::snap(y + p.dy) - p.dy;
     let bottom = card.y + card.h;
     let top = snap(bottom - h.min(card.h));
@@ -1194,9 +1157,9 @@ pub(crate) fn progress_bar(p: Painter, card: Rect, rad: f32, h: f32, frac: f32) 
         .clamp(card.x, right);
     if split > card.x {
         p.clip(Rect::new(card.x, top, split - card.x, bottom - top));
-        p.rrect(card, rad, rad, theme::RESUME_FILL);
+        p.rrect(card, rad, rad, ink);
     }
-    if split < right {
+    if track && split < right {
         p.clip(Rect::new(split, top, right - split, bottom - top));
         p.rrect(card, rad, rad, theme::RESUME_TRACK);
     }
@@ -1957,10 +1920,12 @@ pub(crate) fn art_scrim(p: Painter, card: Rect, rad: f32, h: f32, a: f32) {
 /// completely alone: that is the side of the picture the composition is usually about.
 const HERO_SCRIM_W: f32 = 0.98 * crate::ui::consts::SCR_W; // 1882 — the copy column now starts right of a 540px poster, so the wedge has to reach the right edge
 
-/// Where the wedge starts feathering in. Clears the tab track's own band ([`TOP_BAR_Y`] 62 +
-/// [`TAB_PILL_H`] 60 + [`TAB_TRACK_PAD`] 8 = 130) by 32px: the top chrome owns its legibility with
-/// its own dark capsule (`draw_tab_row`) and must not get a second treatment stacked under it.
-const HERO_SCRIM_TOP: f32 = 0.13 * crate::ui::consts::SCR_H; // 140
+/// Where the wedge starts feathering in. It now begins at the top edge of the frame (0): the
+/// owner's #497 pass wants the scrim to cover the hero art all the way up, so the raw backdrop no
+/// longer shows through behind the top chrome. The wedge feathers from nothing at y=0 to full at
+/// [`HERO_SCRIM_KNEE`], which is what lets it stay a pure function of x for every row at or below
+/// the knee — the legibility contract is graded on exactly that shape.
+const HERO_SCRIM_TOP: f32 = 0.0;
 /// Where the wedge reaches full strength — and the seam between its two quads, named once so the
 /// pair is watertight by construction. It sits above every hero TEXT anchor, which is what lets
 /// [`hero_scrim_a`] be a function of x alone.
@@ -2346,10 +2311,61 @@ pub(crate) fn hero_ground(
     p.hero_ground(tex, r, art_a, ramp, hero_ground_wedge(strength));
 }
 
+/// **The Butaca wordmark, uploaded once.**
+///
+/// The Litefin bar leads with the brand: the supplied `butaca-name.png` (1418x400, the wordmark
+/// with its violet-to-blue gradient) at [`WORDMARK_H`], on the header's 72px margin. The asset is
+/// decoded here rather than through `ui::tex`, which is keyed by server and reserved for the
+/// server's own artwork.
+///
+/// One decode of 17 KB on the first frame that draws the bar, and never again: the login screen
+/// does the same in its `prepare`, and a bar drawn later must not stat a file per paint. A missing
+/// asset answers `None` and the bar simply leads with the pill group, which is the same failure the
+/// login degrades to.
+pub(crate) fn wordmark_tex() -> Option<(u32, f32, f32)> {
+    use std::sync::OnceLock;
+    static TEX: OnceLock<Option<(u32, f32, f32)>> = OnceLock::new();
+    *TEX.get_or_init(|| {
+        let png = std::fs::read(crate::paths::in_app_dir("butaca-name.png")).ok()?;
+        let (mut w, mut h): (std::os::raw::c_int, std::os::raw::c_int) = (0, 0);
+        let px = crate::img::img_decode_rgba(png.as_ptr(), png.len() as _, None, &mut w, &mut h);
+        if px.is_null() {
+            return None;
+        }
+        let tex = crate::img::img_upload_rgba(px, w, h);
+        crate::img::img_free(px);
+        (tex != 0).then(|| (tex, w.max(0) as f32, h.max(0) as f32))
+    })
+}
+
+/// The wordmark's drawn height: the reference's 44px brand mark, with the name inside it.
+pub(crate) const WORDMARK_H: f32 = 40.0;
+/// The supplied `butaca-name.png` aspect ratio (1418x400), so the bar can reserve the brand's
+/// real width instead of an oversized box.
+const WORDMARK_ASPECT: f32 = 1418.0 / 400.0;
+/// The logo's drawn width at [`WORDMARK_H`].
+pub(crate) const WORDMARK_W: f32 = WORDMARK_H * WORDMARK_ASPECT;
+
+/// Paint the wordmark on the bar's left margin, centred on its line.
+pub(crate) fn draw_wordmark(p: Painter) {
+    let Some((tex, w, h)) = wordmark_tex() else { return };
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let width = WORDMARK_H * w / h;
+    let r = Rect::new(
+        CHROME_MARGIN_X,
+        (TOP_BAR_H - WORDMARK_H) * 0.5,
+        width,
+        WORDMARK_H,
+    );
+    p.tex(tex, r, 0.0, theme::TEXT_PRIMARY);
+}
+
 /// The profile chip's diameter: ONE control height with the tab pills and the circle-button
 /// family, so the focused chip's capsule — the avatar plus [`TAB_TRACK_PAD`] all round — is
 /// exactly the tab-bar track's band, and the two sit concentric on the top chrome line.
-pub(crate) const CHIP_D: f32 = 46.0;
+pub(crate) const CHIP_D: f32 = 56.0;
 /// Avatar → name air inside the expanded chip, and the capsule's tail past the name. The tail is
 /// bigger so the name isn't crowded against the round end (the tab track reads the same: its own
 /// 8px inset plus the end pill's 18px label padding).
@@ -2371,27 +2387,30 @@ const CHIP_NAME_MAX: f32 = 320.0;
 /// top BAND, and the band's own material (the tab track) is inset the same [`TAB_TRACK_PAD`] from
 /// its pills. Written as `MARGIN_X` flat until 2026-08-23, which put the focused capsule's left edge
 /// at 88, i.e. 8px into the overscan exclusion zone, on the three screens that wear this bar.
+/// The back disc's diameter on a page that draws its own (`screens::detail`): the reference's
+/// 64px circle at the top-left corner of a barless header.
+pub(crate) const BACK_DISC_D: f32 = 64.0;
+
+/// See [`BACK_DISC_D`].
+pub(crate) const fn back_disc_h() -> f32 { BACK_DISC_D }
+
 pub(crate) const CHIP_FRAME: Rect = Rect::new(
-    CHROME_MARGIN_X,
+    crate::ui::consts::SCR_W - CHROME_MARGIN_X - CLOCK_W - CLOCK_GAP - CHIP_D,
     TOP_BAR_LINE_Y,
     CHIP_D,
     CHIP_D,
 );
 
-/// The active server's badge, immediately right of the Butaca wordmark. Hidden with one source.
-pub(crate) const INSTANCE_FRAME: Rect = Rect::new(
-    crate::ui::consts::MARGIN_X + 190.0,
+/// The bar's right-hand action discs — Settings and, to its left, Search (owner, 2026-12-16:
+/// "buscador junto con ajustes"). Same 56px circle and 16px gap as the mockup's right group
+/// (`#topbar` discs 56, gap 16), on the bar's own line, left of the profile chip.
+pub(crate) const TOP_DISC_D: f32 = CHIP_D;
+pub(crate) const TOP_DISC_GAP: f32 = CLOCK_GAP;
+pub(crate) const SEARCH_DISC_FRAME: Rect = Rect::new(
+    CHIP_FRAME.x - TOP_DISC_GAP - TOP_DISC_D,
     TOP_BAR_LINE_Y,
-    CHIP_D,
-    CHIP_D,
-);
-
-/// The Settings gear mirrors the profile chip at the right safe-area edge.
-pub(crate) const SETTINGS_GEAR_FRAME: Rect = Rect::new(
-    GEAR_X,
-    TOP_BAR_LINE_Y,
-    CHIP_D,
-    CHIP_D,
+    TOP_DISC_D,
+    TOP_DISC_D,
 );
 
 /// **The focused capsule's rect — the ONE expression, drawn and priced from the same place.**
@@ -2432,10 +2451,6 @@ pub(crate) enum TopFocus {
     Away,
     /// the profile chip
     Chip,
-    /// the Settings gear at the bar's right edge
-    Gear,
-    /// the active server badge beside the wordmark
-    Instance,
     /// a pill of the strip, by index (0 = Home)
     Pill(usize),
 }
@@ -2651,8 +2666,11 @@ pub(crate) fn profile_chip_with(p: Painter, data: ProfileChipRead<'_>, chip_expa
         // lets the nav start 20px to its right, so there is nothing here to widen into.
         let _ = (name_c, CHIP_NAME_GAP);
     }
-    // No lift: the comp's avatar is a flat disc with no focus face (see above).
-    let _ = (e,);
+    // The comp gives the avatar no focus face, which left the cursor invisible on it. It wears the
+    // ring every other round control does.
+    if e > 0.002 {
+        focus_ring(p.alpha(e), r, d * 0.5);
+    }
     let mut drew = false;
     if !thumb_s.is_empty() {
         let (t, tw, th) = resolve_tex_wh_on(crate::registry::current(), thumb_s, 128, 128, 0);
@@ -2800,7 +2818,12 @@ impl View for CircleButton {
     fn draw(&self, _e: &Env, p: Painter) {
         let base = self.frame;
         let r = base.scaled(self.scale);
-        let face = self.style.face(self.focused, self.ground, self.palette);
+        // **A disc's FACE only changes over video.** The reference's `.cb` (a disc on a page)
+        // marks focus with an outline and nothing else — its background is the resting one — while
+        // `.ob` (a transport disc over video) does take a white 16% film. Asking for the focused
+        // face on a page would paint the `.btn` plate on a control the reference never fills.
+        let plate_focused = self.focused && self.ground == ControlGround::Unkeyed;
+        let face = self.style.face(plate_focused, self.ground, self.palette);
         let ink = face.ink;
         // The DISC is the frame's HEIGHT, not its width: an unfurled control is a capsule, and
         // taking the radius and the glyph box off `w` would swell both as it opened. At rest the
@@ -2819,9 +2842,21 @@ impl View for CircleButton {
             plate.h * 0.5,
             face.top,
             face.body,
-            self.focused,
+            plate_focused,
             self.ground,
         );
+        // Focus is a ring in the accent: clear of the disc on a page, on its edge over video.
+        if self.focused {
+            let (w, off) = if self.ground == ControlGround::Unkeyed {
+                (theme::DISC_FOCUS_W, 0.0)
+            } else {
+                (theme::DISC_FOCUS_W, theme::DISC_FOCUS_OFFSET)
+            };
+            let col = theme::control_focus_ring();
+            let out = off + w * 0.5;
+            let ring = plate.inset(-out);
+            p.rring(ring, ring.h * 0.5, w, col);
+        }
         if let Some(icon) = self.icon {
             // vector glyph at the shared DISC_ICON_RATIO box, centred on the DISC: one ratio for
             // every round control in the app, and no state in which it moves.
@@ -2843,12 +2878,13 @@ impl View for CircleButton {
 
 /// The shared top-left Back control for a non-root page or a visible playback HUD.
 ///
-/// It deliberately reuses the account chip's frame and the circle-button family. Root tab pages
-/// keep the chip instead, so the two controls never compete for the same spot. `focused` is the
-/// D-pad's, not the pointer's: the control is a focus stop (the dispatcher composes it as a chrome
-/// group, `dispatch::BACK`), so a viewer whose remote's BACK key is broken can still leave the
-/// page with the arrows, and it lights up in the circle-button family's own focus face rather
-/// than in a treatment invented for it.
+/// It draws the same 64px disc the player and the Detail page draw at the top-left safe-area corner
+/// ([`back_control_frame`]), so every menu-less surface leaves the app from ONE spot (issue #496).
+/// Root tab pages keep the profile chip in the bar instead, so the two controls never compete.
+/// `focused` is the D-pad's, not the pointer's: the control is a focus stop (the dispatcher composes
+/// it as a chrome group, `dispatch::BACK`), so a viewer whose remote's BACK key is broken can still
+/// leave the page with the arrows, and it lights up in the circle-button family's own focus face
+/// rather than in a treatment invented for it.
 /// The DETAIL page's Back disc sits at the very top of the safe area, level with the chrome's own
 /// row, since the poster now starts on the top bar's foot (the owner's 2026-11-10 pass). A pure
 /// geometry helper so the draw, the pointer stop and the focus ring share one box.
@@ -2857,48 +2893,45 @@ pub(crate) fn detail_back_frame() -> Rect {
 }
 
 pub(crate) fn draw_back_control(p: Painter, focused: bool) {
-    draw_back_control_at(p, focused, CHIP_FRAME);
-}
-
-/// **The mockup's settings gear, drawn from its own numbers.** `.iconbtn` is a 46px disc on
-/// `rgba(19,11,7,.55)` under a 1px `rgba(255,206,163,.16)` rim, with a 21px gear in `--muted`;
-/// focused it becomes a solid `--text` plate with `#2a160c` ink and the `.is-focused` 1.1 pop.
-/// The shared [`CircleButton`] is close and is NOT the same object: its idle face is the 92% keyed
-/// plate and its edge is the design system's white rim, which is a visible difference on a bar the
-/// owner compares against the reference.
-pub(crate) fn draw_settings_gear(p: Painter, frame: Rect, focused: bool) {
-    /// (disc 46 - the mockup's 21px icon) / 2.
-    const GEAR_ICON_INSET: f32 = 12.5;
-    let r = if focused { frame.scaled(1.1) } else { frame };
-    let rad = r.h * 0.5;
-    let glyph = r.inset(GEAR_ICON_INSET);
-    if focused {
-        // `.iconbtn.is-focused { background: var(--text); color:#101010; transform: scale(1.1) }` —
-        // a WHITE plate with the comp's own ground for ink, not the white ink the bar's tabs wear.
-        p.rrect(r, rad, rad, theme::CHROME_TEXT);
-        crate::ui::icons::draw(p, crate::ui::icons::Icon::Settings, glyph, theme::CHROME_GROUND);
-    } else {
-        let ground = theme::scrim_black(theme::CHROME_GROUND_A);
-        p.rect_rimmed(r, rad, ground, ground, theme::CHROME_GEAR_RIM, 0.0);
-        crate::ui::icons::draw(p, crate::ui::icons::Icon::Settings, glyph, theme::CHROME_MUTED);
-    }
+    draw_back_control_at(p, focused, back_control_frame());
 }
 
 /// [`draw_back_control`] in an explicit box — the detail page's Back sits at the very top of the
 /// safe area (`detail_back_frame`), since the poster now starts on the top bar's foot.
 pub(crate) fn draw_back_control_at(p: Painter, focused: bool, frame: Rect) {
-    // **The lit Back disc is a FILLED #7373CB plate** with a white chevron, the same treatment a
-    // focused control wears (the owner's 2026-11-10 pass: hover and Back share one tone). A ring
-    // under an unfilled disc did not read as "the same colour" at all.
+    draw_own_disc(p, focused, crate::ui::icons::Icon::ChevronLeft, frame);
+}
+
+/// **A page's own header disc** — the round mark that stands in the shared bar's place on a page
+/// without it (Detail's Back, Home, Search and Settings): the lit one is a FILLED #7373CB plate
+/// with a white glyph, the same treatment a focused control wears (the owner's 2026-11-10 pass:
+/// hover and Back share one tone); at rest it is the unkeyed dark disc.
+/// **A right-hand action disc of the shared bar** (Search, Settings): the mockup's 56px circle at
+/// `rgba(255,255,255,0.08)` with a white glyph; the accent plate when it is focused, and an accent
+/// glyph at rest when it names the page that is up, so the pointer still has something to light.
+pub(crate) fn draw_bar_disc(p: Painter, lit: bool, current: bool, icon: crate::ui::icons::Icon, frame: Rect) {
+    let fill = if lit { theme::accent() } else { theme::with_a(theme::CHROME_TEXT, 0.08) };
+    let ink = if lit { theme::ink_on_accent() } else if current { theme::accent() } else { theme::CHROME_TEXT };
+    p.rect(frame, frame.w * 0.5, fill, fill, 0.0);
+    let isz = 26.0f32;
+    crate::ui::icons::draw(
+        p,
+        icon,
+        Rect::new(frame.x + (frame.w - isz) * 0.5, frame.y + (frame.h - isz) * 0.5, isz, isz),
+        ink,
+    );
+}
+
+pub(crate) fn draw_own_disc(p: Painter, focused: bool, icon: crate::ui::icons::Icon, frame: Rect) {
     let lit = focused;
     let button = CircleButton::new(std::ptr::null())
         .frame(frame)
-        .icon(crate::ui::icons::Icon::ChevronLeft)
+        .icon(icon)
         .ground(ControlGround::Unkeyed)
         .style(if lit {
             ControlStyle::Custom {
-                fill: theme::CHROME_LIT,
-                ink: theme::TEXT_PRIMARY,
+                fill: theme::accent(),
+                ink: theme::ink_on_accent(),
             }
         } else {
             ControlStyle::Accent
@@ -2908,9 +2941,10 @@ pub(crate) fn draw_back_control_at(p: Painter, focused: bool, frame: Rect) {
 }
 
 /// Where [`draw_back_control`] paints - the box the keyboard lands on and the pointer clicks.
-/// One expression for the drawn control and its stop, as [`CHIP_FRAME`] is for the chip.
+/// One expression for the drawn control and its stop, the same top-left corner the player and the
+/// Detail page put their own disc in (`player_hud::back_disc_rect`, `detail_layout::BACK_DISC`).
 pub(crate) fn back_control_frame() -> Rect {
-    CHIP_FRAME
+    Rect::new(crate::ui::consts::MARGIN_X, crate::ui::consts::MARGIN_Y, BACK_DISC_D, BACK_DISC_D)
 }
 
 /// Does this frame's focus sit on the shared Back control? The one test the disc's draw sites use,
@@ -2925,13 +2959,34 @@ where
     f.focus.current.and_then(|k| k.elem.index()) == Some(crate::ui::table_screen::CRUMB_ELEM)
 }
 
+/// **The lavender focus plate a full-width row lights with** when the cursor is on it (Settings,
+/// the servers list): the `FOCUS_PLATE` body under its lit top stop and the `FOCUS_RIM` edge, the
+/// same material the A-Z rail, the login rows and the season strip wear. The mockup's white `.h`
+/// outline around a 1316px row read as a hard white box from the couch (owner, 2026-12-16: "el
+/// hover ese que es un cuadro blanco es horrible"); a plate names the row without boxing it. The
+/// 2px inset keeps the row's own hairline edge visible instead of covering it.
+pub(crate) fn focus_plate(p: Painter, rect: Rect, radius: f32) {
+    let r = rect.inset(2.0);
+    p.rect(r, radius, theme::FOCUS_PLATE_TOP, theme::FOCUS_PLATE, 0.0);
+    p.rring(r, radius, theme::FOCUS_RIM_W, theme::FOCUS_RIM);
+}
+
+/// **The accent ring a rounded control wears** when the cursor is on it (a theme card, an
+/// accent disc, a segment option): 3px stroke, 2px offset.
+pub(crate) fn focus_ring(p: Painter, rect: Rect, radius: f32) {
+    const RING: f32 = theme::CONTROL_FOCUS_W;
+    const OFFSET: f32 = theme::CONTROL_FOCUS_OFFSET;
+    let f = rect.inset(-(OFFSET + RING));
+    p.rring(f, radius + OFFSET + RING, RING, theme::control_focus_ring());
+}
+
 /// Register the visible Back control as a pointer stop at its drawn frame.
 pub(crate) fn back_control_stop<H: crate::ui::machine::Host>(
     f: &mut crate::ui::screen::DrawFrame<'_, '_, H>,
     entry: crate::ui::machine::EntryId,
     elem: H::Elem,
 ) {
-    back_control_stop_at(f, entry, elem, CHIP_FRAME);
+    back_control_stop_at(f, entry, elem, back_control_frame());
 }
 
 /// The pointer stop of a Back control at an existing crumb's measured rectangle.
@@ -2964,9 +3019,11 @@ pub struct PageDots {
     pub y: f32,
 }
 impl PageDots {
-    const GAP: f32 = 12.0; // equal edge-gap between every element (dot↔dot and dot↔pill)
+    const GAP: f32 = 10.0; // equal edge-gap between every element (dot↔dot and dot↔pill)
     const DOT: f32 = 10.0; // inactive diameter (also the pill height)
-    const PILL: f32 = 24.0; // active pill width
+    /// The active pill's width — the Litefin reference's 34 (`w: 34px` on the current dot), long
+    /// enough to read as "this one, and it is a bar" beside a row of circles.
+    const PILL: f32 = 34.0;
 
     pub fn new(count: usize) -> Self {
         Self {
@@ -3016,10 +3073,14 @@ impl View for PageDots {
             let active = d == self.active;
             let w = if active { Self::PILL } else { Self::DOT };
             // tokens, not a raw literal: full-strength white for the current page, dimmed for the rest
-            let col = crate::ui::theme::with_a(
-                crate::ui::theme::TEXT_PRIMARY,
-                if active { 1.0 } else { 0.35 },
-            );
+            // The current page is the ACCENT (the reference's own rule: the active dot is the
+            // accent, the rest `rgba(255,255,255,.45)`), so the pager reads as part of the page's
+            // colour story rather than as a fourth white mark on the bar.
+            let col = if active {
+                theme::accent()
+            } else {
+                crate::ui::theme::with_a(crate::ui::theme::TEXT_PRIMARY, 0.45)
+            };
             p.rect(
                 Rect::new(x, self.y, w, Self::DOT),
                 Self::DOT * 0.5,
@@ -3144,11 +3205,11 @@ impl View for Spinner {
 /// toward its target and keep drawing at full strength. That is twelve springs, and a screen that
 /// hand-rolls them ends up doing index arithmetic over a flat array. Fading a wash toward the app's
 /// own GROUND is the one case the cascade *does* handle, and it belongs to the cascade: an alpha
-/// below 1 mixes the corners toward [`theme::SURFACE_APP`] inside `Painter::ambient`, which is what
+/// below 1 mixes the corners toward [`theme::surface_app()`] inside `Painter::ambient`, which is what
 /// lets a whole page — wash included — dip for [`ui::nav`](crate::ui::nav)'s route transition.
 ///
 /// Blend the corners toward a base surface with [`theme::mix`] before handing them over: a wash
-/// keyed at full strength is a photograph, not a wash, and mixing toward [`theme::SURFACE_APP`]
+/// keyed at full strength is a photograph, not a wash, and mixing toward [`theme::surface_app()`]
 /// means "no artwork" is simply the app's own flat ground with no special case.
 #[derive(Clone, Copy)]
 pub(crate) struct AmbientWash {
@@ -3201,13 +3262,13 @@ impl AmbientWash {
     ///
     /// The bound is what makes it safe to be the page's ground everywhere: with the source capped at
     /// [`GROUND_LUMA`], the brightest ground is ≈60/255 and the darkest (black corners) ≈33/255 —
-    /// clear of the near-black 25/255 that [`theme::SURFACE_APP`]'s own doc rejects as too dark for
+    /// clear of the near-black 25/255 that [`theme::surface_app()`]'s own doc rejects as too dark for
     /// a card shadow to read against. No floor constant is needed; `GROUND_W ≤ 0.26` IS the floor.
     pub(crate) const GROUND_W: f32 = 0.26;
 
     /// How close a wash must be to the colour it is drawn over before a screen stops drawing it —
     /// [`is_flat`](Self::is_flat)'s epsilon, ONE 8-bit code, below which the panel cannot show a
-    /// difference. ([`theme::SURFACE_APP`] is snapped to exact 8-bit codes for the `GL_DITHER`
+    /// difference. ([`theme::surface_app()`] is snapped to exact 8-bit codes for the `GL_DITHER`
     /// reason in its own doc, so that is the unit this is reasoned in.)
     ///
     /// It lives beside the type rather than in a screen because the skip is worth ~2.07M fragments
@@ -3215,17 +3276,17 @@ impl AmbientWash {
     /// simply lacked the test — one value here is what stops the two from drifting apart again.
     pub(crate) const FLAT_EPS: f32 = 1.0 / 255.0;
 
-    /// A dissolve target: corner `i` mixed from [`theme::SURFACE_APP`] toward `src[i]` by `w[i]`
+    /// A dissolve target: corner `i` mixed from [`theme::surface_app()`] toward `src[i]` by `w[i]`
     /// ("how much of this source shows through at that corner"). The mix is the TYPE's contract (see
     /// the docs above) rather than a loop each screen writes, so "no artwork" is the app's own flat
     /// ground on every page **by construction** — `w = 0` returns exactly the surface. Colours that
     /// came from ARTWORK go through [`keyed`](Self::keyed), which caps them first.
-    pub(crate) const fn target(src: [[f32; 4]; 4], w: [f32; 4]) -> [[f32; 4]; 4] {
+    pub(crate) fn target(src: [[f32; 4]; 4], w: [f32; 4]) -> [[f32; 4]; 4] {
         [
-            theme::mix(theme::SURFACE_APP, src[0], w[0]),
-            theme::mix(theme::SURFACE_APP, src[1], w[1]),
-            theme::mix(theme::SURFACE_APP, src[2], w[2]),
-            theme::mix(theme::SURFACE_APP, src[3], w[3]),
+            theme::mix(theme::surface_app(), src[0], w[0]),
+            theme::mix(theme::surface_app(), src[1], w[1]),
+            theme::mix(theme::surface_app(), src[2], w[2]),
+            theme::mix(theme::surface_app(), src[3], w[3]),
         ]
     }
 
@@ -3234,7 +3295,7 @@ impl AmbientWash {
     pub(crate) const BLUE_W: [f32; 4] = theme::AMBIENT_BLUE_W;
 
     /// [`target`](Self::target) for the artwork-less blue ground.
-    pub(crate) const fn blue(w: [f32; 4]) -> [[f32; 4]; 4] {
+    pub(crate) fn blue(w: [f32; 4]) -> [[f32; 4]; 4] {
         Self::target(theme::WASH_BLUE_CORNERS, w)
     }
 
@@ -3263,11 +3324,11 @@ impl AmbientWash {
     /// the legibility contract `widgets_ambient_ground_tests.rs` grades; nothing may reach them by
     /// re-writing this line.
     pub(crate) fn keyed_one(c: [f32; 3], w: f32) -> [f32; 4] {
-        theme::mix(theme::SURFACE_APP, ground_capped(c), w)
+        theme::mix(theme::surface_app(), ground_capped(c), w)
     }
 
     /// A wash resting flat on one colour — what a page opens as before any item keys it.
-    pub(crate) const fn flat(c: [f32; 4]) -> Self {
+    pub(crate) fn flat(c: [f32; 4]) -> Self {
         AmbientWash {
             corners: [[Spring::at(c[0]), Spring::at(c[1]), Spring::at(c[2])]; 4],
         }
@@ -3293,7 +3354,7 @@ impl AmbientWash {
     /// Is this wash within `eps` of the flat colour `c` on every corner channel? A wash that has
     /// resolved to the app's own clear colour is a ~2M-fragment full-screen fill that changes
     /// nothing, and a screen must be able to skip it. (`eps` is naturally one 8-bit code —
-    /// [`theme::SURFACE_APP`] is snapped to exact codes for the `GL_DITHER` reason in its own doc,
+    /// [`theme::surface_app()`] is snapped to exact codes for the `GL_DITHER` reason in its own doc,
     /// so that is the unit this value is reasoned in.) Its own method because the corner springs are
     /// private.
     pub(crate) fn is_flat(&self, c: [f32; 4], eps: f32) -> bool {
@@ -3560,9 +3621,9 @@ impl PageGround {
 
     /// A ground resting on the app's own surface, dissolving toward the shared blue fallback
     /// until something focused hands it colours.
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         PageGround {
-            wash: AmbientWash::flat(theme::SURFACE_APP),
+            wash: AmbientWash::flat(theme::surface_app()),
             target: AmbientWash::blue(AmbientWash::BLUE_W),
         }
     }
@@ -3606,7 +3667,7 @@ impl PageGround {
     /// this type DOES keep is the one above it: a ground that has resolved to the clear colour is
     /// not drawn at all, so the frames it costs nothing are the frames it shows nothing.
     pub(crate) fn draw(&self, p: Painter, r: Rect) {
-        if self.wash.is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS) {
+        if self.wash.is_flat(theme::surface_app(), AmbientWash::FLAT_EPS) {
             return;
         }
         self.wash.draw(p, r);
@@ -3616,7 +3677,7 @@ impl PageGround {
     /// path asks it for itself.
     #[cfg(test)]
     pub(crate) fn is_flat(&self) -> bool {
-        self.wash.is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS)
+        self.wash.is_flat(theme::surface_app(), AmbientWash::FLAT_EPS)
     }
 
     /// The ground's live corners, for a test that wants to see WHERE it got to.
@@ -4284,6 +4345,12 @@ pub struct TransportButton {
     /// row's IDENTITY (what a click and the focus cursor address), not its appearance.
     pub icon: Option<crate::ui::icons::Icon>,
     pub focused: bool,
+    /// **The pointer is over this disc, without focus having followed it** (#493). The transport's
+    /// discs register `Hover::Ignore` (a pointer over them does not park the D-pad focus), so a bare
+    /// `focused` flag leaves them with no feedback at all while pointed at. This third state gives
+    /// them a face distinct from focus: a brighter film + the pure-white rim, never the violet
+    /// [`ACCENT`] plate focus paints.
+    pub pointed: bool,
     /// WHICH GROUND this disc stands on — see [`ControlGround`]. It defaults to
     /// [`Keyed`](ControlGround::Keyed) like every other control face, even though this family's one
     /// caller is the player HUD: the default belongs to the WIDGET, and a widget that assumed its
@@ -4302,6 +4369,7 @@ impl TransportButton {
             which,
             icon: None,
             focused: false,
+            pointed: false,
             ground: ControlGround::Keyed,
             palette: ControlPalette::default(),
             scale: 1.0,
@@ -4309,6 +4377,11 @@ impl TransportButton {
     }
     pub fn focused(mut self, f: bool) -> Self {
         self.focused = f;
+        self
+    }
+    /// Mark the disc as pointed-at by the pointer, with no focus change - see [`Self::pointed`].
+    pub fn pointed(mut self, f: bool) -> Self {
+        self.pointed = f;
         self
     }
     /// Wear this glyph instead of the one this position implies — see [`Self::icon`].
@@ -4333,7 +4406,9 @@ impl TransportButton {
 impl View for TransportButton {
     fn draw(&self, _e: &Env, p: Painter) {
         use crate::ui::icons::Icon;
-        let r = self.frame.scaled(self.scale);
+        let pointed = self.pointed && !self.focused;
+        let s = if pointed { self.scale * theme::DISC_FOCUS_SCALE } else { self.scale };
+        let r = self.frame.scaled(s);
         // The design system builds this disc AS a `CircleButton` at 64px, so it takes the shared
         // control face rather than spelling one of its own: the two used to be the same three
         // tokens written twice, which is how a ground (or a palette) reaches one and not the other.
@@ -4352,6 +4427,15 @@ impl View for TransportButton {
         // in the picture. `ControlGround::Unkeyed` is the answer the HUD passes in, and it holds
         // because the HUD's own ramp is under the disc — the glyph's contrast comes from the ramp
         // plus the film, not from the plate alone.
+        //
+        // **Pointed (#493) is a THIRD state, distinct from focus.** The discs ignore pointer hover
+        // (`Hover::Ignore`, so a pointer never parks focus on them), which left them with no feedback
+        // at all while pointed at. A pointed disc takes the brighter `CONTROL_POINTED_FILL_UNKEYED`
+        // film and the focused rim, so the pointer's nearness is visible without the
+        // violet plate and cast that say "the remote is here". Focus outranks it: a focused disc
+        // never draws pointed.
+        let pointed = self.pointed && !self.focused;
+        let (top, body) = (face.top, face.body);
         if self.focused {
             control_cast(p, r, r.w * 0.5);
         }
@@ -4359,9 +4443,9 @@ impl View for TransportButton {
             p,
             r,
             r.w * 0.5,
-            face.top,
-            face.body,
-            self.focused,
+            top,
+            body,
+            self.focused || pointed,
             self.ground,
         );
         let id = self.icon.unwrap_or(match self.which {
@@ -4719,12 +4803,12 @@ impl StripInks {
     pub(crate) const DEFAULT: Self = Self {
         idle: theme::TEXT_READING,
         selected: theme::TEXT_PRIMARY,
-        focused: crate::ui::ACCENT_INK,
+        focused: theme::ACCENT_INK,
     };
     /// `#mainnav button` idle `--muted`, `.current` `--text-hi`, `.is-focused` `#2a160c`.
     pub(crate) const MOCKUP: Self = Self {
         idle: theme::CHROME_MUTED,
-        selected: theme::CHROME_INK,
+        selected: theme::CHROME_INK_ON_LIT,
         focused: theme::CHROME_INK_ON_LIT,
     };
     /// The pill's ink at mixes `(focus, selected)`.
@@ -4754,6 +4838,8 @@ pub struct TabPill {
     pub focused: bool,
     /// A standalone tab can name the open panel while that panel owns actionable focus.
     selected: bool,
+    /// The pointer is over it while focus is elsewhere — see [`TransportButton::pointed`].
+    pointed: bool,
     style: TabStyle,
     note: TabNote,
     /// see [`TabPill::plated`]
@@ -4771,6 +4857,9 @@ pub struct TabPill {
     /// [`TabPill::draw_kerned`]. Set by the shared top bar, whose row is laid out from the same
     /// kerned advances the reference uses.
     kerned: bool,
+    /// When set the pill is a MARK: the icon stands centred in it and no label is painted. The
+    /// library toolbar's controls (sort, favorites, view) are icon-only pills.
+    icon: Option<crate::ui::icons::Icon>,
 }
 impl TabPill {
     /// Width from the actual bold glyph advances, shared by paint and hit geometry.
@@ -4784,6 +4873,7 @@ impl TabPill {
             sz,
             focused: false,
             selected: false,
+            pointed: false,
             style: TabStyle::Button,
             note: TabNote::None,
             plated: false,
@@ -4792,10 +4882,21 @@ impl TabPill {
             role: crate::text::FontRole::Interface,
             inks: StripInks::DEFAULT,
             kerned: false,
+            icon: None,
         }
+    }
+    /// Draw `icon` centred in place of the label (an icon-only pill).
+    pub fn icon(mut self, icon: crate::ui::icons::Icon) -> Self {
+        self.icon = Some(icon);
+        self
     }
     pub fn focused(mut self, f: bool) -> Self {
         self.focused = f;
+        self
+    }
+    /// Mark a standalone pill as pointed at, with no focus change.
+    pub(crate) fn pointed(mut self, on: bool) -> Self {
+        self.pointed = on;
         self
     }
     /// Keep the active standalone tab visible without borrowing its input-focus treatment.
@@ -4881,7 +4982,7 @@ impl TabPill {
                 theme::TEXT_PRIMARY,
                 selected.clamp(0.0, 1.0),
             ),
-            crate::ui::ACCENT_INK,
+            theme::ACCENT_INK,
             focus.clamp(0.0, 1.0),
         )
     }
@@ -4943,20 +5044,28 @@ impl TabPill {
                 (fill, ink, sm.max(fm))
             }
             None => match self.style {
-                TabStyle::Button if self.focused => {
-                    (Some(crate::ui::ACCENT), crate::ui::ACCENT_INK, 1.0)
+                // Focus is the accent ring [`control_rim`] draws; the face stays at rest (#629), so
+                // an ON toggle still says so while the remote is on it.
+                TabStyle::Button if self.focused && !self.selected => {
+                    (Some(self.ground.idle_fill()), theme::TEXT_PRIMARY, 1.0)
+                }
+                TabStyle::Button if self.selected && self.ground == ControlGround::Unkeyed => {
+                    // Over video the selected tab keeps the quiet plated tint: accent ink on a
+                    // film would be the one coloured word over a moving picture.
+                    (Some(theme::TAB_PLATE_SELECTED), theme::TEXT_PRIMARY, 1.0)
                 }
                 TabStyle::Button if self.selected => {
-                    // Both standalone neighbours already have a resting plate. Use the shared
-                    // plated-selection tint so the active mode stays visible beside that ground.
-                    (Some(theme::TAB_PLATE_SELECTED), theme::TEXT_PRIMARY, 1.0)
+                    // An ON toggle (Favoritos) keeps the idle plate and says so in the accent's
+                    // ink (2026-12-14): the same "active value" mark a filter chip uses, so a
+                    // filled violet pill never has to mean both "on" and "focused".
+                    (Some(self.ground.idle_fill()), theme::accent_text(), 1.0)
                 }
                 // The standalone pill is a CONTROL FACE, so its idle fill is the one the GROUND
                 // supplies — the light film over video, the dark plate on a page. See
                 // [`ControlGround`], and the rim it is drawn with below.
                 TabStyle::Button => (Some(self.ground.idle_fill()), theme::CONTROL_IDLE_INK, 1.0),
                 TabStyle::Segment { .. } if self.focused => {
-                    (Some(crate::ui::ACCENT), crate::ui::ACCENT_INK, 1.0)
+                    (Some(theme::FOCUS_PLATE), theme::TEXT_PRIMARY, 1.0)
                 }
                 TabStyle::Segment { selected: true } if self.plated => {
                     (Some(theme::TAB_PLATE_SELECTED), theme::TEXT_PRIMARY, 1.0)
@@ -5019,7 +5128,8 @@ impl TabPill {
 }
 impl View for TabPill {
     fn draw(&self, _e: &Env, p: Painter) {
-        let r = self.frame;
+        let pointed = self.pointed && !self.focused;
+        let r = if pointed { self.frame.scaled(theme::DISC_FOCUS_SCALE) } else { self.frame };
         let (fill, ink, bold_mix) = self.face();
         if let Some(bg) = fill {
             let rad = r.h * 0.5;
@@ -5034,10 +5144,20 @@ impl View for TabPill {
                 // rather than a bare fill. That is not cosmetic on the unkeyed ground: the idle face
                 // there is a 10% film, and the rim is the only thing separating it from what it
                 // stands on. A SEGMENT keeps the bare fill: its edge is its strip's business.
-                control_rim(p, r, rad, bg, bg, self.focused, self.ground);
+                control_rim(p, r, rad, bg, bg, self.focused || pointed, self.ground);
             } else {
                 p.rrect(r, rad, rad, bg);
             }
+        }
+        if let Some(icon) = self.icon {
+            let d = (r.h * 0.5).min(TAB_ICON_D);
+            crate::ui::icons::draw(
+                p,
+                icon,
+                Rect::new(r.x + (r.w - d) * 0.5, r.y + (r.h - d) * 0.5, d, d),
+                ink,
+            );
+            return;
         }
         // The label centres in the pill MINUS the note group, so a tab carrying a note keeps
         // label+note centred as one unit rather than shoving the label off-centre. The note then
@@ -5239,8 +5359,7 @@ pub(crate) const STRIP_PAD: f32 = 26.0;
 pub(crate) const STRIP_GAP: f32 = theme::space::SM;
 /// …and the wide rung, for a strip whose pills carry PHRASES rather than words.
 ///
-/// Owner call from the panel, on the Library's library row and the Filmography route's department
-/// filter together. The padding is a property of the pill and never changes; the air between two
+/// Owner call from the panel, on the Library's library row. The padding is a property of the pill and never changes; the air between two
 /// of them is a property of the ROW, and at `SM` two adjacent plates carrying several words each
 /// read as one long run with a seam in it rather than as two controls. The season strip keeps
 /// [`STRIP_GAP`]: "Season 3" is a word and a number, and it separates cleanly at the tight rung.
@@ -5279,10 +5398,10 @@ pub(crate) fn strip_span(lays: &[StripLay], i: usize, h: f32) -> Option<(f32, f3
 
 /// **Draw a whole strip — both capsules, then every on-screen pill — through ONE scroll offset.**
 ///
-/// This is the one draw path every [`TabStrip`] consumer uses (the detail page's season tabs, the
-/// Filmography department filter and the Library's library row), because the capsules and the pills
-/// are two halves of one picture and must never be placed by two offsets. The Filmography route
-/// drew them with two: its pills were laid out already scrolled while its capsules were drawn in
+/// This is the one draw path every [`TabStrip`] consumer uses (the detail page's season tabs and
+/// the Library's library row), because the capsules and the pills
+/// are two halves of one picture and must never be placed by two offsets. A retired
+/// route drew them with two: its pills were laid out already scrolled while its capsules were drawn in
 /// content space through an UN-translated painter, so the moment the row scrolled the focus plate
 /// slid off its own label by exactly the scroll (issue 14). Here the translate is applied once and
 /// both halves are drawn through it.
@@ -5524,23 +5643,43 @@ impl TabStrip {
         // A TRACKED strip is the shared top bar, and its two capsules are the mockup's own:
         // `button.current` is a 12% --text wash, `button.is-focused` a solid --text with dark ink.
         // A PLATED strip stands bare on artwork and keeps the design system's plate story.
+        // **The Litefin bar marks the ACTIVE tab in the accent** (`button.current` is a solid
+        // violet pill with dark ink), where the previous comp used a 12% white wash. The focus
+        // capsule stays white, so "where I am" and "where the remote is" never read as one state.
         let sel_col = if plated {
             theme::TAB_PLATE_SELECTED_OVER
         } else {
-            theme::CHROME_SELECTED_FILL
+            theme::accent()
         };
         // The SELECTION capsule never scales, on either strip. It marks which season you are
         // browsing, which is a fact about the page and not about the control under your thumb — and
         // a plate that dipped with the press would say the selection had moved when it had not.
-        cap(
-            &self.sel,
-            sel_col,
-            matches!(ground, TabGround::Tracked { glass: true }).then_some(theme::GLASS_RIM),
-            1.0,
-            // No cast: it marks a PAGE fact (which department you are browsing), not the control
-            // under your thumb, and only the thing focus is actually on lifts off the page.
-            false,
-        );
+        if plated {
+            cap(
+                &self.sel,
+                sel_col,
+                None,
+                1.0,
+                // No cast: it marks a PAGE fact (which department you are browsing), not the
+                // control under your thumb, and only the thing focus is actually on lifts off the
+                // page.
+                false,
+            );
+        } else {
+            // **2026-12-14: the shared bar marks the ACTIVE tab with an accent bar under its word,
+            // not a filled pill.** A violet pill read as "focused" from the couch, and when focus
+            // and selection sat on the same tab one of them disappeared. The bar travels with the
+            // same capsule spring the pill did, inset by the pill's own padding so it underlines
+            // the word rather than the whole plate.
+            let (x, w) = self.sel.span();
+            let a = self.sel.alpha();
+            let inset = TAB_PILL_PAD.min(w * 0.25);
+            if a > 0.004 && w > 2.0 * inset + 0.5 {
+                let bar_h = theme::SELECTION_UNDERLINE_H;
+                let r = Rect::new(x + inset, top + h - 2.0 - bar_h - 4.0, w - 2.0 * inset, bar_h);
+                p.alpha(a).rrect(r, bar_h * 0.5, bar_h * 0.5, sel_col);
+            }
+        }
         // The FOCUS capsule keeps its near-white fill: it is the one thing on this row that must not
         // read as a material, because the material is what everything else here is and focus has to
         // be the exception. On a TRACKED strip it wore two stops of shadow for a while — near-white
@@ -5560,7 +5699,7 @@ impl TabStrip {
         // and it had the identical defect for the identical reason, so `cast: true` below.
         match ground {
             TabGround::Plated { pop } => {
-                cap(&self.foc, theme::CHROME_LIT, Some(theme::CARD_SHEEN), pop, true)
+                cap(&self.foc, theme::FOCUS_PLATE, Some(theme::FOCUS_RIM), pop, true)
             }
             // **The second comp's focused tab is the ACCENT**, not a white wash: `#mainnav
             // button.is-focused { background: var(--accent); color:#fff; transform:scale(1.07);
@@ -5582,7 +5721,7 @@ impl TabStrip {
                         theme::with_a(theme::TAB_FOCUS_FILL, TAB_FOCUS_GLOW_A),
                     );
                 }
-                cap(&self.foc, theme::TAB_FOCUS_FILL, None, TAB_FOCUS_SCALE, false)
+                cap(&self.foc, theme::FOCUS_PLATE, Some(theme::FOCUS_RIM), TAB_FOCUS_SCALE, false)
             }
         }
     }
@@ -5613,12 +5752,19 @@ impl TabStrip {
 /// The second comp's icon buttons are 45 wide in a 39px-tall box inside the 43px row
 /// (`#mainnav button.icon-only { padding: 10px 13px }`), and that 45 is what puts the labelled
 /// items where its DOM has them.
-const TAB_ICON_PILL_W: f32 = 45.0;
+const TAB_ICON_PILL_W: f32 = 51.0;
+/// Icon → label air inside a named pill, the reference's `#mainnav a { gap: 12px }`. Litefin gives
+/// every destination BOTH a mark and its word, where the previous comp drew a mark alone.
+const TAB_ICON_GAP: f32 = 12.0;
+/// A bare mark's square pill (the library row's Back, Home and Search, 2026-12-14): the glyph and
+/// the same air either side that a word gets from [`TAB_PILL_PAD`], halved, because a glyph has no
+/// side bearings of its own to stand in for the rest.
+const TAB_ICON_ONLY_W: f32 = TAB_ICON_D + TAB_PILL_PAD;
 /// The mark inside it, at 1.15× the strip's own type rung (BODY 28 → 32) — the design system's
 /// `--btn-icon-ratio`, the same ratio every icon-and-label control in the app uses.
 /// The mark's own box: the comp draws a 24px viewBox at 18px inside that button (its ink measures
 /// 17x15 on the capture), not the 32 the app's icon ratio would give a 60px pill.
-const TAB_ICON_D: f32 = 18.0;
+const TAB_ICON_D: f32 = 26.0;
 /// The top chrome band's y — the chip and the pills sit on it (Home and Library alike).
 ///
 /// **Derived from the overscan safe area, not chosen.** It was a bare `44.0` until 2026-08-23, which
@@ -5633,7 +5779,7 @@ pub(crate) const TOP_BAR_Y: f32 = 28.0;
 /// It is NOT the page's [`crate::ui::consts::MARGIN_X`] (96): the reference pulls the chrome out to
 /// 56 while its page copy keeps the wider gutter, and reading the page margin here put the avatar
 /// 40px inboard of the reference and the clock over its own gear.
-pub(crate) const CHROME_MARGIN_X: f32 = 48.0;
+pub(crate) const CHROME_MARGIN_X: f32 = 72.0;
 /// **The bar's own plate height** — the mockup's `#topbar` is 109 tall (`28 + 59 + 22`) and wears a
 /// full-width `linear-gradient(180deg, rgba(19,11,7,.85), transparent)` behind everything in it, the
 /// nav track included. That plate is what makes the reference's chrome read as a band over the
@@ -5644,48 +5790,51 @@ pub(crate) const TOP_BAR_BAND_H: f32 = 109.0;
 /// **The line the bar's 46px controls stand on**, centred in the mockup's 59px content band
 /// (`#topbar` is 109 tall, 28 top + 22 bottom): 28 + (59 - 46)/2. The avatar, the wordmark's box and
 /// the gear all sit on it; the pills sit [`TAB_PILL_Y`] down because they live inside the track.
-pub(crate) const TOP_BAR_LINE_Y: f32 = 16.0;
+pub(crate) const TOP_BAR_LINE_Y: f32 = 28.0;
 /// **The second comp's bar height** — `#topbar { height: 79px }`, one slab with a 1px hairline under
 /// it. The first comp's 109px gradient band is gone.
-pub(crate) const TOP_BAR_H: f32 = 79.0;
+pub(crate) const TOP_BAR_H: f32 = 112.0;
 /// **The mockup's `#mainnav` content box, left edge** — measured off its DOM at 1920x1080
 /// (`nav.x` 700.84 + 1px border + 6px padding). The reference places the row with
 /// `justify-content: space-between`, so this number IS the brand group's width against the clock
 /// group's; it is written down rather than re-derived because the app's two sides are measured at
 /// draw and a 0.5px drift there would move the whole row.
-pub(crate) const TAB_ROW_X: f32 = 114.0;
 /// The mockup's `#clock` box — 48 wide (its `21:34` at 17px/700 with tabular figures) and
 /// right-aligned on the 56px margin, 18px left of the gear.
-pub(crate) const CLOCK_W: f32 = 48.0;
-/// `#topbar`'s right group `gap: 18px`, between the gear and the clock.
-pub(crate) const CLOCK_GAP: f32 = 18.0;
-/// **The gear's left edge** — the mockup's `.iconbtn` at `x 1752.02`: the clock's right edge is the
-/// `56px` margin (`1864`), the clock is 48 wide, then the right group's 18px gap.
-pub(crate) const GEAR_X: f32 = 1760.0;
+pub(crate) const CLOCK_W: f32 = 86.0;
+/// `#topbar`'s right group `gap: 18px`, between the clock and the disc beside it.
+pub(crate) const CLOCK_GAP: f32 = 16.0;
 /// SAME element, SAME geometry as the detail season tabs (user directive): one control height
 /// (the 60px circle-button CD family) and the season tabs' ±18 label padding — the two rows
 /// must be indistinguishable as a control.
 /// The mockup's `#mainnav button`: `padding: 11px 24px` around a 17px/600 label, i.e. 45 tall.
-pub(crate) const TAB_PILL_H: f32 = 43.0;
+pub(crate) const TAB_PILL_H: f32 = 60.0;
 /// The mockup's button row begins inside the track's 6px padding and 1px border.
-pub(crate) const TAB_PILL_Y: f32 = 17.5;
+pub(crate) const TAB_PILL_Y: f32 = 26.0;
 /// The supplied mockup's own navigation type rung and control padding.
-pub(crate) const TAB_TEXT_SZ: std::os::raw::c_int = 17;
+pub(crate) const TAB_TEXT_SZ: std::os::raw::c_int = 24;
 /// …and the face it is set in: the mockup's `font: 600 17px Manrope`. Manrope 700 (the interface
 /// bold) is a notch too heavy and ~1.5px wider per label, which walks the pill row and the track
 /// that encloses it off the reference, so the 600 cut has a role of its own.
-pub(crate) const TAB_TEXT_ROLE: crate::text::FontRole = crate::text::FontRole::InterfaceMedium;
-const TAB_PILL_PAD: f32 = 18.0;
+pub(crate) const TAB_TEXT_ROLE: crate::text::FontRole = crate::text::FontRole::InterfaceSub;
+const TAB_PILL_PAD: f32 = 26.0;
 /// UNIFORM inset from the tab-bar track to the pills inside it, on every side: the pill (r=30) and
 /// the track (r=38) stay CONCENTRIC (outer radius = inner radius + gap), so an end pill's corner
 /// gap reads even all the way around — 16px ends against 8px verticals looked lopsided on the
 /// selected Home pill. The focused [`profile_chip_with`] wraps itself in the same inset, which is what
 /// makes its capsule and this track one band.
 /// 6px of `#mainnav` padding plus its 1px border: the track's outer edge sits 7px from a pill.
-pub(crate) const TAB_TRACK_PAD: f32 = 0.0;
+pub(crate) const TAB_TRACK_PAD: f32 = 6.0;
+/// Whether the shared bar draws the rounded TRACK behind its destination pills at all. The owner
+/// dropped it on 2026-12-16 ("quita el recuadro ese del menú, color blanco blanquecino"): the
+/// reference's `rgba(255,255,255,.06)` capsule and its 1px white rim read as a faint white box
+/// around the menu. `TAB_TRACK_PAD` stays 6 so the pills and the profile chip keep their place —
+/// only the material is dropped, not the geometry.
+pub(crate) const DRAW_TAB_TRACK: bool = false;
+
 /// `#mainnav button { border-radius: 10px }` — the second comp's tab plates are rounded squares, and
 /// this is the radius the tracked strip draws them at (the season strip keeps its capsule).
-pub(crate) const TAB_PILL_RAD: f32 = 10.0;
+pub(crate) const TAB_PILL_RAD: f32 = 16.0;
 /// `#mainnav button.is-focused { transform: scale(1.07) }`.
 const TAB_FOCUS_SCALE: f32 = 1.07;
 /// …and its `box-shadow: 0 6px 24px -6px rgba(170,92,195,.6)`, as one soft violet penumbra.
@@ -5734,12 +5883,16 @@ pub(crate) fn brand_alpha(scroll: f32) -> f32 {
 /// here already carry — pill edge to pill edge reads the same). Doubles as the scroll-into-view
 /// context margin, exactly as the season tabs use their advance.
 /// The second comp's `#mainnav { gap: 4px }`.
-const TAB_GAP: f32 = 4.0;
+const TAB_GAP: f32 = 6.0;
 /// How wide the pill strip may grow before it starts scrolling. The row stays CENTERED, but it
 /// must never reach the profile chip (a focus stop of its own at `MARGIN_X`), so the viewport is
 /// the screen less a symmetric chip-clearing margin, less the track's own inset on both ends.
-const TAB_SIDE_CLEAR: f32 = crate::ui::consts::MARGIN_X + CHIP_D + theme::space::MD;
-const TAB_VIEW_MAX: f32 = crate::ui::consts::SCR_W - 2.0 * (TAB_SIDE_CLEAR + TAB_TRACK_PAD);
+/// The two flex slots the pill group lives between: the wordmark's real width plus the header's
+/// 40px gap on the left, and the clock plus the three discs on the right, both on the 72px margin.
+const TAB_SLOT_LEFT: f32 = CHROME_MARGIN_X + WORDMARK_W + 40.0;
+const TAB_SLOT_RIGHT: f32 =
+    CHROME_MARGIN_X + CLOCK_W + 3.0 * CHIP_D + 3.0 * CLOCK_GAP;
+const TAB_VIEW_MAX: f32 = crate::ui::consts::SCR_W - TAB_SLOT_LEFT - TAB_SLOT_RIGHT - 2.0 * TAB_TRACK_PAD;
 /// **The shared top bar's outermost drawn chrome, for the overscan audit**
 /// ([`crate::ui::consts::SAFE`]) — the one band Home, the Library and Search all wear, i.e. the
 /// "main page" LG's checklist item #2 is about.
@@ -5754,7 +5907,7 @@ pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
     out.push((
         "top tab track (widest)",
         Rect::new(
-            (crate::ui::consts::SCR_W - tw) * 0.5,
+            TAB_SLOT_LEFT,
             TAB_PILL_Y - TAB_TRACK_PAD,
             tw,
             TAB_PILL_H + 2.0 * TAB_TRACK_PAD,
@@ -5763,12 +5916,13 @@ pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
     out.push((
         "top tab pill row",
         Rect::new(
-            (crate::ui::consts::SCR_W - TAB_VIEW_MAX) * 0.5,
+            TAB_SLOT_LEFT + TAB_TRACK_PAD,
             TAB_PILL_Y,
             TAB_VIEW_MAX,
             TAB_PILL_H,
         ),
     ));
+    out.push(("search disc", SEARCH_DISC_FRAME));
     out.push(("profile chip", CHIP_FRAME));
     out.push(("profile chip, focused capsule", CHIP_CAP_MAX));
 }
@@ -5803,10 +5957,6 @@ pub(crate) struct StripRender {
     /// Home↔Library↔Search route flip rather than restart on the far side. It lived in `home.rs`
     /// while Home was the only screen the chip could be focused on.
     chip_expand: crate::ui::Spring,
-    /// Whether the Settings gear owns the remote this frame. Presentation only, never logical state.
-    gear_focused: bool,
-    /// Whether the active-server badge owns the remote this frame. Presentation only.
-    instance_focused: bool,
 }
 
 impl StripRender {
@@ -5815,8 +5965,6 @@ impl StripRender {
             tab_scroll: crate::ui::Spring::at(0.0),
             top_strip: TabStrip::new(),
             chip_expand: crate::ui::Spring::at(0.0),
-            gear_focused: false,
-            instance_focused: false,
         }
     }
 
@@ -5832,13 +5980,6 @@ impl StripRender {
         self.chip_expand.pos
     }
 
-    pub(crate) fn gear_focused(&self) -> bool {
-        self.gear_focused
-    }
-
-    pub(crate) fn instance_focused(&self) -> bool {
-        self.instance_focused
-    }
 
 }
 
@@ -6209,8 +6350,24 @@ fn linearize(c: f32) -> f32 {
 fn rel_luma(c: [f32; 4]) -> f32 {
     0.2126 * linearize(c[0]) + 0.7152 * linearize(c[1]) + 0.0722 * linearize(c[2])
 }
+/// **Which ink a control plate can be read against.** The focused face is not one colour: the
+/// chrome's violet (`JELLYFIN_VIOLET`, where the owner chose white at ~3.8:1) and the ambient
+/// palettes' `CONTROL_FOCUS_FACE_L` 0.972 plate, which is nearly white and needs the near-black.
+/// So the light ink is kept while it clears the large-text floor and the dark one takes over when
+/// it does not — the case a fixed token made invisible (the failure read-out's *Cambiar calidad*
+/// pill was white on white, measured on the simulator).
+fn ink_on_plate(plate: [f32; 4]) -> [f32; 4] {
+    /// WCAG AA for large text, which a control label at `CAPTION` bold is.
+    const LARGE_TEXT: f32 = 3.0;
+    if contrast(plate, theme::TEXT_PRIMARY) >= LARGE_TEXT {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::INK_ON_LIGHT_PLATE
+    }
+}
+
 /// WCAG contrast ratio between two opaque colours, brighter over darker.
-fn contrast(a: [f32; 4], b: [f32; 4]) -> f32 {
+pub(crate) fn contrast(a: [f32; 4], b: [f32; 4]) -> f32 {
     let (x, y) = (rel_luma(a), rel_luma(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
@@ -6525,7 +6682,15 @@ const GLASS_TRACK_BUDGET_MAX: f32 = 2.0
 /// The track's geometry budget and the explicit flat-material experiment are the only material
 /// refusals. Occlusion and source eligibility are handled by the frame's layer walk.
 fn tab_glass_on(track_w: f32) -> bool {
-    !flat_tabs_armed() && track_w <= GLASS_TRACK_MAX
+    // **The Litefin bar is a PLATE, not a lens** (owner decision, 2026-12-06). The reference draws
+    // `rgba(16,16,16,.88)` across the whole 112px header with a `rgba(255,255,255,.06)` fill on
+    // the pill track: at 88% opacity there is nothing left worth blurring, and the blur of a
+    // 1920-wide band costs the Mali more per frame than anything else on this screen. The track
+    // therefore never takes the material again. `GLASS_TRACK_MAX` and the band arithmetic below
+    // stay for the gear, which is still glass, and for the day the owner wants the A/B back:
+    // `/tmp/butaca-flattabs` already toggles it without a second binary.
+    let _ = track_w;
+    false
 }
 
 /// Trigger probes are latched; paint must not perform a filesystem stat per surface.
@@ -6585,8 +6750,12 @@ fn tab_metrics_from(labels: &[String], icons: &[Option<crate::ui::icons::Icon>],
     let widths = words.iter().enumerate().map(|(i, word)| {
         // a MARK is a square at the control family's height, because a mark is not measured like
         // a word - the same rule the Search pill has always carried, now keyed on the face.
-        if icons.get(i).copied().flatten().is_some() { TAB_ICON_PILL_W }
-        else { measure(word) + 2.0 * TAB_PILL_PAD }
+        if icons.get(i).copied().flatten().is_some() && word.as_bytes().is_empty() {
+            // A BARE mark (a library row's Back, Home and Search): the glyph alone, square.
+            TAB_ICON_ONLY_W
+        } else if icons.get(i).copied().flatten().is_some() {
+            TAB_ICON_D + TAB_ICON_GAP + measure(word) + 2.0 * TAB_PILL_PAD
+        } else { measure(word) + 2.0 * TAB_PILL_PAD }
     }).collect();
     (words, widths)
 }
@@ -6713,7 +6882,10 @@ impl TabGeometry<'_> {
 /// The one geometry expression consumed by both paint and the container's keyed members.
 fn tab_geometry(widths: &[f32], scroll: f32) -> TabGeometry<'_> {
     let view_w = tab_view_w(widths);
-    let x0 = TAB_ROW_X;
+    // **The pill group is LEFT-aligned after the brand** (owner, 2026-12-16: "falta alinear menu a
+    // la izquierda"): it starts at the reference's own left slot (`TAB_SLOT_LEFT`, the wordmark's
+    // 260 box plus the header's 40 gap) and grows right, scrolling once it reaches `TAB_VIEW_MAX`.
+    let x0 = TAB_SLOT_LEFT + TAB_TRACK_PAD;
     let clip = Rect::new(x0, TAB_PILL_Y, view_w, TAB_PILL_H);
     TabGeometry {
         widths,
@@ -6770,8 +6942,6 @@ fn tab_scroll_target(widths: &[f32], idx: usize, cur: f32) -> f32 {
 /// pending tab off its own `navigation_presentation()` before calling this).
 impl StripRender {
     pub(crate) fn update(&mut self, data: TabLabels<'_>, selected: c_int, focus: TopFocus, dt: f32) {
-        self.gear_focused = matches!(focus, TopFocus::Gear);
-        self.instance_focused = matches!(focus, TopFocus::Instance);
         let focused = focus.pill();
         // The chip is the bar's other stop, so its unfurl is stepped here rather than by whichever
         // screen happens to own the focus this frame — the same reason the capsules and the track's
@@ -6878,7 +7048,7 @@ impl StripRender {
         // on every screen wearing the bar, for as long as the app was open.
         // **The second comp has no track**, so nothing is solved, sampled or glass-plated for one:
         // the row's items are its only surface. `TAB_TRACK_PAD` is the flag (`0` = no track).
-        let glass_on = TAB_TRACK_PAD > 0.0 && tab_glass_on(track.w);
+        let glass_on = DRAW_TAB_TRACK && TAB_TRACK_PAD > 0.0 && tab_glass_on(track.w);
         let groundlog = ground_log_armed();
         // …and FASTER while a polarity is being decided: the decision is gated on two independent
         // readings, so the sampler's rate is the decision's rate, and every frame of it is spent
@@ -7003,7 +7173,7 @@ impl StripRender {
                 // The ring is white in both weights: it was a PAIR while the track had two
                 // polarities, an ink line for the light one and a light line for the dark, and the
                 // ink half went with the polarity.
-            } else {
+            } else if DRAW_TAB_TRACK {
                 // …and the same here: the chain refused, so the flat dark material is what draws —
                 // said to the spring, not to the value the spring publishes. See the note below.
                 p.rect_rimmed(
@@ -7029,7 +7199,7 @@ impl StripRender {
             // was a reported bug twice over: the write clobbered a value the spring owned, so the
             // next frame cut it back, and the hysteresis read the same clobbered value and walked
             // the committed polarity across with it. Both are gone with the polarity itself.
-            if TAB_TRACK_PAD > 0.0 {
+            if DRAW_TAB_TRACK && TAB_TRACK_PAD > 0.0 {
                 p.rect_rimmed(
                     track,
                     track.h * 0.5,
@@ -7081,11 +7251,8 @@ impl StripRender {
                 // booleans, or a mid-travel label could darken toward ACCENT_INK with nothing bright
                 // under it (`cap_cover` is the one rule both sides read).
                 let (fm, sm) = self.top_strip.mixes((px, widths[i]));
-                if let Some(icon) = data.mark(i) {
-                    // A MARK takes its ink from exactly the same `mixed_ink` the labels do - so it
-                    // darkens toward ACCENT_INK under the focus capsule in step with its neighbours
-                    // instead of being a separate colour story. The glyph is centred in the square
-                    // pill the widths were laid out for, at the strip's own icon ratio.
+                if let (Some(icon), true) = (data.mark(i), labels[i].as_bytes().is_empty()) {
+                    // A bare mark, centred in its square pill.
                     let d = TAB_ICON_D;
                     let ir = Rect::new(r.x + (r.w - d) * 0.5, r.y + (r.h - d) * 0.5, d, d);
                     crate::ui::icons::draw(
@@ -7094,6 +7261,31 @@ impl StripRender {
                         ir,
                         TabPill::mixed_ink_with(StripInks::MOCKUP, fm, sm),
                     );
+                } else if let Some(icon) = data.mark(i) {
+                    // **A mark AND its word** (Litefin): the glyph leads at the pill's padding edge
+                    // and the label follows [`TAB_ICON_GAP`] later, both inked from the same
+                    // `mixed_ink` so the pair darkens under the focus capsule as one object.
+                    let d = TAB_ICON_D;
+                    let ir = Rect::new(r.x + TAB_PILL_PAD, r.y + (r.h - d) * 0.5, d, d);
+                    crate::ui::icons::draw(
+                        p,
+                        icon,
+                        ir,
+                        TabPill::mixed_ink_with(StripInks::MOCKUP, fm, sm),
+                    );
+                    let lead = TAB_PILL_PAD + d + TAB_ICON_GAP;
+                    let lr = Rect::new(
+                        r.x + lead,
+                        r.y,
+                        (r.w - lead - TAB_PILL_PAD).max(1.0),
+                        r.h,
+                    );
+                    TabPill::new(labels[i].as_ptr(), TAB_TEXT_SZ, lr)
+                        .role(TAB_TEXT_ROLE)
+                        .kerned(true)
+                        .inks(StripInks::MOCKUP)
+                        .mix(fm, sm)
+                        .draw(&env, p);
                 } else {
                     TabPill::new(labels[i].as_ptr(), TAB_TEXT_SZ, r)
                         .role(TAB_TEXT_ROLE)
@@ -7119,7 +7311,7 @@ impl StripRender {
 /// There used to be a fourth, `Primary`: an always-filled cool-white CTA. It went with
 /// `theme::FILL_PRIMARY` in the 2026-08-13 palette sync — **nothing is filled by rank, only by
 /// focus**, so a control that lights up while the remote is elsewhere is a lie about where you are,
-/// and at ten feet its white was indistinguishable from [`theme::ACCENT`] anyway. It had no callers
+/// and at ten feet its white was indistinguishable from [`theme::accent()`] anyway. It had no callers
 /// by then; the hero Play pill has been `Accent` for months.
 #[derive(Clone, Copy)]
 pub enum ControlStyle {
@@ -7184,7 +7376,7 @@ pub enum ControlStyle {
 ///
 /// It changes the parts that require KNOWING the ground: `Keyed` accepts a [`ControlPalette`] for
 /// both face levels, while `Unkeyed` drops that palette, uses the HUD's light film and stronger
-/// idle edge at rest, flattens focus back to [`theme::ACCENT`] and raises its rim to pure white.
+/// idle edge at rest, flattens focus back to [`theme::accent()`] and draws its rim in the accent.
 /// Focus still means the same
 /// thing on both grounds — bright face, dark ink, pop and cast — but video cannot borrow a hue from
 /// pixels this process never sees.
@@ -7195,8 +7387,8 @@ pub enum ControlGround {
     Keyed,
     /// The VIDEO PLANE, under the HUD's own ramp: ambient tint is disabled, idle becomes the light
     /// film ([`theme::CONTROL_IDLE_FILL_UNKEYED`]) with its visible idle edge
-    /// ([`theme::CONTROL_RIM_IDLE_UNKEYED`]); focus is flat [`theme::ACCENT`] and its edge is the
-    /// pure-white line ([`theme::CONTROL_RIM_FOCUS_UNKEYED`]).
+    /// ([`theme::CONTROL_RIM_IDLE_UNKEYED`]); focus keeps that film and its edge is
+    /// the accent ring ([`theme::control_focus_ring`]).
     Unkeyed,
 }
 
@@ -7230,25 +7422,21 @@ impl ControlPalette {
     /// renderer must not re-derive it from a poster's ambient key. Idle and spent keep the
     /// palette's own roles — this changes the LIT state only.
     pub fn lit() -> Self {
-        let mut p = Self::default();
-        p.focus_top = theme::CHROME_LIT;
-        p.focus_body = theme::with_a(theme::CHROME_LIT, 0.92);
-        // **Every button, not only the lit one** (the owner's 2026-11-10 pass: "de hecho todos los
-        // botones #7373CB"). The idle face is the same tone, quieter: a control at rest reads as
-        // the same family as the one under the cursor, which is what makes the whole row feel like
-        // one set. `spent` stays the palette's own, since it encodes a countdown rather than a
-        // colour choice.
-        p.idle = theme::with_a(theme::CHROME_LIT, IDLE_TINT);
-        p
+        // **2026-12-14: one focus face for the whole app.** The violet-everywhere pass (2026-11-10,
+        // "todos los botones #7373CB") made every control in Ajustes read as selected; the lavender
+        // plate replaces it, so this is now the default palette under its old name, kept so
+        // callers that ask for "the chrome's lit tone" still compile to the shared face.
+        let _ = IDLE_TINT;
+        Self::default()
     }
 }
 
 impl Default for ControlPalette {
     fn default() -> Self {
         Self::ambient([
-            theme::SURFACE_APP[0],
-            theme::SURFACE_APP[1],
-            theme::SURFACE_APP[2],
+            theme::surface_app()[0],
+            theme::surface_app()[1],
+            theme::surface_app()[2],
         ])
     }
 }
@@ -7268,16 +7456,13 @@ impl ControlPalette {
         let keyed = |l: f32, scale: f32, alpha: f32| {
             oklab_to_srgb([l, ha * chroma * scale, hb * chroma * scale], alpha)
         };
-        let focus_top = keyed(
-            theme::CONTROL_FOCUS_FACE_L,
-            theme::CONTROL_FOCUS_AMBIENT_C,
-            1.0,
-        );
-        let focus_body = keyed(
-            theme::CONTROL_FOCUS_FACE_L - theme::CONTROL_FOCUS_BODY_STEP,
-            theme::CONTROL_FOCUS_AMBIENT_C,
-            1.0,
-        );
+        // **The focused face is the lavender plate on every ground** (2026-12-14). It used to be
+        // a near-white face tinted by the page's key (`CONTROL_FOCUS_FACE_L` 0.972), which the
+        // owner rejected on sight ("no me gusta el blanco de fondo"). The ambient key still tints
+        // the IDLE face, so a row at rest keeps belonging to its artwork; focus is one fixed,
+        // quieter colour the eye learns once.
+        let focus_top = theme::FOCUS_PLATE_TOP;
+        let focus_body = theme::FOCUS_PLATE;
         let idle = keyed(
             theme::CONTROL_IDLE_FACE_L,
             theme::CONTROL_IDLE_AMBIENT_C,
@@ -7285,7 +7470,7 @@ impl ControlPalette {
         );
         let spent = theme::mix(
             focus_top,
-            theme::SURFACE_APP,
+            theme::surface_app(),
             1.0 - theme::CONTROL_SPENT_FOCUS_W,
         );
         Self {
@@ -7414,9 +7599,8 @@ struct ControlFace {
 /// **[`ControlGround::Unkeyed`] is the one exception, and it is the ground asking, not the state.**
 /// Over the video plane both states use the 1.25px unkeyed geometry. Idle takes
 /// [`theme::CONTROL_RIM_IDLE_UNKEYED`] because the keyed 1px/.22 card edge disappeared between the
-/// light film and the panel's video composition; focus raises that same geometry to
-/// [`theme::CONTROL_RIM_FOCUS_UNKEYED`] — pure white, with no top boost because nothing is brighter
-/// than white. Keyed controls keep the same card edge in both states.
+/// light film and the panel's video composition; focus takes
+/// [`theme::control_focus_ring`] at the page control's own width. Keyed controls do the same.
 fn control_rim(
     p: Painter,
     r: Rect,
@@ -7427,20 +7611,25 @@ fn control_rim(
     ground: ControlGround,
 ) {
     let (rim, top, w) = control_rim_spec(focused, ground);
-    // the ÉTLIV — light spilling inward off that line. It belongs to the one edge that is a STATE,
-    // so it arrives and leaves with it.
-    let glow = (focused && ground == ControlGround::Unkeyed)
-        .then_some(theme::CONTROL_RIM_FOCUS_UNKEYED_GLOW);
+    let outline = face_outline(r);
+    if focused {
+        // Two passes: the shader ADDS a rim to its fill, which is right for a white sheen and wrong
+        // for a hue. Over the video film (translucent white) the accent saturated to white.
+        const NONE: [f32; 4] = [0.0; 4];
+        p.face_rimmed(r, rad, outline.as_ref(), top_face, body_face, NONE, 0.0, 0.0, None);
+        p.face_rimmed(r, rad, outline.as_ref(), NONE, NONE, rim, top, w, None);
+        return;
+    }
     p.face_rimmed(
         r,
         rad,
-        face_outline(r).as_ref(),
+        outline.as_ref(),
         top_face,
         body_face,
         rim,
         top,
         w,
-        glow,
+        None,
     );
 }
 
@@ -7497,22 +7686,16 @@ fn control_cast(p: Painter, r: Rect, rad: f32) {
 /// with no painter in it — the one place the two edges are chosen between, so a test can grade the
 /// choice without a GL context (nothing on the host draws a pixel).
 fn control_rim_spec(focused: bool, ground: ControlGround) -> ([f32; 4], f32, f32) {
+    if focused {
+        return (theme::control_focus_ring(), 0.0, theme::CONTROL_FOCUS_W);
+    }
     if ground == ControlGround::Unkeyed {
-        if focused {
-            // No top boost: the perimeter is already pure white and there is nothing brighter to
-            // crown it with — the design's two soft inner glows carry its volume inward instead.
-            return (
-                theme::CONTROL_RIM_FOCUS_UNKEYED,
-                0.0,
-                theme::CONTROL_RIM_FOCUS_UNKEYED_W,
-            );
-        }
         // Preserve the shared lamp's .06 crown step while giving the film enough base edge to
         // survive the TV's separate-plane video composition.
         return (
             theme::CONTROL_RIM_IDLE_UNKEYED,
             theme::GLASS_RIM_LIGHT[3] - theme::CARD_SHEEN[3],
-            theme::CONTROL_RIM_FOCUS_UNKEYED_W,
+            theme::CONTROL_RIM_IDLE_UNKEYED_W,
         );
     }
     (
@@ -7534,36 +7717,39 @@ impl ControlStyle {
             spent,
         };
         match self {
-            ControlStyle::Accent if ground == ControlGround::Unkeyed && focused => {
-                flat(theme::ACCENT, theme::ACCENT_INK, theme::CONTROL_SPENT_FILL)
-            }
-            ControlStyle::Accent if ground == ControlGround::Unkeyed => flat(
-                // The idle face over video is the chrome tone at a film's weight, so the transport
-                // and the hero's discs are the same colour family as everything else.
-                theme::with_a(theme::CHROME_LIT, UNKEYED_IDLE_TINT),
+            // Over video focus keeps the idle film and marks itself with the pop and the
+            // accent ring: the mockup's hover effect is the small scale, not a white face
+            // (owner, 2026-12-16).
+            ControlStyle::Accent if ground == ControlGround::Unkeyed && focused => flat(
+                theme::CONTROL_IDLE_FILL_UNKEYED,
                 theme::CONTROL_IDLE_INK,
                 theme::CONTROL_SPENT_FILL,
             ),
-            ControlStyle::Accent if focused => ControlFace {
-                top: palette.focus_top,
-                body: palette.focus_body,
-                // **White, not the accent plate's near-black.** That ink was tuned for a warm
-                // off-white plate; on the chrome's violet it measured ~2:1, which is what made the
-                // focused control look "wrong" rather than merely a different hue.
-                ink: theme::TEXT_PRIMARY,
-                spent: palette.spent,
-            },
+            ControlStyle::Accent if ground == ControlGround::Unkeyed => flat(
+                // The idle face over video is the light film the unkeyed tokens describe; the
+                // violet tint it wore made every transport disc read as already selected.
+                { let _ = UNKEYED_IDLE_TINT; theme::CONTROL_IDLE_FILL_UNKEYED },
+                theme::CONTROL_IDLE_INK,
+                theme::CONTROL_SPENT_FILL,
+            ),
+            // **`.btn` focus is a small zoom, not a white repaint** (owner, 2026-12-16: "el hover
+            // de color blanco ... debería ser un pequeño zoom, no un cambio de color tan radical").
+            // The face stays the palette's idle one; the pop and the control edge say "here".
             ControlStyle::Accent => flat(palette.idle, theme::CONTROL_IDLE_INK, palette.spent),
             ControlStyle::Custom { fill, ink } => flat(fill, ink, theme::CONTROL_SPENT_FILL),
-            ControlStyle::Keyline if focused && ground == ControlGround::Keyed => ControlFace {
-                top: palette.focus_top,
-                body: palette.focus_body,
-                ink: theme::ACCENT_INK,
-                spent: palette.spent,
-            },
-            ControlStyle::Keyline if focused => {
-                flat(theme::ACCENT, theme::ACCENT_INK, theme::CONTROL_SPENT_FILL)
-            }
+            // **`.pill`: the border goes white and nothing else moves.** The pill's own fill is
+            // its resting one, which is why both grounds answer the idle face here; the white
+            // edge is drawn by `control_rim` from `focused`.
+            ControlStyle::Keyline if focused && ground == ControlGround::Keyed => flat(
+                theme::PILL_KEYLINE_BG,
+                theme::TEXT_HEADING,
+                theme::CONTROL_SPENT_FILL,
+            ),
+            ControlStyle::Keyline if focused => flat(
+                theme::PILL_KEYLINE_BG,
+                theme::TEXT_HEADING,
+                theme::CONTROL_SPENT_FILL,
+            ),
             ControlStyle::Keyline => flat(
                 theme::PILL_KEYLINE_BG,
                 theme::TEXT_HEADING,
@@ -7781,19 +7967,25 @@ impl Button {
         content_run(sz, icon, advance, trailing).w + BTN_PILL_AIR
     }
 
-    /// Turn the pill into its own countdown: `frac` of its width is filled with
-    /// [`theme::CONTROL_SPENT_FILL`], the rest with the button's normal face, so time reads as a
-    /// sweep across the control itself instead of a separate rail beside it.
+    /// Turn the pill into its own countdown: `frac` of its width is filled with the accent the
+    /// install picked, the rest with the button's normal face, so time reads as a sweep across the
+    /// control itself instead of a separate rail beside it.
     ///
     /// **Progress and focus are separate channels, deliberately.** The first version drew the
     /// filled part as the FOCUSED face and the rest as the idle one, which collapsed the two: a
     /// focused counting button was pixel-identical to an unfocused idle one at t=0, and the label's
     /// ink flipped at the sweep line — bisecting a word with a hard edge, which from a couch reads
     /// as a torn glyph atlas rather than a timer. Now the face is drawn once, at its true focus
-    /// state, and only the FILL BEHIND the label changes — the ink never inverts.
+    /// state, and only the FILL BEHIND the label changes. The ink holds too, except over the light
+    /// accents (lime, amber), where white cannot be read: see [`Button::sweep`].
     pub fn progress(mut self, frac: f32) -> Self {
         self.progress = Some(frac);
         self
+    }
+
+    /// The countdown sweep's `(fill, ink)`: the accent, and the ink that reads on it.
+    fn sweep() -> ([f32; 4], [f32; 4]) {
+        (theme::accent(), theme::ink_on_accent())
     }
 
     /// The pill's filled background, including the countdown sweep when one is set. Takes the rect
@@ -7837,7 +8029,7 @@ impl Button {
         // sweep is drawn to the same OUTLINE with no edge of its own: a stadium here would spill
         // outside the capsule at the ends, which is precisely where a countdown is watched.
         p.clip(Rect::new(b.x, b.y, w, b.h));
-        let spent = face.spent;
+        let (spent, _) = Self::sweep();
         p.face_rimmed(
             b,
             rad,
@@ -7921,7 +8113,24 @@ impl View for Button {
                 ink,
             );
         }
-        p.text(self.label, gl + run.label, ty, self.sz, ink, 0, 1); // left-aligned after the icon
+        let (_, sweep_ink) = Self::sweep();
+        match self.progress {
+            Some(frac) if sweep_ink != ink => {
+                // Split at the same x the plate splits at, so each half stands on its own fill.
+                let b = face_box(r);
+                let w = b.w * frac.clamp(0.0, 1.0);
+                for (x, w, ink) in [(b.x, w, sweep_ink), (b.x + w, b.w - w, ink)] {
+                    if w > 0.0 {
+                        p.clip(Rect::new(x, b.y, w, b.h));
+                        p.text(self.label, gl + run.label, ty, self.sz, ink, 0, 1);
+                        p.clip_clear();
+                    }
+                }
+            }
+            _ => {
+                p.text(self.label, gl + run.label, ty, self.sz, ink, 0, 1); // left-aligned after the icon
+            }
+        }
         if let (Some(acc), Some((at, sz))) = (self.trailing, run.trailing) {
             crate::ui::icons::draw(
                 p,
@@ -8027,7 +8236,9 @@ pub(crate) fn badge(
             col
         }
         BadgeStyle::Filled => {
-            p.rrect(r, 7.0, 7.0, theme::BADGE_FILL);
+            // Drawn as the shared OUTLINE tag since 2026-12-14 (see [`theme::BADGE_RIM`]); the
+            // variant keeps its name so callers that ask for "a meta tag" are unchanged.
+            p.rring(r, 7.0, theme::BADGE_RIM_W, theme::BADGE_RIM);
             theme::TEXT_HEADING
         }
         BadgeStyle::OverArt => {

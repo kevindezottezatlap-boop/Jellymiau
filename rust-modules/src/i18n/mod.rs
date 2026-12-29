@@ -2,17 +2,83 @@
 use icu_decimal::{input::Decimal, DecimalFormatter};
 use icu_locale::Locale;
 use icu_plurals::{PluralCategory, PluralRules};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Preference {
-    #[default]
-    System,
-    En,
-    Es,
-    Be,
+macro_rules! languages {
+    ($($variant:ident = $tag:literal, $region:literal;)+) => {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub(crate) enum Preference {
+            #[default]
+            System,
+            $($variant,)+
+        }
+        impl Preference {
+            /// Every shipped language, for tests that measure or read each catalog.
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant,)+];
+            pub(crate) fn from_tag(s: &str) -> Self {
+                match s {
+                    $($tag => Self::$variant,)+
+                    _ => Self::System,
+                }
+            }
+            pub(crate) fn tag(self) -> &'static str {
+                match self {
+                    Self::System => "system",
+                    $(Self::$variant => $tag,)+
+                }
+            }
+        }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        pub(crate) enum Language {
+            $($variant,)+
+            /// Generated expanded labels; selectable only by the host simulator.
+            #[cfg_attr(not(any(test, feature = "hostsim")), allow(dead_code))]
+            Pseudo,
+        }
+        impl Language {
+            /// The catalog's BCP-47 tag, which is also what a server request carries.
+            pub(crate) fn tag(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $tag,)+
+                    Self::Pseudo => "en",
+                }
+            }
+            /// The formatting locale when the television names none.
+            fn regional(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $region,)+
+                    Self::Pseudo => "en-US",
+                }
+            }
+        }
+    };
+}
+// The same languages, in the same order, as `build_support/catalog.rs`'s `LANGUAGES`; a test
+// holds the two together.
+languages! {
+    En = "en", "en-US";
+    Es = "es", "es-ES";
+    Be = "be", "be-BY";
+    Fr = "fr", "fr-FR";
+    De = "de", "de-DE";
+    It = "it", "it-IT";
+    PtBr = "pt-BR", "pt-BR";
+    Nl = "nl", "nl-NL";
+    Pl = "pl", "pl-PL";
+    Ru = "ru", "ru-RU";
+    Tr = "tr", "tr-TR";
+    Id = "id", "id-ID";
+    Vi = "vi", "vi-VN";
+    ZhHans = "zh-Hans", "zh-CN";
+    Ja = "ja", "ja-JP";
+    Ko = "ko", "ko-KR";
+}
+impl Serialize for Preference {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.tag())
+    }
 }
 impl<'de> Deserialize<'de> for Preference {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -20,58 +86,54 @@ impl<'de> Deserialize<'de> for Preference {
         Ok(Self::from_tag(v.as_str().unwrap_or("system")))
     }
 }
-impl Preference {
-    pub(crate) fn from_tag(s: &str) -> Self {
-        match s {
-            "en" => Self::En,
-            "es" => Self::Es,
-            "be" => Self::Be,
-            _ => Self::System,
-        }
-    }
-    pub(crate) fn tag(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::En => "en",
-            Self::Es => "es",
-            Self::Be => "be",
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum Language {
-    En,
-    Es,
-    Be,
-    /// Generated expanded labels; selectable only by the host simulator.
-    #[cfg_attr(not(any(test, feature = "hostsim")), allow(dead_code))]
-    Pseudo,
-}
 impl Language {
-    pub(crate) fn tag(self) -> &'static str {
-        match self {
-            Self::En | Self::Pseudo => "en",
-            Self::Es => "es",
-            Self::Be => "be",
-        }
-    }
-    fn regional(self) -> &'static str {
-        match self {
-            Self::En | Self::Pseudo => "en-US",
-            Self::Es => "es-ES",
-            Self::Be => "be-BY",
-        }
-    }
+    /// The catalog a television UI locale reads. A script the catalog is not written in is an
+    /// unfamiliar language, so it falls back to English: Traditional Chinese (`zh-Hant`, or a
+    /// region that writes it) is not answered in Simplified. Every Portuguese reads the Brazilian
+    /// catalog, the only one shipped.
     fn parse(s: &str) -> Self {
         let Ok(l) = s.parse::<Locale>() else {
             return Self::En;
         };
+        let script = l.id.script;
+        let written_in = |want: &str| script.is_none_or(|s| s.as_str() == want);
+        let region = l.id.region;
+        let traditional = script.is_none()
+            && region.is_some_and(|r| matches!(r.as_str(), "TW" | "HK" | "MO"));
         match l.id.language.as_str() {
-            "es" if l.id.script.is_none_or(|s| s.as_str() == "Latn") => Self::Es,
-            "be" if l.id.script.is_none_or(|s| s.as_str() == "Cyrl") => Self::Be,
+            "es" if written_in("Latn") => Self::Es,
+            "be" if written_in("Cyrl") => Self::Be,
+            "fr" if written_in("Latn") => Self::Fr,
+            "de" if written_in("Latn") => Self::De,
+            "it" if written_in("Latn") => Self::It,
+            "pt" if written_in("Latn") => Self::PtBr,
+            "nl" if written_in("Latn") => Self::Nl,
+            "pl" if written_in("Latn") => Self::Pl,
+            "ru" if written_in("Cyrl") => Self::Ru,
+            "tr" if written_in("Latn") => Self::Tr,
+            "id" if written_in("Latn") => Self::Id,
+            "vi" if written_in("Latn") => Self::Vi,
+            "zh" if written_in("Hans") && !traditional => Self::ZhHans,
+            "ja" if written_in("Jpan") => Self::Ja,
+            "ko" if written_in("Kore") => Self::Ko,
             _ => Self::En,
         }
     }
+    /// The language subtag alone: `pt` of `pt-BR`, `zh` of `zh-Hans`.
+    fn subtag(self) -> &'static str {
+        self.tag().split('-').next().unwrap_or("en")
+    }
+}
+/// `s` in capitals, by the interface language's own rule: Turkish pairs `i` with `İ` and `ı` with
+/// `I`, which Unicode's default mapping merges into one letter.
+pub(crate) fn uppercase(s: &str) -> String {
+    uppercase_for(current().language(), s)
+}
+fn uppercase_for(language: Language, s: &str) -> String {
+    if language == Language::Tr {
+        return s.replace('i', "İ").to_uppercase();
+    }
+    s.to_uppercase()
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Clock {
@@ -120,7 +182,7 @@ impl LocaleContext {
             .and_then(normalize)
             .or_else(|| {
                 let selected = selected.parse::<Locale>().ok()?;
-                (selected.id.language.as_str() == language.tag() && selected.id.region.is_some())
+                (selected.id.language.as_str() == language.subtag() && selected.id.region.is_some())
                     .then(|| selected.to_string())
             })
             .unwrap_or_else(|| language.regional().into());
@@ -223,15 +285,11 @@ pub(crate) fn pseudo_on_this_thread_for_test() -> ThreadLocaleGuard {
 /// drops — the pseudo-locale's thread-local door, for tests that measure real translations.
 #[cfg(test)]
 pub(crate) fn language_on_this_thread_for_test(preference: Preference) -> ThreadLocaleGuard {
-    static EN: OnceLock<LocaleContext> = OnceLock::new();
-    static ES: OnceLock<LocaleContext> = OnceLock::new();
-    static BE: OnceLock<LocaleContext> = OnceLock::new();
-    let slot = match preference {
-        Preference::Es => &ES,
-        Preference::Be => &BE,
-        Preference::En | Preference::System => &EN,
-    };
-    let cx = slot.get_or_init(|| LocaleContext::resolve(preference, None, None, None, None));
+    static CONTEXTS: [OnceLock<LocaleContext>; Preference::ALL.len()] =
+        [const { OnceLock::new() }; Preference::ALL.len()];
+    let at = Preference::ALL.iter().position(|p| *p == preference).unwrap_or(0);
+    let cx = CONTEXTS[at]
+        .get_or_init(|| LocaleContext::resolve(Preference::ALL[at], None, None, None, None));
     ThreadLocaleGuard(THREAD_LOCALE.with(|slot| slot.replace(Some(cx))))
 }
 

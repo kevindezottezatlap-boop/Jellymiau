@@ -1092,9 +1092,9 @@ mod tests {
             sub("English", "subrip"),
         ]);
         assert_eq!(rows.len(), 3, "plain×2, forced, SDH");
-        assert_eq!(rows[0].detail, "SUBRIP \u{b7} 2 tracks");
-        assert_eq!(rows[1].detail, "SUBRIP \u{b7} Forced");
-        assert_eq!(rows[2].detail, "SUBRIP \u{b7} SDH");
+        assert_eq!(rows[0].detail, "SRT \u{b7} 2 tracks");
+        assert_eq!(rows[1].detail, "SRT \u{b7} Forced");
+        assert_eq!(rows[2].detail, "SRT \u{b7} SDH");
     }
 
     /// A track flagged BOTH forced and SDH says both, as this panel always has — the shared
@@ -1105,11 +1105,11 @@ mod tests {
         both.forced = true;
         both.sdh = true;
         let rows = subtitle_rows(&[both]);
-        assert_eq!(rows[0].detail, "SUBRIP \u{b7} Forced \u{b7} SDH");
+        assert_eq!(rows[0].detail, "SRT \u{b7} Forced \u{b7} SDH");
         // and a title that only spells a kind adds that flag rather than repeating the word
         let mut titled = sub("English", "subrip");
         titled.title = "English SDH".into();
-        assert_eq!(subtitle_rows(&[titled])[0].detail, "SUBRIP \u{b7} SDH");
+        assert_eq!(subtitle_rows(&[titled])[0].detail, "SRT \u{b7} SDH");
     }
 
     /// The VIDEO and FILE columns, against the design's `streamGroups` for the same item. Each

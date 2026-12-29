@@ -46,6 +46,7 @@ pub(crate) struct Pointer {
     /// decides whether a motion event is dispatched as `InputKind::Pointer` or `InputKind::Drag`.
     pub(crate) button_down: bool,
     pub(crate) last_wheel: u32,  // last wheel tick, for the wheel's own debounce
+    edge: Option<(i32, u32)>, // which screen edge the pointer is on, and when it last stepped there
 }
 impl Pointer {
     /// Pointer mode, cursor shown, nothing held or dragging — where the loop starts.
@@ -58,7 +59,37 @@ impl Pointer {
         last_motion: 0,
         button_down: false,
         last_wheel: 0,
+        edge: None,
     };
+
+    /// **Moving the pointer against the top or bottom edge scrolls**, one step at a time: what is
+    /// below the fold has no pixel to point at, and the wheel is not the first thing a hand holding
+    /// the pointer looks for. Answers in the wheel's own signs (-1 down, 1 up, 0 nothing).
+    ///
+    /// It is asked per MOTION event, so a remote left on the sofa scrolls nothing, and the first
+    /// step waits, so crossing the edge on the way out does not move the page either.
+    pub(crate) fn edge_step(&mut self, y: f32, now: u32) -> i32 {
+        const BAND: f32 = 48.0;
+        const EVERY_MS: u32 = 350;
+        let dir = if y >= crate::ui::consts::SCR_H - BAND {
+            -1
+        } else if y <= BAND {
+            1
+        } else {
+            0
+        };
+        match self.edge {
+            _ if dir == 0 => self.edge = None,
+            Some((on, at)) if on == dir => {
+                if now.wrapping_sub(at) >= EVERY_MS {
+                    self.edge = Some((dir, now));
+                    return dir;
+                }
+            }
+            _ => self.edge = Some((dir, now)),
+        }
+        0
+    }
 }
 
 // `home_activate` (the OK/pointer activation ladder for the legacy Home grid) was retired with
@@ -364,7 +395,7 @@ mod activate_card_tests {
     /// still visible: without the grader, a press that forgot to arm it would look exactly like one
     /// whose window nobody had opened yet.
     #[test]
-    fn a_film_card_arms_the_pre_playback_window_and_a_show_does_not() {
+    fn a_card_press_never_arms_the_pre_playback_window() {
         let _guard = crate::testlock::serial();
         let mut ps = crate::route::PlaybackSession::default();
         let mt = unsafe { crate::task::MainThread::assume() };
@@ -393,9 +424,9 @@ mod activate_card_tests {
                 &mut pages, &mut bridge, &mut menu_play_await, 0);
         }
         assert_eq!(
-            bridge.poster_preplay_armed().map(|(sid, rk)| (sid, rk.to_string())),
-            Some((sid, "film-1".to_string())),
-            "a film's poster asks for the page AND the window"
+            bridge.poster_preplay_armed(),
+            None,
+            "a card press opens the page and nothing else; the owner removed the window"
         );
 
         // **A resume tile arms nothing**: it is already in progress, so the decision to watch was
@@ -411,9 +442,9 @@ mod activate_card_tests {
                 &mut pages, &mut bridge, &mut menu_play_await, 0);
         }
         assert_eq!(
-            bridge.poster_preplay_armed().map(|(sid, rk)| (sid, rk.to_string())),
-            Some((sid, "film-1".to_string())),
-            "an in-progress film asks for its page and nothing else"
+            bridge.poster_preplay_armed(),
+            None,
+            "an in-progress film arms nothing either"
         );
 
         let mut pages = crate::ui::dispatch::Dispatcher::<super::bridge::AppHost>::new();
@@ -426,9 +457,9 @@ mod activate_card_tests {
         // show's press must not have replaced it: a show's page plays its on-deck episode, so there
         // is no file for a window to describe.
         assert_eq!(
-            bridge.poster_preplay_armed().map(|(sid, rk)| (sid, rk.to_string())),
-            Some((sid, "film-1".to_string())),
-            "a show's card asks for its page and nothing else"
+            bridge.poster_preplay_armed(),
+            None,
+            "a show's card arms nothing either"
         );
     }
 
@@ -675,6 +706,18 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
                 pages,
                 bridge,
                 playback.0,
+            );
+        }
+        Action::AddToPlaylist(rk) => {
+            // A destination, not a write here: the loop pushes the playlists page in "add" mode,
+            // which lists the account's playlists and adds this item to the one chosen. The write
+            // itself runs on the playlists worker.
+            super::bridge::nav_push(
+                pages,
+                crate::screens::registry::AppArg::Playlists(crate::screens::registry::PlaylistsArg {
+                    playlist: None,
+                    add: Some((sid, rk)),
+                }),
             );
         }
     }
@@ -1399,4 +1442,23 @@ pub(crate) fn back_at_root() {
 /// host left for a fade to run over (what `settings::hide()` used to say).
 pub(crate) fn delete_all_local_data_and_sign_out(pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>) {
     super::bridge::execute_session_command(pages, crate::auth::SessionCmd::EraseLocal);
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::Pointer;
+
+    #[test]
+    fn the_pointer_scrolls_only_while_it_moves_against_an_edge() {
+        let mut ptr = Pointer::IDLE;
+        assert_eq!(ptr.edge_step(1070.0, 1000), 0, "arriving at the edge is not a step");
+        assert_eq!(ptr.edge_step(1070.0, 1200), 0);
+        assert_eq!(ptr.edge_step(1070.0, 1400), -1);
+        assert_eq!(ptr.edge_step(1070.0, 1500), 0, "one step per beat");
+        assert_eq!(ptr.edge_step(1070.0, 1800), -1);
+        assert_eq!(ptr.edge_step(600.0, 1900), 0, "leaving the edge ends it");
+        assert_eq!(ptr.edge_step(1070.0, 3000), 0, "and coming back waits again");
+        assert_eq!(ptr.edge_step(10.0, 3500), 0);
+        assert_eq!(ptr.edge_step(10.0, 3900), 1, "the top edge goes up");
+    }
 }

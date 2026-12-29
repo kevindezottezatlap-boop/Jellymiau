@@ -397,15 +397,11 @@ pub(crate) struct ModalBench {
 }
 
 impl ModalBench {
-    /// **Library menu and Filmography are not in the rotation, deliberately.** Both present only
-    /// over a page this bench does not otherwise visit: the library menu needs a live, MOUNTED
-    /// Library page instance to hang its `SectionAddress`/`InstanceId` off — a push concern, the
-    /// push bench's Library leg's, not a modal-only bench's — and Filmography needs a live Person
-    /// page, itself gated on a Detail item's cast data exactly as the push bench's own Person leg
-    /// is. Folding either dependency chain in here would make "the modal ramp" measure page setup
-    /// cost as well as the present/dismiss transition the bench exists to grade. Both are named in
-    /// the spec as "if reachable"; this is the call that neither is, cleanly, from a modal-only
-    /// bench — see the AGENTS.md report for the full account.
+    /// **The Library menu is not in the rotation, deliberately.** It presents only over a page this
+    /// bench does not otherwise visit: it needs a live, MOUNTED Library page instance to hang its
+    /// `SectionAddress`/`InstanceId` off, a push concern and the push bench's Library leg's. Folding
+    /// that in here would make "the modal ramp" measure page setup cost as well as the
+    /// present/dismiss transition the bench exists to grade.
     pub(crate) fn new(n: u32, rk: String) -> Self {
         let mut targets = vec![ModalTarget::Settings, ModalTarget::AccountMenu, ModalTarget::About];
         if rk.is_empty() {
@@ -417,9 +413,8 @@ impl ModalBench {
             targets.insert(2, ModalTarget::ItemMenu);
         }
         crate::log(
-            "bench: modalbench skips library menu (needs a live, mounted Library page instance) \
-             and filmography (needs a live Person page, itself gated on Detail cast data) — both \
-             are push-navigation dependencies a modal-only bench should not carry, see ModalBench::new's doc",
+            "bench: modalbench skips library menu (needs a live, mounted Library page instance): a \
+             push-navigation dependency a modal-only bench should not carry, see ModalBench::new's doc",
         );
         Self { clock: BenchClock::round_trip(n), rk, targets }
     }

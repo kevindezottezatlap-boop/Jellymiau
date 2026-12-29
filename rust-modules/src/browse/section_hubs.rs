@@ -191,6 +191,11 @@ impl<'a> HubsView<'a> {
         self.shelves
     }
 
+    /// The card for `(sid, rk)` on any of the section's shelves.
+    pub(crate) fn find(self, sid: ServerId, rk: &str) -> Option<&'a CatalogMovie> {
+        crate::catalog::find_card(self.shelves.iter().flat_map(|s| &s.items), sid, rk)
+    }
+
     pub(crate) fn publication(self) -> Publication {
         self.publication
     }
@@ -390,15 +395,15 @@ impl super::BrowseState {
             .unwrap_or(false)
     }
 
-    pub(super) fn hubs_set_watched_local(&mut self, sid: ServerId, rk: &str, on: bool) -> bool {
+    pub(super) fn hubs_edit_local(&mut self, sid: ServerId, rk: &str, edit: crate::catalog::LocalEdit) -> bool {
         let mut hit = false;
         for st in self.states_mut() {
-            if edit_watched(&mut st.hubs.committed, sid, rk, on) {
+            if edit_shelves(&mut st.hubs.committed, sid, rk, edit) {
                 st.hubs.revised();
                 hit = true;
             }
             if let Some(staged) = st.hubs.staged.as_mut() {
-                edit_watched(staged, sid, rk, on);
+                edit_shelves(staged, sid, rk, edit);
             }
         }
         hit
@@ -427,7 +432,7 @@ impl super::BrowseState {
     }
 }
 
-fn edit_watched(shelves: &mut Arc<Vec<Shelf>>, sid: ServerId, rk: &str, on: bool) -> bool {
+fn edit_shelves(shelves: &mut Arc<Vec<Shelf>>, sid: ServerId, rk: &str, edit: crate::catalog::LocalEdit) -> bool {
     if !shelves
         .iter()
         .flat_map(|shelf| shelf.items.iter())
@@ -440,7 +445,7 @@ fn edit_watched(shelves: &mut Arc<Vec<Shelf>>, sid: ServerId, rk: &str, on: bool
         .flat_map(|shelf| shelf.items.iter_mut())
     {
         if crate::registry::same_item((item.sid, &item.rk), (sid, rk)) {
-            crate::catalog::set_watched(item, on);
+            edit.apply(item);
         }
     }
     true
@@ -828,9 +833,9 @@ mod tests {
         let revision = before.view().revision();
         let item = &before.view().shelves()[0].items[0];
         let (sid, rk) = (item.sid, item.rk.clone());
-        assert!(!state.hubs_set_watched_local(sid, "absent-item", true));
+        assert!(!state.hubs_edit_local(sid, "absent-item", crate::catalog::LocalEdit::Watched(true)));
         assert_eq!(state.hubs_snapshot(sec).view().revision(), revision);
-        assert!(state.hubs_set_watched_local(sid, &rk, true));
+        assert!(state.hubs_edit_local(sid, &rk, crate::catalog::LocalEdit::Watched(true)));
         let edited = state.hubs_snapshot(sec);
         assert_ne!(edited.view().revision(), revision);
         assert!(!before.view().shelves()[0].items[0].watched);
@@ -847,7 +852,7 @@ mod tests {
             .unwrap()
             .hubs
             .land_ok(vec![staged]);
-        assert!(!state.hubs_set_watched_local(sid, "staged-only", true));
+        assert!(!state.hubs_edit_local(sid, "staged-only", crate::catalog::LocalEdit::Watched(true)));
         assert_eq!(state.hubs_snapshot(sec).view().revision(), edited.view().revision());
         assert!(state.hubs_commit_staged(sec, true));
         let published = state.hubs_snapshot(sec);
@@ -953,7 +958,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .clone();
-        assert!(!state.hubs_set_watched_local(sid, "not-present", true));
+        assert!(!state.hubs_edit_local(sid, "not-present", crate::catalog::LocalEdit::Watched(true)));
         let after_miss = state.hubs_snapshot(sec);
         assert!(Arc::ptr_eq(
             retained.data.as_ref().unwrap(),
@@ -969,7 +974,7 @@ mod tests {
                 .unwrap()
         ));
 
-        assert!(state.hubs_set_watched_local(sid, &rk, true));
+        assert!(state.hubs_edit_local(sid, &rk, crate::catalog::LocalEdit::Watched(true)));
         let edited = state.hubs_snapshot(sec);
         assert!(!Arc::ptr_eq(
             retained.data.as_ref().unwrap(),

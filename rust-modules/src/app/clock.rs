@@ -41,6 +41,24 @@ pub(crate) fn now() -> u32 {
     unsafe { SDL_GetTicks() }
 }
 
+/// Milliseconds since the television booted, counting the time it spent suspended, which [`now`]'s
+/// clock leaves out: for a deadline that has to hold across standby. Under a replay, the recorded
+/// tick like [`now`].
+pub(crate) fn uptime_ms() -> u64 {
+    if let Some(ms) = REPLAY.with(|c| c.get()) {
+        return u64::from(ms);
+    }
+    // macOS has no CLOCK_BOOTTIME; its CLOCK_MONOTONIC counts sleep.
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid out-pointer for the call.
+    unsafe { libc::clock_gettime(CLOCK, &mut ts) };
+    ts.tv_sec as u64 * 1_000 + ts.tv_nsec as u64 / 1_000_000
+}
+
 /// The replay driver sets the frame's time before the frame reads it.
 pub(crate) fn set_replay(ms: u32) {
     REPLAY.with(|c| c.set(Some(ms)));
@@ -52,6 +70,7 @@ mod tests {
     fn a_replay_tick_overrides_the_clock_for_the_thread() {
         super::set_replay(4242);
         assert_eq!(super::now(), 4242);
+        assert_eq!(super::uptime_ms(), 4242);
         super::REPLAY.with(|c| c.set(None));
     }
 }

@@ -64,6 +64,13 @@ impl<'a> SearchView<'a> {
     pub(crate) fn shelves(self) -> &'a [Shelf] {
         self.0.shelves.as_deref().map(Vec::as_slice).unwrap_or(&[])
     }
+    /// The result card for `(sid, rk)`.
+    pub(crate) fn find(self, sid: crate::registry::ServerId, rk: &str) -> Option<&'a crate::catalog::CatalogMovie> {
+        crate::catalog::find_card(self.shelves().iter().flat_map(|s| &s.items).filter_map(|it| match it {
+            super::Item::Media(m) => Some(m),
+            super::Item::Tag(_) => None,
+        }), sid, rk)
+    }
     pub(crate) fn state(self) -> State { self.0.state }
     pub(crate) fn query_gen(self) -> u32 { self.0.query_gen }
     pub(crate) fn recents(self) -> &'a super::recents::RecentsSnapshot { &self.0.recents }

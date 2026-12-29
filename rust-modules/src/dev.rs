@@ -143,7 +143,7 @@ const DIAG: [&str; 31] = [
 #[cfg(any(feature = "devtriggers", test))]
 const CONTROLLED: &[&str] = &[
     "rec", "recplay", "focus", "noidle", "token", "app-init", "settings",
-    "detail", "detailsec", "detailok", "filmography", "personcredits", "nowan",
+    "detail", "detailsec", "detailok", "nowan",
 ];
 
 /// Is the recorded trigger `trigger` (full `butaca-<name>` form, as [`armed_triggers`] lists

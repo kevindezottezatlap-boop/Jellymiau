@@ -70,7 +70,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::ffi::{CStr, CString};
 use std::hash::{Hash, Hasher};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
@@ -130,6 +130,23 @@ pub(crate) enum FontRole {
     /// so drawing it at 15 renders 14.5px — the reference's subtitle exactly — and at 14 renders
     /// 13.53, its 13.5px card line. One file, two exact sizes.
     InterfaceSubTight = 7,
+    /// Plain subtitle text: the television's own LG Smart UI Regular, the face its web apps (and
+    /// Litefin) draw captions in. It is LG's and cannot be shipped, so a set without it, and every
+    /// host build, draws Poppins 400. Always the regular cut.
+    Caption = 8,
+}
+
+/// The television's interface face, borrowed for [`FontRole::Caption`].
+const LG_SMART_UI: &str = "/usr/share/fonts/LG_Smart_UI-Regular.ttf";
+
+/// The caption face this machine has. Asked once: a font file does not come and go mid-session.
+fn caption_file() -> &'static str {
+    static FILE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| caption_file_from(std::path::Path::new(LG_SMART_UI).is_file()))
+}
+
+fn caption_file_from(has_lg_face: bool) -> &'static str {
+    if has_lg_face { LG_SMART_UI } else { "appfont-poppins-400.ttf" }
 }
 
 impl FontRole {
@@ -138,19 +155,28 @@ impl FontRole {
     /// [`inter_font`], never here.
     fn files(self) -> (&'static str, &'static str) {
         match self {
-            FontRole::Interface => ("appfont-manrope-400.ttf", "appfont-manrope-700.ttf"),
-            FontRole::Display => ("appfont-fraunces-600.ttf", "appfont-fraunces-700.ttf"),
-            // One cut, so a bold run keeps the same 600 rather than jumping to Manrope 700.
-            FontRole::InterfaceMedium => ("appfont-manrope-600.ttf", "appfont-manrope-600.ttf"),
+            FontRole::Interface => ("appfont-poppins-400.ttf", "appfont-poppins-700.ttf"),
+            FontRole::Display => ("appfont-poppins-600.ttf", "appfont-poppins-700.ttf"),
+            // One cut, so a bold run keeps the same 600 rather than jumping to 700.
+            FontRole::InterfaceMedium => ("appfont-poppins-600.ttf", "appfont-poppins-600.ttf"),
             // Ditto: the brand has one optical size and one weight.
-            FontRole::Brand => ("appfont-brand-700.ttf", "appfont-brand-700.ttf"),
-            FontRole::Clock => ("appfont-clock-700.ttf", "appfont-clock-700.ttf"),
-            FontRole::Avatar => ("appfont-manrope-800.ttf", "appfont-manrope-800.ttf"),
-            FontRole::InterfaceSub => ("appfont-manrope-500.ttf", "appfont-manrope-500.ttf"),
+            FontRole::Brand => ("appfont-poppins-600.ttf", "appfont-poppins-600.ttf"),
+            FontRole::Clock => ("appfont-poppins-600.ttf", "appfont-poppins-600.ttf"),
+            FontRole::Avatar => ("appfont-poppins-600.ttf", "appfont-poppins-600.ttf"),
+            FontRole::InterfaceSub => ("appfont-poppins-500.ttf", "appfont-poppins-500.ttf"),
             FontRole::InterfaceSubTight => {
                 ("appfont-manrope-500-sub.ttf", "appfont-manrope-500-sub.ttf")
             }
+            // An absolute path when it is the set's own: `paths::in_app_dir` joins, and joining an
+            // absolute path yields that path.
+            FontRole::Caption => (caption_file(), caption_file()),
         }
+    }
+
+    /// Whether Inter stands in for this role with its bold cut. A role whose regular file is
+    /// already a 600 is heavy without asking for bold, and drew thin titles in Russian.
+    fn inter_bold(self, bold: bool) -> bool {
+        bold || self.files().0.ends_with("-600.ttf")
     }
 }
 
@@ -228,6 +254,16 @@ struct SdlColor {
 extern "C" {
     fn TTF_Init() -> c_int;
     fn TTF_OpenFont(file: *const c_char, ptsize: c_int) -> *mut TtfFont;
+    /// SDL's last error string — what a failed `TTF_OpenFont` leaves behind. Core SDL2, not
+    /// SDL_ttf, so the symbol-caution above this block does not apply to it: `libSDL2-2.0.so.0`
+    /// exports `SDL_GetError` on every firmware inventory `tools/fwcompat.py` has (3.9.2 through
+    /// 11.2.0, `--lib libSDL2-2.0.so.0 --grep '^SDL_GetError$'`).
+    fn SDL_GetError() -> *const c_char;
+    /// Frees everything `TTF_OpenFont` allocated for one face/size. Present in `libSDL2_ttf-2.0.so.0`
+    /// on all 10 firmware images `tools/fwcompat.py` has (3.9.2 through 11.2.0,
+    /// `--lib libSDL2_ttf-2.0.so.0 --grep '^TTF_CloseFont$'`) — called only from [`flush_stale_faces`],
+    /// never mid-draw, and only on a slot this module itself opened.
+    fn TTF_CloseFont(font: *mut TtfFont);
     fn TTF_RenderUTF8_Blended(
         font: *mut TtfFont,
         text: *const c_char,
@@ -317,12 +353,73 @@ static mut FONTS_B: [[*mut TtfFont; FONT_SLOTS]; FONT_ROLES] =
 /// How many [`FontRole`] variants exist — the arrays above index by discriminant, so this is the
 /// one place the count is written and `font_at`'s bound is a debug assertion rather than a panic on
 /// the set (it was a hard index when a fourth role arrived, 2026-11-25).
-const FONT_ROLES: usize = 8;
+const FONT_ROLES: usize = 9;
 /// The retained Inter fallback face, one per pixel size, per weight. Shared by both roles behind
 /// their own primary face, so a role never opens it until a codepoint actually needs it.
 static mut FONTS_INTER: [*mut TtfFont; FONT_SLOTS] = [std::ptr::null_mut(); FONT_SLOTS];
 static mut FONTS_INTER_B: [*mut TtfFont; FONT_SLOTS] = [std::ptr::null_mut(); FONT_SLOTS];
 static mut TEXT_OK: c_int = 0;
+
+/// Bumped whenever the *Tamaño del texto* preference changes
+/// (`route::decision::restore_text_scale`, which runs on whatever thread set it — a user's own
+/// click is dispatched off the render thread, `app::preferences::PreferenceCmd::TextScale`). A
+/// single atomic store; the arrays [`flush_stale_faces`] actually closes are untouched here.
+static TEXT_SCALE_GENERATION: AtomicU8 = AtomicU8::new(0);
+/// The generation every currently-open face in this module was opened under. Read and written
+/// only inside [`flush_stale_faces`], which is render-thread-only like every other function that
+/// touches these arrays.
+static mut FACES_OPENED_AT_GENERATION: u8 = 0;
+
+/// `route::decision::restore_text_scale`'s hook into this module: issue #594, a change to *Tamaño
+/// del texto* had no visible effect until the app restarted. Each face is opened once per logical
+/// size for the process's whole life (`font_at`/`inter_font_at`/`link_font`'s lazy-open caches),
+/// and `face_pt` only reads the preference at THAT moment — so every size already drawn once kept
+/// its old pixel size no matter how many times the preference changed afterwards. Nothing ever
+/// closed a face to let it reopen.
+pub(crate) fn bump_text_scale_generation() {
+    TEXT_SCALE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Closes every face this module has opened if the *Tamaño del texto* preference has changed
+/// since they were opened, so the next lazy-open in `font_at`/`inter_font_at`/`link_font` reopens
+/// through `face_pt` at the new scale. Called first thing by all three — two relaxed loads when
+/// nothing changed, which is every frame but the one right after a toggle.
+///
+/// **Render-thread only**, same as every other function that touches [`FONTS`] and its
+/// siblings — closing a face out from under a draw that is mid-`TTF_RenderUTF8_Blended` on it
+/// would be a use-after-free, which is exactly why this runs at the TOP of an opener rather than
+/// from the preference's own write, off the render thread, where the write happens.
+unsafe fn flush_stale_faces() {
+    let want = TEXT_SCALE_GENERATION.load(Ordering::Relaxed);
+    let have = *addr_of!(FACES_OPENED_AT_GENERATION);
+    if want == have {
+        return;
+    }
+    for arr in &mut *addr_of_mut!(FONTS) {
+        close_all_in(arr);
+    }
+    for arr in &mut *addr_of_mut!(FONTS_B) {
+        close_all_in(arr);
+    }
+    close_all_in(&mut *addr_of_mut!(FONTS_INTER));
+    close_all_in(&mut *addr_of_mut!(FONTS_INTER_B));
+    close_all_in(&mut *addr_of_mut!(FONTS_CJK));
+    close_all_in(&mut *addr_of_mut!(FONTS_SYS));
+    // A face that failed to open did so at the OLD pixel size; the new scale may fit where the
+    // old one did not (or the reverse), so a stale refusal must not skip the retry (see #554).
+    *addr_of_mut!(LINK_OPEN_FAILED) = [[false; FONT_SLOTS]; CHAIN.len()];
+    *addr_of_mut!(FACES_OPENED_AT_GENERATION) = want;
+}
+
+/// Closes and nulls every open slot of one face array.
+unsafe fn close_all_in(arr: &mut [*mut TtfFont; FONT_SLOTS]) {
+    for slot in arr.iter_mut() {
+        if !slot.is_null() {
+            TTF_CloseFont(*slot);
+            *slot = std::ptr::null_mut();
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct TCacheEntry {
@@ -738,7 +835,22 @@ fn log_font_fallback_once() {
     });
 }
 
+/// **The pixel size a face is OPENED at**, after the *Tamaño del texto* preference
+/// (`route::text_scale`): 0 small (0.875), 1 normal (the identity), 2 large (1.15). Every draw and
+/// measure reaches a face through the three openers below, so widths, heights, cap bands and the
+/// glyph textures all move together; the cache slot stays keyed by the logical rung. Normal is the
+/// exact identity, so every test and recording written before the preference sees the same faces.
+fn face_pt(size: usize) -> c_int {
+    let sz = size as c_int;
+    match crate::route::text_scale() {
+        0 => ((sz as f32) * 0.875).round().max(8.0) as c_int,
+        2 => ((sz as f32) * 1.15).round().max(8.0) as c_int,
+        _ => sz,
+    }
+}
+
 unsafe fn font_at(role: FontRole, sz: c_int, bold: c_int) -> *mut TtfFont {
+    flush_stale_faces();
     let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
     let arr = if bold != 0 {
         &mut *addr_of_mut!(FONTS_B)
@@ -748,9 +860,9 @@ unsafe fn font_at(role: FontRole, sz: c_int, bold: c_int) -> *mut TtfFont {
     debug_assert!((role as usize) < FONT_ROLES, "font role {role:?} has no face array slot");
     let arr = &mut arr[(role as usize).min(FONT_ROLES - 1)];
     if arr[sz].is_null() {
-        arr[sz] = TTF_OpenFont(app_font(role, bold != 0).as_ptr(), sz as c_int);
+        arr[sz] = TTF_OpenFont(app_font(role, bold != 0).as_ptr(), face_pt(sz));
         if arr[sz].is_null() {
-            arr[sz] = TTF_OpenFont(app_font(role, false).as_ptr(), sz as c_int);
+            arr[sz] = TTF_OpenFont(app_font(role, false).as_ptr(), face_pt(sz));
             if arr[sz].is_null() {
                 // DroidSans is NOT an acceptable outcome, and it used to be an invisible one: the
                 // app booted looking plausible while every rung of the theme::size ladder rendered
@@ -761,7 +873,7 @@ unsafe fn font_at(role: FontRole, sz: c_int, bold: c_int) -> *mut TtfFont {
                 // tools/font-hint-audit.py reads HOST files, so it structurally cannot catch this.
                 // Say so once, loudly, so it is a reportable bug rather than a mystery.
                 log_font_fallback_once();
-                arr[sz] = TTF_OpenFont(DROIDSANS.as_ptr(), sz as c_int);
+                arr[sz] = TTF_OpenFont(DROIDSANS.as_ptr(), face_pt(sz));
             }
             if !arr[sz].is_null() && bold != 0 {
                 TTF_SetFontStyle(arr[sz], TTF_STYLE_BOLD);
@@ -793,6 +905,7 @@ unsafe fn font_at(role: FontRole, sz: c_int, bold: c_int) -> *mut TtfFont {
 
 /// The retained Inter fallback face at a size/weight, opened lazily exactly like the primary faces.
 unsafe fn inter_font_at(sz: c_int, bold: c_int) -> *mut TtfFont {
+    flush_stale_faces();
     let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
     let arr = if bold != 0 {
         &mut *addr_of_mut!(FONTS_INTER_B)
@@ -800,12 +913,14 @@ unsafe fn inter_font_at(sz: c_int, bold: c_int) -> *mut TtfFont {
         &mut *addr_of_mut!(FONTS_INTER)
     };
     if arr[sz].is_null() {
-        arr[sz] = TTF_OpenFont(inter_font(bold != 0).as_ptr(), sz as c_int);
+        arr[sz] = TTF_OpenFont(inter_font(bold != 0).as_ptr(), face_pt(sz));
         if arr[sz].is_null() {
-            arr[sz] = TTF_OpenFont(inter_font(false).as_ptr(), sz as c_int);
-        }
-        if !arr[sz].is_null() && bold != 0 {
-            TTF_SetFontStyle(arr[sz], TTF_STYLE_BOLD);
+            arr[sz] = TTF_OpenFont(inter_font(false).as_ptr(), face_pt(sz));
+            // Only the regular cut standing in for a missing bold one is emboldened: applied to
+            // the real bold cut it fattened every Cyrillic heading into a block.
+            if !arr[sz].is_null() && bold != 0 {
+                TTF_SetFontStyle(arr[sz], TTF_STYLE_BOLD);
+            }
         }
         if !arr[sz].is_null() {
             TTF_SetFontHinting(arr[sz], TTF_HINTING_LIGHT);
@@ -942,29 +1057,106 @@ unsafe fn link_covers(role: FontRole, link: Link, cp: u32) -> bool {
 /// Host-measured through the same FreeType: **~2.1 MB resident per opened size**. Nothing here
 /// opens until a string actually needs it, so a Latin or Cyrillic library pays exactly zero.
 unsafe fn link_font(role: FontRole, link: Link, sz: c_int, bold: c_int) -> *mut TtfFont {
+    flush_stale_faces();
     match link {
         Link::Base => font_at(role, sz, bold),
-        Link::Inter => inter_font_at(sz, bold),
+        Link::Inter => inter_font_at(sz, role.inter_bold(bold != 0) as c_int),
         Link::Cjk | Link::Sys => {
             let sz = sz.clamp(8, FONT_SLOTS as c_int - 1) as usize;
             let arr = match link {
                 Link::Cjk => &mut *addr_of_mut!(FONTS_CJK),
                 _ => &mut *addr_of_mut!(FONTS_SYS),
             };
-            if arr[sz].is_null() {
+            let failed = &mut *addr_of_mut!(LINK_OPEN_FAILED);
+            let li = link as usize;
+            if arr[sz].is_null() && !failed[li][sz] {
                 let file = link_file(role, link);
-                let Ok(c) = CString::new(file.into_os_string().into_encoded_bytes()) else {
+                let Ok(c) = CString::new(file.clone().into_os_string().into_encoded_bytes()) else {
+                    failed[li][sz] = true;
                     return std::ptr::null_mut();
                 };
-                arr[sz] = TTF_OpenFont(c.as_ptr(), sz as c_int);
+                arr[sz] = TTF_OpenFont(c.as_ptr(), face_pt(sz));
                 if !arr[sz].is_null() {
                     // The same light-hinting contract the base face is opened under (see `font_at`).
                     TTF_SetFontHinting(arr[sz], TTF_HINTING_LIGHT);
+                } else {
+                    // Remembered, so a face that will not open is not re-opened on every
+                    // text-cache miss (a multi-MB file, every frame a run of this script is
+                    // uncached). Logged once per link, WITH the size and SDL's reason: issue #554
+                    // was a set whose bundled CJK cmap read fine (`font chain: … Cjk …
+                    // codepoints=44810`) and still drew every CJK run as boxes, with nothing in
+                    // the log to say why.
+                    failed[li][sz] = true;
+                    let logged = &mut *addr_of_mut!(LINK_OPEN_FAIL_LOGGED);
+                    if !logged[li] {
+                        logged[li] = true;
+                        let reason = {
+                            let e = SDL_GetError();
+                            if e.is_null() {
+                                String::new()
+                            } else {
+                                CStr::from_ptr(e).to_string_lossy().into_owned()
+                            }
+                        };
+                        log(&format!(
+                            "font chain: {role:?} {link:?} face would not open at size {sz} — {}: {reason}",
+                            file.display()
+                        ));
+                    }
                 }
             }
             arr[sz]
         }
     }
+}
+
+/// Per link and pixel size: `TTF_OpenFont` already failed there (see [`link_font`]). Sized by the
+/// chain's own link count so a fifth link cannot silently alias a slot — only [`Link::Cjk`] and
+/// [`Link::Sys`] ever set a flag here: [`Link::Base`] and [`Link::Inter`] cascade to their own
+/// built-in fallback inside [`font_at`]/[`inter_font_at`] and so never return null.
+static mut LINK_OPEN_FAILED: [[bool; FONT_SLOTS]; CHAIN.len()] = [[false; FONT_SLOTS]; CHAIN.len()];
+/// Per link: its open failure has already been logged once.
+static mut LINK_OPEN_FAIL_LOGGED: [bool; CHAIN.len()] = [false; CHAIN.len()];
+
+/// **The face one run is drawn AND measured with** — the single choice both [`render_runs`] and
+/// [`measure_native_bounds`] make, so a label is never laid out at one width and drawn at another.
+/// The run's own link; if that face will not open, the next link down the chain that covers the
+/// WHOLE run and opens ([`substitute_link`]); failing that, the base face, which draws the run's
+/// .notdef boxes — the pre-chain result for that run only.
+unsafe fn run_face(role: FontRole, link: Link, run: &str, sz: c_int, bold: c_int) -> *mut TtfFont {
+    let f = link_font(role, link, sz, bold);
+    if !f.is_null() || link == Link::Base {
+        return f;
+    }
+    substitute_link(link, run, |l, cp| link_covers(role, l, cp), |l| {
+        !link_font(role, l, sz, bold).is_null()
+    })
+    .map(|next| link_font(role, next, sz, bold))
+    .filter(|f| !f.is_null())
+    .unwrap_or_else(|| font_at(role, sz, bold))
+}
+
+/// **Which face draws a run whose own face will not open.** The next link down the chain that
+/// covers EVERY character of the run and whose face opens; `None` when there is none, and the run
+/// then takes the base face's .notdef boxes as before.
+///
+/// Issue #554: a webOS 4.4 set's bundled CJK face was readable (cmap read fine) but drew nothing,
+/// so every CJK run fell straight to boxes — even though the television's own
+/// `DroidSansFallback.ttf`, the chain's next link, exists precisely to stand behind it. Pure over
+/// its two oracles, so the choice is host-tested without a font.
+fn substitute_link(
+    failed: Link,
+    run: &str,
+    covers: impl Fn(Link, u32) -> bool,
+    opens: impl Fn(Link) -> bool,
+) -> Option<Link> {
+    CHAIN
+        .iter()
+        .copied()
+        .skip_while(|&l| l != failed)
+        .skip(1)
+        .filter(|&l| l != Link::Base)
+        .find(|&l| run.chars().all(|ch| covers(l, ch as u32)) && opens(l))
 }
 
 /// A string's split into single-face runs. Fixed capacity so the common path allocates nothing;
@@ -998,6 +1190,14 @@ fn split_runs_with(s: &str, covers: impl Fn(Link, u32) -> bool) -> Option<Runs> 
         at: [(Link::Base, 0, 0); MAX_RUNS],
     };
     let mut mixed = false;
+    // **A string whose LETTERS need Inter is set in Inter throughout.** The primary face has no
+    // Cyrillic and none of Vietnamese's stacked vowels, but it does have the space and the plain
+    // letters around them, so letter-by-letter resolution set one Vietnamese word in two typefaces
+    // and spent two runs per Russian word, until `MAX_RUNS` drew the rest of the line as boxes.
+    // A symbol the primary face lacks (`→`, `♪`) does not restyle the words beside it.
+    let in_inter = s.chars().any(|c| {
+        c.is_alphabetic() && !covers(Link::Base, c as u32) && covers(Link::Inter, c as u32)
+    });
     for (off, ch) in s.char_indices() {
         let cp = ch as u32;
         // First covering link wins, ALWAYS — never "stay in the current face because it happens
@@ -1010,12 +1210,20 @@ fn split_runs_with(s: &str, covers: impl Fn(Link, u32) -> bool) -> Option<Runs> 
         let link = CHAIN
             .iter()
             .copied()
+            .filter(|&l| !(in_inter && l == Link::Base))
             .find(|&l| covers(l, cp))
             .unwrap_or(Link::Base);
         if link != Link::Base {
             mixed = true;
         }
         let end = off + ch.len_utf8();
+        // A space between two runs of one face joins them: Korean separates its words, and would
+        // otherwise spend two runs on each.
+        if let [.., before, (Link::Base, a, b)] = &runs.at[..runs.n] {
+            if before.0 == link && &s[*a..*b] == " " && covers(link, ' ' as u32) {
+                runs.n -= 1;
+            }
+        }
         match runs.at.get_mut(..runs.n).and_then(|r| r.last_mut()) {
             Some(last) if last.0 == link => last.2 = end,
             _ if runs.n < MAX_RUNS => {
@@ -1089,10 +1297,7 @@ unsafe fn render_runs(
     };
     let (mut w, mut below) = (0i32, TTF_FontHeight(base) - base_asc);
     for &(link, from, to) in &runs.at[..runs.n] {
-        let f = link_font(role, link, sz, bold);
-        // A link whose face will not open is not fatal: fall back to the base face, which draws
-        // the run's .notdef boxes — the pre-chain result for that run only.
-        let f = if f.is_null() { base } else { f };
+        let f = run_face(role, link, &s[from..to], sz, bold);
         let Ok(c) = CString::new(&s[from..to]) else {
             free_all(&parts);
             return None;
@@ -1496,8 +1701,7 @@ fn measure_native_bounds(role: FontRole, s: &CStr, sz: c_int, bold: c_int) -> ((
             let mut below = if base.is_null() { 0 } else { TTF_FontHeight(base) - ascent };
             let mut complete = !base.is_null();
             for &(link, from, to) in &runs.at[..runs.n] {
-                let f = link_font(role, link, sz, bold);
-                let f = if f.is_null() { font_at(role, sz, bold) } else { f };
+                let f = run_face(role, link, &st[from..to], sz, bold);
                 let Ok(c) = CString::new(&st[from..to]) else {
                     complete = false;
                     continue;
@@ -2266,6 +2470,66 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_heavy_role_stays_heavy_in_inter() {
+        assert!(FontRole::Avatar.inter_bold(false) && FontRole::InterfaceMedium.inter_bold(false));
+        assert!(!FontRole::Interface.inter_bold(false) && FontRole::Interface.inter_bold(true));
+        assert!(!FontRole::InterfaceSub.inter_bold(false));
+    }
+
+    /// Runs over the faces the interface is really set in.
+    fn interface_runs(s: &str) -> Vec<(Link, &str)> {
+        let base = fontcov::shipped("appfont-poppins-400.ttf").as_ref().unwrap();
+        let inter = fontcov::shipped("appfont.ttf").as_ref().unwrap();
+        let cjk = fontcov::shipped("appfont-cjk.ttf").as_ref().unwrap();
+        let runs = split_runs_with(s, |link, cp| match link {
+            Link::Base => base.contains(cp),
+            Link::Inter => inter.contains(cp),
+            Link::Cjk => cjk.contains(cp),
+            Link::Sys => false,
+        });
+        runs.map_or_else(|| vec![(Link::Base, s)], |r| {
+            r.at[..r.n].iter().map(|&(l, a, b)| (l, &s[a..b])).collect()
+        })
+    }
+
+    #[test]
+    fn a_text_whose_letters_need_inter_is_one_run_of_inter() {
+        for s in ["Bạn vẫn đang xem?", "Введите текст для поиска по всем библиотекам Jellyfin"] {
+            assert_eq!(interface_runs(s), [(Link::Inter, s)]);
+        }
+        // a symbol alone does not restyle the words, and Chinese keeps its own face
+        assert_eq!(interface_runs("a → b"), [(Link::Base, "a "), (Link::Inter, "→"), (Link::Base, " b")]);
+        assert_eq!(interface_runs("电影 HDR"), [(Link::Cjk, "电影"), (Link::Base, " HDR")]);
+    }
+
+    /// Past `MAX_RUNS` the rest of a line is drawn in whichever face came last, as boxes.
+    #[test]
+    fn no_shipped_text_runs_out_of_runs() {
+        for &p in crate::i18n::Preference::ALL {
+            let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../locales")).join(p.tag());
+            for file in std::fs::read_dir(dir).unwrap() {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                let catalog: serde_json::Value = serde_json::from_str(&text).unwrap();
+                for (key, value) in catalog.as_object().unwrap() {
+                    let value = value.get("value").unwrap_or(value);
+                    let forms: Vec<_> = match value.as_object() {
+                        Some(o) => o.values().filter_map(|v| v.as_str()).collect(),
+                        None => value.as_str().into_iter().collect(),
+                    };
+                    // no line on the television holds more than this many characters
+                    let lines = forms.iter().flat_map(|s| {
+                        let chars: Vec<char> = s.chars().collect();
+                        chars.chunks(80).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>()
+                    });
+                    for s in lines {
+                        assert!(interface_runs(&s).len() < MAX_RUNS, "{} {key}: {s}", p.tag());
+                    }
+                }
+            }
+        }
+    }
+
     /// Every run, as (face, the text it draws).
     fn runs_of(s: &str) -> Vec<(Link, &str)> {
         match split(s) {
@@ -2302,6 +2566,16 @@ mod tests {
     /// single-render path byte for byte. This is the performance contract of the whole feature:
     /// an English or Russian library pays nothing, and never even opens a fallback cmap.
     #[test]
+    fn captions_use_the_sets_own_regular_face_and_fall_back_to_a_shipped_regular() {
+        use super::*;
+        assert_eq!(caption_file_from(true), LG_SMART_UI);
+        assert_eq!(crate::paths::in_app_dir(LG_SMART_UI), std::path::PathBuf::from(LG_SMART_UI));
+        assert_eq!(caption_file_from(false), "appfont-poppins-400.ttf");
+        let (regular, heavy) = FontRole::Caption.files();
+        assert_eq!(regular, heavy, "a caption is never drawn bold");
+    }
+
+    #[test]
     fn strings_the_base_face_covers_take_the_untouched_fast_path() {
         for s in [
             "Breaking Bad",     // pure ASCII — decided before any cmap is read
@@ -2337,9 +2611,7 @@ mod tests {
         assert_eq!(
             runs_of("오징어 게임 (2021)"),
             vec![
-                (Link::Cjk, "오징어"),
-                (Link::Base, " "),
-                (Link::Cjk, "게임"),
+                (Link::Cjk, "오징어 게임"),
                 (Link::Base, " (2021)")
             ],
         );
@@ -2358,6 +2630,52 @@ mod tests {
                 (Link::Cjk, "流浪地球"),
                 (Link::Base, " The Wandering Earth")
             ],
+        );
+    }
+
+    /// Issue #554: a webOS 4.4 set's bundled CJK cmap read fine (`font chain: … Cjk …
+    /// codepoints=44810`) yet `TTF_OpenFont` failed on that face, and every CJK run on the detail
+    /// page drew as boxes — nothing tried the television's own `DroidSansFallback.ttf`, the
+    /// chain's next link, which exists precisely to stand behind the bundled one. A run whose
+    /// face will not open now goes to the next link that covers the WHOLE run and opens, and only
+    /// to the boxes when there is none.
+    #[test]
+    fn a_run_whose_face_will_not_open_falls_to_the_next_link_that_covers_it() {
+        let cov = chain();
+        let cjk = |cp: u32| {
+            cov[cov_index(FontRole::Interface, Link::Cjk)].is_some_and(|c| c.contains(cp))
+        };
+        // The TV's fallback face, modelled as covering the same CJK ground (measured on webOS
+        // 4.10.0, `Link::Sys`'s doc) — but not this one rare ideograph.
+        let rare = '\u{20000}';
+        let sys_covers = move |l: Link, cp: u32| match l {
+            Link::Sys => cjk(cp) && cp != rare as u32,
+            Link::Cjk => cjk(cp),
+            Link::Base | Link::Inter => {
+                cov[cov_index(FontRole::Interface, l)].is_some_and(|c| c.contains(cp))
+            }
+        };
+        let cjk_run = "오징어";
+
+        assert_eq!(
+            substitute_link(Link::Cjk, cjk_run, sys_covers, |l| l == Link::Sys),
+            Some(Link::Sys),
+            "the CJK face would not open: the television's fallback draws the run"
+        );
+        assert_eq!(
+            substitute_link(Link::Cjk, cjk_run, sys_covers, |_| false),
+            None,
+            "no other face opens: the run keeps the base face's boxes, as before"
+        );
+        assert_eq!(
+            substitute_link(Link::Cjk, &format!("{cjk_run}{rare}"), sys_covers, |l| l == Link::Sys),
+            None,
+            "a face that cannot draw the WHOLE run is not a substitute: half a word in another face is worse"
+        );
+        assert_eq!(
+            substitute_link(Link::Sys, cjk_run, sys_covers, |_| true),
+            None,
+            "the last link has nothing after it, and the base face is never a substitute"
         );
     }
 

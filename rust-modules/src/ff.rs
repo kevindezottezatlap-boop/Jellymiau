@@ -430,6 +430,12 @@ crate::dynlib! {
     fn avcodec_receive_packet(ctx: *mut AVCodecContext, pkt: *mut AVPacket) -> c_int;
     fn avcodec_parameters_from_context(par: *mut AVCodecParameters, ctx: *const AVCodecContext) -> c_int;
     fn av_packet_rescale_ts(pkt: *mut AVPacket, tb_src: AVRational, tb_dst: AVRational);
+    // Audio conversion (`ff_audio_convert.rs`): decode the lossless/raw formats the set refuses
+    // and re-encode them to AC-3. The send/receive pair is the ONE audio decode API this app
+    // uses; no deprecated avcodec_decode_audio4 anywhere.
+    fn avcodec_send_packet(ctx: *mut AVCodecContext, pkt: *const AVPacket) -> c_int;
+    fn avcodec_receive_frame(ctx: *mut AVCodecContext, frame: *mut c_void) -> c_int;
+    fn avcodec_flush_buffers(ctx: *mut AVCodecContext);
 }}
 crate::dynlib! {
     // avformat_version lives in libavformat, not libavutil — but it was declared here and the
@@ -448,6 +454,7 @@ crate::dynlib! {
     fn av_frame_free(frame: *mut *mut c_void);
     fn av_frame_get_buffer(frame: *mut c_void, align: c_int) -> c_int;
     fn av_frame_make_writable(frame: *mut c_void) -> c_int;
+    fn av_frame_unref(frame: *mut c_void);
     fn av_opt_set(obj: *mut c_void, name: *const c_char, val: *const c_char, search_flags: c_int) -> c_int;
     fn av_get_pix_fmt(name: *const c_char) -> c_int;
     // Container tags. Borrowed, never freed: the entry belongs to the dictionary, which belongs to
@@ -712,6 +719,17 @@ const OFF_FRAME_HEIGHT: usize = 72;
 const OFF_FRAME_FORMAT: usize = 80;
 #[cfg(target_pointer_width = "32")]
 const OFF_FRAME_PTS: usize = 96;
+// Audio half of the same struct, read by `ff_audio_convert.rs`: the decoded frame's sample count
+// and the rate it reports. Both sit before the first 8-aligned field, so the ARM EABI pad that
+// moves `pts` does not move them, and `ci/ffabi-assert.c` pins them per pointer width.
+#[cfg(target_pointer_width = "32")]
+const OFF_FRAME_NB_SAMPLES: usize = 76;
+#[cfg(target_pointer_width = "32")]
+const OFF_FRAME_SAMPLE_RATE: usize = 132;
+// Written on the encoder's frame, never read back: `AVChannelLayout` is 8-ALIGNED (its `u_mask`
+// is a u64), so ARM EABI puts it after the 4-byte pad the x86-32 layout does not have.
+#[cfg(target_pointer_width = "32")]
+const OFF_FRAME_CH_LAYOUT: usize = 256;
 // 64-bit: `data` is eight POINTERS rather than eight 32-bit ones, so `linesize` doubles and
 // everything after it follows. `pts` needs no pad here — it is already 8-aligned — which is the
 // ARM EABI quirk described above seen from the side where it does not bite.
@@ -725,6 +743,12 @@ const OFF_FRAME_HEIGHT: usize = 108;
 const OFF_FRAME_FORMAT: usize = 116;
 #[cfg(target_pointer_width = "64")]
 const OFF_FRAME_PTS: usize = 136;
+#[cfg(target_pointer_width = "64")]
+const OFF_FRAME_NB_SAMPLES: usize = 112;
+#[cfg(target_pointer_width = "64")]
+const OFF_FRAME_SAMPLE_RATE: usize = 180;
+#[cfg(target_pointer_width = "64")]
+const OFF_FRAME_CH_LAYOUT: usize = 384;
 const SWS_BILINEAR: c_int = 2;
 const VENC_TB: AVRational = AVRational { num: 1, den: 30 };
 
@@ -1493,7 +1517,14 @@ unsafe fn decode_bitmap_cue(
                 rects.len()
             ));
         }
-        crate::player::push_subtitle_bitmap(track, pts, cw, ch, rects);
+        crate::player::push_subtitle_bitmap(
+            track,
+            pts,
+            cw,
+            ch,
+            rects,
+            crate::player::authored_end_ms(sub.start_display_time, sub.end_display_time),
+        );
         if sub.num_rects as usize > MAX_RECTS {
             crate::player::log(&format!(
                 "ff: image-sub track#{track} {} rects (capped at {MAX_RECTS})",
@@ -3725,10 +3756,7 @@ fn adts_freq_index(rate: c_int) -> Option<u8> {
 /// it decode each frame as 1024 plain-LC samples into a 2048-sample slot, an audible gap/crackle
 /// every frame (Maxton Hall, HE-AAC 5.1). Falls back to codecpar for ASC-less streams.
 unsafe fn adts_params(acp: *const AVCodecParameters) -> Option<(u8, u8)> {
-    let chan_fallback = {
-        let ch = (*acp).ch_layout.nb_channels;
-        if (1..=7).contains(&ch) { ch as u8 } else { 2 }
-    };
+    let width = (*acp).ch_layout.nb_channels;
     // AudioSpecificConfig: aot(5) freqIdx(4) [+24-bit rate if idx==15] chanCfg(4) …
     let (ed, n) = ((*acp).extradata, (*acp).extradata_size);
     if !ed.is_null() && n >= 2 {
@@ -3736,17 +3764,29 @@ unsafe fn adts_params(acp: *const AVCodecParameters) -> Option<(u8, u8)> {
         let aot = (b0 >> 3) & 0x1F;
         let freq_idx = (((b0 & 0x07) << 1) | (b1 >> 7)) as u8;
         if aot != 31 && freq_idx <= 12 {
-            let chan = ((b1 >> 3) & 0x0F) as u8;
-            let ch = if (1..=7).contains(&chan) {
-                chan
-            } else {
-                chan_fallback
-            };
-            return Some((freq_idx, ch));
+            return Some((freq_idx, adts_chan_cfg(((b1 >> 3) & 0x0F) as u8, width)));
         }
         // escape-coded AOT / explicit 24-bit rate — exotic; fall through to codecpar
     }
-    adts_freq_index((*acp).sample_rate).map(|fi| (fi, chan_fallback))
+    adts_freq_index((*acp).sample_rate).map(|fi| (fi, adts_chan_cfg(0, width)))
+}
+
+/// The ADTS channel configuration — THREE bits, so 1 to 7 — for a track whose AudioSpecificConfig
+/// states `asc_chan` (0 when it has none) and whose layout is `width` channels wide.
+///
+/// Configuration 7 **is** 7.1: it carries eight channels (SCE, three CPEs, LFE). The previous rule
+/// read any configuration outside 1..=7 as unknown and framed the track as STEREO, which silently
+/// dropped six channels of every 7.1 AAC track a set was willing to take: FFmpeg's encoder writes
+/// configuration 12 (7.1 with rear surrounds) and a PCE-described track writes 0, and neither is in
+/// that range. Both share configuration 7's elements, so the decoder takes all eight (the rear pair
+/// lands on configuration 7's front-wide positions). Anything else still unknown is stereo.
+pub(crate) fn adts_chan_cfg(asc_chan: u8, width: c_int) -> u8 {
+    match (asc_chan, width) {
+        (1..=7, _) => asc_chan,
+        (_, 1..=7) => width as u8,
+        (_, 8) => 7,
+        _ => 2,
+    }
 }
 
 /// 7-byte ADTS header for a raw AAC frame of `payload_len` bytes. LG's Starfish decodes
@@ -3962,9 +4002,12 @@ fn hls_open_source(
     let origin = &resource.origin;
     if origin.is_tls() {
         let url = format!("{}{}", origin.base(), request_path);
-        // libcurl follows any redirect itself (`curlio`), and does not report where it landed;
-        // the requested resource is the only base this path knows.
-        let (src, size) = hls_open_curl(&url, aq, net, deadline, checkpoint)?;
+        // libcurl follows a redirect itself (`curlio`), and does not report where it landed; the
+        // requested resource is the only base this path knows. The source is CONFINED to this
+        // origin, which is the plaintext half's `same_origin_only` rule: an HLS playlist and its
+        // segments belong to the playback server, and the URLs carry the access token, so a hop
+        // off the origin would hand the token to another host.
+        let (src, size) = hls_open_curl(&url, origin, aq, net, deadline, checkpoint)?;
         Ok((src, size, resource.clone()))
     } else {
         hls_open_plain(origin, request_path, aq, net, deadline, checkpoint)
@@ -3975,6 +4018,7 @@ fn hls_open_source(
 /// dial a fresh reserved source. Also where a plaintext open lands after a redirect to https.
 fn hls_open_curl(
     url: &str,
+    origin: &crate::origin::Origin,
     aq: *mut AuQueue,
     net: &mut HlsNet,
     deadline: Option<std::time::Instant>,
@@ -4026,9 +4070,9 @@ fn hls_open_curl(
     if unsafe { crate::aq::aq_is_aborted(aq) } {
         return Err(HlsExit::Aborted);
     }
-    let opened = crate::curlio::CurlSource::open_reserved_checked(
+    let opened = crate::curlio::CurlSource::open_reserved_on_origin(
         url,
-        0,
+        origin,
         reservation,
         deadline,
         &mut *checkpoint,
@@ -4260,7 +4304,10 @@ fn hls_fetch_text(
     net: &mut HlsNet,
     mut reserve: Option<&mut ReserveDeadlineState>,
 ) -> Result<(String, u128, crate::hls::Resource), HlsExit> {
-    const MAX_PLAYLIST_BYTES: usize = 1024 * 1024;
+    // Jellyfin lists the whole film at once and repeats the full query on every segment line: over
+    // half a kilobyte per six seconds, so a three-hour film passes 1 MiB. This only has to stop a
+    // response that never ends.
+    const MAX_PLAYLIST_BYTES: usize = 16 * 1024 * 1024;
     let request_path = auth
         .request_path(resource)
         .map_err(|_| HlsExit::Failed("playlist credential rejected"))?;
@@ -5204,7 +5251,7 @@ fn hls_cursor_next(
             HlsExit::Failed("HLS media playlist rejected")
         })?;
         cursor.target_duration_secs = media.target_duration_secs;
-        let start_index = media
+        let mut start_index = media
             .preferred_start_index()
             .map_err(|_| HlsExit::Failed("HLS start offset is outside the supported timeline"))?;
         let total_ns = i64::try_from(
@@ -5223,6 +5270,28 @@ fn hls_cursor_next(
         })?;
         let mut skipped = 0usize;
         if !cursor.start_applied {
+            // A transcode cannot be seeked by URL: the server encodes from the segment the client
+            // asks for and from nowhere else (a PlaybackInfo StartTimeTicks is dropped, measured).
+            // The pump armed the target before this Load, so the first segment fetched is the one
+            // covering it — which is also what makes the server start ffmpeg with `-ss`.
+            let pending = SHARED.hls_start_ns.swap(-1, Ordering::Relaxed);
+            if pending > 0 {
+                let (index, segment_start_ns) = media.segment_at(pending).map_err(|_| {
+                    HlsExit::Failed("HLS seek offset is outside the supported timeline")
+                })?;
+                start_index = index;
+                // The picture is the boundary at or before the request, so the clock has to say
+                // THAT. A playhead claiming a position the picture has not reached is the whole
+                // defect this path exists to remove.
+                SHARED.disp_base.store(segment_start_ns, Ordering::Relaxed);
+                SHARED.playpos_ns.store(segment_start_ns, Ordering::Relaxed);
+                crate::player::log(&format!(
+                    "hls: seek start segment={index} at {}ms (asked {}ms of {} segments)",
+                    segment_start_ns / 1_000_000,
+                    pending / 1_000_000,
+                    media.segments.len()
+                ));
+            }
             let first_sequence = media
                 .segments
                 .get(start_index)
@@ -8208,6 +8277,22 @@ fn unproductive_exit_failed(pushed_any: bool, lane_aborted: bool) -> bool {
     !pushed_any && !lane_aborted
 }
 
+/// Whether a demux exit that ALREADY published access units is a mid-stream failure — the twin of
+/// [`unproductive_exit_failed`] for the other side of the same exit.
+///
+/// `unproductive_exit_failed` only grades an exit that produced nothing, because EOF with zero AUs
+/// is indistinguishable from a zero-length file. An exit that produced frames and then died has
+/// the opposite problem: EOF is a perfectly ordinary way for a stream to end, so the pump accepts
+/// it and the viewer is told the film finished. A panic or a refused push is not the film
+/// finishing. Raising `demux_io_failed` instead hands those exits to `pump`'s source-failure gate,
+/// which rolls back to another route where one exists and otherwise shows the failure read-out.
+///
+/// A lane teardown asked for the exit (a reload, a seek, BACK) and is never a failure, which is
+/// the condition the two rules share.
+fn mid_stream_exit_failed(pushed_any: bool, lane_aborted: bool) -> bool {
+    pushed_any && !lane_aborted
+}
+
 /// The log line for an `avformat_open_input` that returned no context. Teardown aborts the lanes
 /// and `read_cb` answers the abort with EOF, so an open cut short that way returns whatever the
 /// truncated probe made of it (`AVERROR_INVALIDDATA` on a Matroska header) — a stop that must not
@@ -8406,6 +8491,15 @@ pub(crate) fn demux(
             Err(_) => {
                 crate::player::log("hls: demux panicked");
                 SHARED.demux_failed.store(true, Ordering::Release);
+                // A panic that landed mid-playback is a failure the viewer must be told about:
+                // `demux_failed` alone is gated on `frames == 0`, so EOF would present it as the
+                // film ending early. See `mid_stream_exit_failed`.
+                if mid_stream_exit_failed(PUSHED_ANY.load(Ordering::Relaxed), unsafe {
+                    crate::aq::aq_is_aborted(aq_p)
+                }) {
+                    crate::player::log("hls: the panic landed mid-stream — failing the stream");
+                    SHARED.demux_io_failed.store(true, Ordering::Release);
+                }
             }
         }
         if unproductive_exit_failed(PUSHED_ANY.load(Ordering::Relaxed), unsafe {
@@ -8713,6 +8807,33 @@ pub(crate) fn demux(
                         "ff: AAC → ADTS reframing on (freq_idx={fi} ch={ch})"
                     ));
                 }
+                // Audio the set refuses: decode it here and feed AC-3 instead of letting the
+                // server convert (the route picked this track because `devcaps::converted_audio`
+                // said so, and the Load declared AC-3). A converter that will not open fails the
+                // source, exactly as an unfeedable DTS core does, so the route recovers with a
+                // server transcode rather than playing a silent film.
+                let mut converter: Option<audio_convert::Converter> =
+                    if ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed) && audio_convert::wants_conversion(&acodec) {
+                        let acp = stream_codecpar(*streams.add(ai as usize));
+                        match audio_convert::Converter::open(acp) {
+                            Ok(c) => {
+                                crate::player::log(&format!("ff: audio convert {}", c.desc));
+                                Some(c)
+                            }
+                            Err(e) => {
+                                crate::player::log(&format!(
+                                    "ff: audio convert refused the track ({e}); failing the source so the route can transcode"
+                                ));
+                                SHARED.demux_failed.store(true, Ordering::Release);
+                                SHARED.demux_io_failed.store(true, Ordering::Release);
+                                avformat_close_input(&mut fmt);
+                                free_avio(avio);
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                 let dur = fmt_duration(fmt);
                 if dur > 0 {
                     SHARED
@@ -8927,6 +9048,11 @@ pub(crate) fn demux(
                             "ff: seek {}s rv={sr}",
                             seek_ns / 1_000_000_000
                         ));
+                        // The converter's decoder state and the samples in hand describe the OLD
+                        // position: re-anchor on the first packet after the seek.
+                        if let Some(c) = converter.as_mut() {
+                            c.reset();
+                        }
                         // A seek restarts the video reach: the audio gate's `fail_at_ceiling` must
                         // judge the NEW position, not the pre-seek span.
                         video_reach = VideoReach::default();
@@ -8986,6 +9112,19 @@ pub(crate) fn demux(
                         );
                         av_packet_unref(pkt);
                         if pushed != 0 {
+                            // -1 is "aborting or OOM" (`aq_push`). Teardown asked for the first;
+                            // the second is the lane dying with the stream live, and breaking out
+                            // silently would set EOF and present it as the film ending.
+                            if mid_stream_exit_failed(
+                                PUSHED_ANY.load(Ordering::Relaxed),
+                                crate::aq::aq_is_aborted(aq_p),
+                            ) {
+                                crate::player::log(
+                                    "hls: the video lane refused a push with the stream live — failing the stream",
+                                );
+                                SHARED.demux_failed.store(true, Ordering::Release);
+                                SHARED.demux_io_failed.store(true, Ordering::Release);
+                            }
                             break;
                         }
                         PUSHED_ANY.store(true, Ordering::Relaxed);
@@ -8997,7 +9136,43 @@ pub(crate) fn demux(
                         // The audio lane runs past its soft cap while the video lane is starved
                         // ([`AUDIO_AHEAD_HEADROOM`]); the gate is what makes that decision, here.
                         let gate = audio_push_gate(aq_p, video_reach.reach_ns());
-                        let pushed = if let Some((freq_idx, chan_cfg)) = aac_adts {
+                        let pushed = if let Some(conv) = converter.as_mut() {
+                            // The AC-3 path: one decoded packet becomes zero or more whole AC-3
+                            // frames, each pushed with the content time the sample count hands it.
+                            let ast = *streams.add(ai as usize);
+                            let pts = pts_ns(pkt, ast);
+                            let mut frames = Vec::new();
+                            match conv.push(pkt, Some(pts), &mut frames) {
+                                Err(e) => {
+                                    crate::player::log(&format!(
+                                        "ff: audio convert failed mid-stream ({e}); failing the source"
+                                    ));
+                                    SHARED.demux_failed.store(true, Ordering::Release);
+                                    SHARED.demux_io_failed.store(true, Ordering::Release);
+                                    av_packet_unref(pkt);
+                                    break;
+                                }
+                                Ok(()) => {
+                                    let mut rc = 0;
+                                    for (ns, bytes) in frames {
+                                        rc = crate::aq::aq_push_gated(
+                                            aqa_p,
+                                            bytes.as_ptr(),
+                                            bytes.len() as c_int,
+                                            ns,
+                                            1,
+                                            2,
+                                            gate,
+                                            || state.drain_wire(),
+                                        );
+                                        if rc != 0 {
+                                            break;
+                                        }
+                                    }
+                                    rc
+                                }
+                            }
+                        } else if let Some((freq_idx, chan_cfg)) = aac_adts {
                             // prepend a 7-byte ADTS header so LG's decoder can frame the raw AAC
                             let plen = (*pkt).size as usize;
                             let mut framed = Vec::with_capacity(7 + plen);
@@ -9057,6 +9232,16 @@ pub(crate) fn demux(
                             break;
                         }
                         if pushed != 0 {
+                            if mid_stream_exit_failed(
+                                PUSHED_ANY.load(Ordering::Relaxed),
+                                crate::aq::aq_is_aborted(aq_p),
+                            ) {
+                                crate::player::log(
+                                    "hls: the audio lane refused a push with the stream live — failing the stream",
+                                );
+                                SHARED.demux_failed.store(true, Ordering::Release);
+                                SHARED.demux_io_failed.store(true, Ordering::Release);
+                            }
                             break;
                         }
                         SHARED.hls_audio_tail_ns.store(pts, Ordering::Release);
@@ -9312,8 +9497,14 @@ pub(crate) fn demux(
         // reached `Stage::Streaming`, so a panic during open/find_stream_info would otherwise leave
         // the pump waiting on a stage it can never reach. This is the same flag the `http_open`
         // failure above raises, and `pump` turns it into `PlaybackState::Error` (gated on
-        // `frames == 0`, so a panic MID-playback is left to the EOF/EOS path below instead).
+        // `frames == 0`, so a panic MID-playback needs the source-failure flag instead).
         SHARED.demux_failed.store(true, Ordering::Release);
+        if mid_stream_exit_failed(PUSHED_ANY.load(Ordering::Relaxed), unsafe {
+            crate::aq::aq_is_aborted(aq_p)
+        }) {
+            crate::player::log("ff: the panic landed mid-stream — failing the stream");
+            SHARED.demux_io_failed.store(true, Ordering::Release);
+        }
     }
     // A demux that ends having produced NOTHING is a failure, whatever route it took out.
     // Only two exits used to say so — the http_open failure and the panic handler — while every
@@ -9380,3 +9571,8 @@ mod redirect_tests;
 #[cfg(test)]
 #[path = "ff_body_heal_tests.rs"]
 mod body_heal_tests;
+
+/// Audio the set refuses, decoded and re-encoded to AC-3 on this thread (`ff_audio_convert.rs`).
+/// A child of this module because every FFmpeg ABI detail lives here.
+#[path = "ff_audio_convert.rs"]
+mod audio_convert;

@@ -4,7 +4,6 @@ use crate::ui::card_row;
 use crate::ui::screen::{Activate, Hover, Stop};
 use crate::ui::theme;
 use crate::ui::widgets::Art;
-use crate::ui::value_chip::ValueChip;
 use crate::ui::{Env, View, on_axis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,13 +103,14 @@ impl LibraryScreen {
         // read-out with `lb.shelves` inside it for the card rows alone; `lb.grid` is the poster
         // wall's windowed rows and `lb.rail` the letter rail.
         crate::ui::profile::phase("lb.clear", || {
-            crate::gfx::frame_clear(theme::CLEAR_RGB.0, theme::CLEAR_RGB.1, theme::CLEAR_RGB.2);
+            crate::gfx::frame_clear_theme();
         });
         // **How far this page has left its head, for the shared bar's brand** - the document's own
         // scroll, the same spring the grid, the shelves and the rail are placed from.
         f.scrolled_to(crate::ui::widgets::brand_scroll(self.scroll.pos));
         crate::ui::profile::phase("lb.ground", || {
             self.ground.draw(f.painter.alpha(f.page_alpha), Rect::FULL);
+            self.draw_backdrop(f);
         });
         let layout = self.pair.layout();
         let alpha = self.page_fade.alpha() * self.grid_fade.alpha();
@@ -130,6 +130,33 @@ impl LibraryScreen {
             }),
         });
         self.plaintext_alert.draw(f, self.entry);
+    }
+
+    /// The page's random film backdrop: the picked title's artwork, cropped to fill the panel,
+    /// under a scrim that keeps the head's copy legible. Drawn OVER the ambient wash, not under
+    /// it: the wash is an opaque item-keyed gradient (`PageGround::draw` returns early only when
+    /// it has resolved to flat `SURFACE_APP`), so a backdrop beneath it is a texture upload nobody
+    /// ever sees — which is exactly how this landed the first time. The wash still paints, so a
+    /// listing with no artwork keeps today's ground. Skips silently until the texture has decoded,
+    /// exactly as a card does.
+    fn draw_backdrop<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
+        let Some(item) = self.backdrop_item(f.cx) else { return };
+        let path = if item.art.is_empty() { &item.thumb } else { &item.art };
+        let (tex, tw, th) = crate::ui::widgets::resolve_tex_wh_on(item.sid, path, 1280, 720, 0);
+        if tex == 0 { return; }
+        let p = f.painter.alpha(f.page_alpha);
+        let rect = Rect::FULL.cover(tw, th);
+        p.tex(tex, rect, 0.0, theme::with_a(theme::TINT_WHITE, 1.0));
+        // The scrim that keeps the head's copy legible over an arbitrary backdrop, graded top to
+        // bottom by one role (`underlay::PAGE_ART_TOP`/`PAGE_ART_FOOT`): a flat dim either loses
+        // the title over a bright still or flattens the artwork under the grid.
+        p.rect(
+            Rect::FULL,
+            0.0,
+            theme::scrim(theme::underlay::PAGE_ART_TOP),
+            theme::scrim(theme::underlay::PAGE_ART_FOOT),
+            0.0,
+        );
     }
 
     fn draw_document<H: LibraryLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
@@ -189,15 +216,26 @@ impl LibraryScreen {
         let y = CONTENT_TOP + self.layout.grid_block_top() - self.scroll.pos;
         if !self.layout.grid_head || !document_band_visible(p, y, layout::GRID_HEAD_H, 1.0) { return; }
         let env = Env::inert();
+        // **The listing's real total leads the row** in the small print (22px, the mockup's own
+        // count size). Text, not a control — it is not a focus stop. No heading above: the bar's
+        // tab already names the library, so the wall starts at the control row.
+        let count = self.count_label(f.cx);
+        let count_y = CONTENT_TOP + self.layout.grid_block_top() + layout::CHIP_BAND_Y - self.scroll.pos;
+        crate::ui::label::Label::new(count.as_ptr(), theme::size::MICRO, theme::CONTROL_IDLE_INK)
+            .v(crate::ui::label::VAlign::Middle)
+            .draw(p, Rect::new(MARGIN_X, count_y,
+                f.cx.measure.width(&count, theme::size::MICRO, false),
+                layout::CHIP_H));
         for &elem in self.toolbar_elems() {
-            let chip = self.toolbar_chip(elem, f.cx);
-            if let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) {
-                ValueChip::new(chip.name, &chip.value, chip.note.as_deref(), placed.rect)
-                    .focused(f.focus.current.is_some_and(|key| key.elem == elem)).draw(&env, p);
-            }
+            let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) else { continue };
+            let focused = f.focus.current.is_some_and(|key| key.elem == elem);
+            // Sort, Favoritos and View mode are icon-only pills, as in Jellyfin's own TV client.
+            crate::ui::widgets::TabPill::new(c"".as_ptr(), theme::size::CAPTION, placed.rect)
+                .icon(self.control_icon(elem, f.cx))
+                .selected(elem == FAVORITES && self.favorites_on(f.cx))
+                .focused(focused)
+                .draw(&env, p);
         }
-        card_row::draw_heading(p, crate::i18n::msg::browse_library_all(), "", MARGIN_X,
-            y, layout::GRID_RIGHT - MARGIN_X, f.measure);
     }
 
     fn record_document_stops<H: LibraryLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
@@ -212,7 +250,9 @@ impl LibraryScreen {
             for &elem in row.elems.iter().filter(|elem| Some(**elem) != focused) { self.stop(elem, f); }
             if let Some(elem) = focused.filter(|elem| row.elems.contains(elem)) { self.stop(elem, f); }
         }
-        if self.layout.grid_head { for &elem in self.toolbar_elems() { self.stop(elem, f); } }
+        if self.layout.grid_head {
+            for &elem in self.toolbar_elems() { self.stop(elem, f); }
+        }
         if self.readout == Readout::Failed { self.stop(RETRY, f); }
     }
 

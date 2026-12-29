@@ -53,6 +53,8 @@ use super::registry::{word, AppFx, DirectoryLike};
 
 mod page;
 pub(crate) use self::page::{RootPage, SHAPE};
+#[cfg(test)]
+pub(crate) use self::page::Group;
 
 /// Which ceremony the surface carries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,29 +109,6 @@ impl Push {
     fn child(&self, p: Painter) -> Painter {
         self.route.child(p)
     }
-}
-
-/// The BACK the header's Back control stands for.
-///
-/// One press, one question: a page answers the disc with the same `Key::Back` arm it answers the
-/// remote with, so a page that owns an inner level of its own (the playback page's picker) closes
-/// that level before the surface walks its stack. It is the synthetic event the dispatcher builds
-/// for an `EdgeRule::Nav(NavOpKind::Back)` edge, down to the flags: `Edge::Down` (never the edge
-/// that produced the click) and `at_edge: true`, and `sym`/`wcode` 0 because no hardware key
-/// produced this event and inventing a code would let a screen match on one that never came off
-/// the remote.
-fn back_press<H: DirectoryLike>(cx: &Cx<'_, H>) -> ScreenEvent<InnerHost> {
-    ScreenEvent::Input(InputEvent {
-        at: cx.tick,
-        source: Source::Sdl,
-        kind: InputKind::Key {
-            key: Key::Back,
-            sym: 0,
-            wcode: 0,
-            edge: Edge::Down,
-            at_edge: true,
-        },
-    })
 }
 
 pub(crate) struct RouteSurface {
@@ -290,6 +269,18 @@ impl RouteSurface {
         };
         self.forward(out, cx, fx);
         handled
+    }
+
+    /// **The gear always lands on the Settings root** (owner, 2026-12-16: "botón ajustes
+    /// siempre debe llevar a opciones del mockup, esté donde esté"). A subpage (Servers, Legal,
+    /// Privacy, pickers) is discarded and the mockup's own section rail comes back.
+    fn reset_to_root<H: DirectoryLike>(&mut self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
+        let at_root = self.inner.entries.len() == 1
+            && matches!(self.inner.entries.first().map(|e| e.arg), Some(SettingsPage::Root));
+        if !at_root {
+            self.request(NavOp::Root(SettingsPage::Root), cx, fx);
+            fx.invalidate(Provenance::Nav);
+        }
     }
 
     /// Step the TOP page.
@@ -460,6 +451,7 @@ fn mount_page(
         SettingsPage::Root => Box::new(RootPage::new(entry)),
         SettingsPage::Favourites => Box::new(super::onboard::OnboardScreen::settings(entry, cx.views)),
         SettingsPage::Servers => Box::new(super::servers::ServersPage::new(entry)),
+        SettingsPage::AddServer => Box::new(super::jf_login::JfLoginScreen::settings(entry)),
     }
 }
 
@@ -620,7 +612,22 @@ impl<H: DirectoryLike> Machine<H> for RouteSurface {
                 Handled::Yes
             }
             ScreenEvent::Input(iev) => {
-                let handled = self.step_top(ScreenEvent::Input(iev.clone()), cx, fx);
+                // **While the remote stands on the shared bar, the page beneath does not eat the
+                // press.** The bar's element is one the page has never heard of, and a table
+                // answers an unclaimed OK by activating the row IT believes is selected — behind
+                // the focus ring, on a row the viewer is not on. Answering `No` here leaves the
+                // press to the dispatcher's engine, which arms the bar's control and delivers the
+                // `Activate` this surface already routes to its `LoopReq`; BACK is answered below,
+                // as it always was.
+                let on_the_bar = cx
+                    .focus
+                    .current
+                    .is_some_and(|key| key.elem >= crate::ui::dispatch::STRIP_BASE);
+                let handled = if on_the_bar {
+                    Handled::No
+                } else {
+                    self.step_top(ScreenEvent::Input(iev.clone()), cx, fx)
+                };
                 if handled == Handled::Yes {
                     return Handled::Yes;
                 }
@@ -695,8 +702,23 @@ impl<H: DirectoryLike> Machine<H> for RouteSurface {
             // nothing**: every page's `Activate` arm answers `Handled::Yes` for an element it does
             // not know (its row lookup misses and it returns anyway), so the press died inside the
             // root page and never reached the container that would have dismissed the surface.
+            // The Back disc is the BACK key: the top page gets first refusal (a picker closes),
+            // and otherwise the surface pops its own stack; at a page with nowhere to pop, the
+            // press is spent rather than falling through to an unrelated row.
             ScreenEvent::Activate(e) if *e == crate::screens::registry::HEADER_CRUMB => {
-                if self.step_top(back_press(cx), cx, fx) == Handled::No {
+                let synthetic = ScreenEvent::Input(InputEvent {
+                    at: cx.tick,
+                    source: Source::Sdl,
+                    kind: InputKind::Key {
+                        key: Key::Back,
+                        sym: 0,
+                        wcode: 0,
+                        edge: Edge::Down,
+                        at_edge: true,
+                    },
+                });
+                let handled = self.step_top(synthetic, cx, fx);
+                if handled != Handled::Yes && self.inner.depth() > 1 {
                     self.request(NavOp::Pop, cx, fx);
                 }
                 Handled::Yes
@@ -709,14 +731,42 @@ impl<H: DirectoryLike> Machine<H> for RouteSurface {
             // pill becomes `LoopReq::ChromeTab`, the chip `LoopReq::ChromeAccount`, the gear opens
             // Settings (which is already open, so it is a no-op via the existing surface path).
             ScreenEvent::Activate(e) if *e >= crate::ui::dispatch::STRIP_BASE => {
-                if let Some(req) = crate::screens::registry::chrome_element_request(*e) {
+                if *e == crate::ui::dispatch::LIBRARY_BACK_KEY {
+                    self.request(NavOp::Pop, cx, fx);
+                } else if *e == crate::screens::registry::CHROME_SETTINGS_ELEM {
+                    self.reset_to_root(cx, fx);
+                } else if let Some(req) = crate::screens::registry::chrome_element_request(*e) {
                     fx.push(Fx::App(AppFx::Loop(req)));
                 }
                 Handled::Yes
             }
+            // **The same press, from the remote.** A strip control is an `ElemKind::Control`, so
+            // the engine arms it and commits a `PressCommit`; the pointer's `Activate` above is the
+            // other half of ONE control, not a different one. `PressCommit` carries only the id of
+            // the press, so the control is the FOCUS at commit time — the shape `HomeScreen` uses
+            // for its own strip (`ScreenEvent::PressCommit(_)` → `activate(cx.focus.current)`).
+            // Without this arm an OK on the bar fell through to the page beneath, which has never
+            // heard of a strip element, and the press died in its table.
+            ScreenEvent::PressCommit(id) => {
+                let on_bar = cx
+                    .focus
+                    .current
+                    .map(|key| key.elem)
+                    .filter(|elem| *elem >= crate::ui::dispatch::STRIP_BASE);
+                if let Some(elem) = on_bar {
+                    if elem == crate::ui::dispatch::LIBRARY_BACK_KEY {
+                        self.request(NavOp::Pop, cx, fx);
+                    } else if elem == crate::screens::registry::CHROME_SETTINGS_ELEM {
+                        self.reset_to_root(cx, fx);
+                    } else if let Some(req) = crate::screens::registry::chrome_element_request(elem) {
+                        fx.push(Fx::App(AppFx::Loop(req)));
+                    }
+                    return Handled::Yes;
+                }
+                self.step_top(ScreenEvent::PressCommit(*id), cx, fx)
+            }
             ScreenEvent::Activate(e) => self.step_top(ScreenEvent::Activate(*e), cx, fx),
             ScreenEvent::PressHold(id) => self.step_top(ScreenEvent::PressHold(*id), cx, fx),
-            ScreenEvent::PressCommit(id) => self.step_top(ScreenEvent::PressCommit(*id), cx, fx),
             ScreenEvent::Timer(id) => self.step_top(ScreenEvent::Timer(*id), cx, fx),
             ScreenEvent::StoreChanged(o, g) => {
                 for eid in self.inner.entries.iter().map(|e| e.id).collect::<Vec<_>>() {
@@ -851,14 +901,30 @@ impl<H: DirectoryLike> Screen<H> for RouteSurface {
     fn crumb(&self, _cx: &Cx<'_, H>) -> Option<Cow<'_, str>> {
         None
     }
-    fn back_control(&self, cx: &Cx<'_, H>) -> Option<crate::ui::Rect> {
-        // The surface IS its top page to the outside: the crumb on screen is that page's, drawn
-        // through the surface's entrance cascade, so the box the arrows land on is the same one.
-        let icx = inner_cx(cx);
-        self.top()?.screen.back_control(&icx)
-    }
     fn back_chrome(&self) -> crate::ui::screen::BackChrome {
         crate::ui::screen::BackChrome::Existing
+    }
+    /// The shared bar is a control of this surface too: the arrows go UP from the page's first row
+    /// into it (the root page declares the pair of `Link`s) and DOWN comes back. The bar is what the
+    /// viewer sees above an opaque page, so it has to be reachable without a mouse — except on a
+    /// page that wears its own header (the servers page), which drops the shared bar.
+    fn strip_reachable(&self) -> bool {
+        self.top().is_none_or(|t| {
+            t.screen.chrome_override() != Some(crate::ui::machine::Chrome::None)
+        })
+    }
+    fn chrome_override(&self) -> Option<crate::ui::machine::Chrome> {
+        self.top().and_then(|t| t.screen.chrome_override())
+    }
+    fn wants_back_mark(&self) -> bool {
+        self.top().is_some_and(|t| t.screen.wants_back_mark())
+    }
+    /// The surface forwards its TOP page's links: the links are about that page's rows and the
+    /// shared bar, whose group id is a library constant the surface does not need to know.
+    fn links(&self, out: &mut Vec<crate::ui::screen::Link>) {
+        if let Some(top) = self.top() {
+            top.screen.links(out);
+        }
     }
     fn prepare(&mut self, b: &mut Budget, cx: &Cx<'_, H>) {
         let icx = inner_cx(cx);
@@ -883,6 +949,10 @@ impl<H: DirectoryLike> Screen<H> for RouteSurface {
                 let dim = theme::scrim_black(settings_scrim_alpha(a, f.nav_page_alpha));
                 root.rect(Rect::FULL, 0.0, dim, dim, 0.0);
                 crate::ui::profile::phase("st.ground", || self.ground.draw_host(root.alpha(a)));
+                // The theme's own ground (`#101010` for Jellyfin oscuro, as the mockup's main
+                // paints), opaque over the host: the settings page is a page, not a sheet.
+                let g = theme::surface_app();
+                root.rect(Rect::FULL, 0.0, g, g, 0.0);
             }
         }
         self.ground_ready = a >= 0.995;

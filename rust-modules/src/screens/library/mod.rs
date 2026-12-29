@@ -55,9 +55,9 @@ use crate::ui::screen::{
 use crate::ui::{Rect, Spring};
 use crate::ui::xfade::Xfade;
 use identity::{KeyRegistry, KeyRegion, region_of_elem};
-use layout::{Layout, Block, CONTENT_TOP, MAX_SHELVES};
+use layout::{Layout, Block, ViewMode, CONTENT_TOP, MAX_SHELVES};
 #[cfg(test)]
-use layout::COLS;
+use layout::GRID_COLS;
 use parts::{GridPart, RailPart, GRID_GROUP, RAIL_GROUP};
 use transactions::{PendingTransactions, SectionTarget, GridTarget, GridAction};
 
@@ -67,19 +67,28 @@ pub(crate) const LIBRARY_GROUP: GroupId = GroupId(0x4c49_4210);
 /// and one entry, so a shared id carried Movies' heading cursor into Shows as a "restore".
 pub(crate) const TOOLBAR_GROUP: GroupId = GroupId(0x4c49_4211);
 const STATUS_GROUP: GroupId = GroupId(0x4c49_4212);
+/// **The poster wall's view mode chip** (List / Illustration / Thumbnail), in the control row.
+const VIEW_MODE: u32 = 14;
+/// **The Géneros button** — opens the Genre popover (`LibraryMenuKind::Genre`) over the listing.
+const GENRES: u32 = 11;
+/// **The Favoritos toggle** — filters the listing to the viewer's hearted items.
+const FAVORITES: u32 = 9;
+/// **The Sugerencias button** — opens the popover listing the viewer's suggestions.
+const SUGGESTIONS: u32 = 12;
+/// **The visible paging controls** — previous / next page, beside the count.
+const PAGING_PREV: u32 = 15;
+const PAGING_NEXT: u32 = 16;
 const SORT: u32 = 1;
-const FILTER: u32 = 2;
 const RETRY: u32 = 3;
 const MORE: u32 = 4;
 /// "Connect without encryption?" over a failed source's read-out (`screens::plaintext_question`).
 const PLAINTEXT_GROUP: GroupId = GroupId(0x4c49_4213);
 const PLAINTEXT_CANCEL: u32 = 5;
 const PLAINTEXT_CONNECT: u32 = 6;
-const TYPE: u32 = 7;
 const STRIP: GroupId = crate::ui::containers::tabs::STRIP;
 
 pub(crate) const SHAPE: [&str; 8] = [
-    "LibraryScreen{entry:u32,instance:u32,kind:u32,wanted_kind:Option<u32>,scroll:{pos:f32,vel:f32},scroll_target:f32,restore_scroll:Option<f32>,live:bool,initial:bool,provisional:Option<u32>,placed:[(group:u32,elem:u32)],sweep_down:bool,epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,shelf_publication:Option<(HubsId{epoch:u32,sid:u32,section:u64},revision:u64)>,page_fade:Xfade{phase:u8,t:f32},grid_fade:Xfade{phase:u8,t:f32},pair:MasterDetailState{side:u32,follow:u32,band:u32,door:Option<u32>},pending:PendingTransactions,ground_seeded:bool,ground:PageGround,chrome:LibraryChrome,memory:PageMemory::Library,viewport_cache:[LibraryViewport],shelves:[{id:str,group:u32,landscape:bool,elems:[u32],motion:CardRow}],libraries:[(elem:u32,section:u32)],readout:u32,layout:LibraryLayout,target_layout:LibraryLayout,grid:LibraryGrid,rail:LibraryRail}",
+    "LibraryScreen{entry:u32,instance:u32,kind:u32,wanted_kind:Option<u32>,view_mode:u8,scroll:{pos:f32,vel:f32},scroll_target:f32,restore_scroll:Option<f32>,live:bool,initial:bool,provisional:Option<u32>,placed:[(group:u32,elem:u32)],sweep_down:bool,epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,shelf_publication:Option<(HubsId{epoch:u32,sid:u32,section:u64},revision:u64)>,page_fade:Xfade{phase:u8,t:f32},grid_fade:Xfade{phase:u8,t:f32},pair:MasterDetailState{side:u32,follow:u32,band:u32,door:Option<u32>},pending:PendingTransactions,ground_seeded:bool,ground:PageGround,chrome:LibraryChrome,memory:PageMemory::Library,viewport_cache:[LibraryViewport],shelves:[{id:str,group:u32,landscape:bool,elems:[u32],motion:CardRow}],libraries:[(elem:u32,section:u32)],readout:u32,layout:LibraryLayout,target_layout:LibraryLayout,grid:LibraryGrid,rail:LibraryRail}",
     transactions::SHAPE,
     crate::ui::widgets::PageGround::SHAPE,
     crate::ui::widgets::TabStrip::SHAPE,
@@ -144,12 +153,16 @@ pub(crate) struct LibraryScreen {
     wanted_kind: Option<SecKind>,
     /// What the committed listing lists — a projection of the store's publication, refreshed by
     /// `sync` like the layout's episode geometry, so not logical state of its own. The toolbar
-    /// reads it: collections take no filters, so FILTER leaves the row while they are listed.
+    /// reads it: collections take no filters, so the Géneros button leaves the row while they are
+    /// listed.
     listed: crate::browse::LibraryType,
     keys: KeyRegistry,
     pair: MasterDetail<RailPart, GridPart, Regions>,
     /// The heading row's group: per section and epoch, registered beside the pair's.
     toolbar: GroupId,
+    /// The poster wall's view mode: List, Illustration (the default) or Thumbnail. A session
+    /// preference, restored per library and written back when the viewer cycles it.
+    view_mode: ViewMode,
     libraries: Vec<(u32, usize)>,
     shelves: Vec<Shelf>,
     section: Option<LibrarySectionIdentity>,
@@ -163,8 +176,6 @@ pub(crate) struct LibraryScreen {
     scroll_target: f32,
     restore_scroll: Option<f32>,
     viewports: Vec<LibraryViewport>,
-    /// A genre a detail-page chip asked this library to open with; cleared once applied.
-    pub(crate) open_genre: Option<String>,
     pending: PendingTransactions,
     page_fade: Xfade,
     grid_fade: Xfade,
@@ -192,45 +203,13 @@ pub(crate) struct LibraryScreen {
     plaintext_alert: super::plaintext_question::PlaintextAlert,
 }
 
-fn shelf_allowed_for_section(id: &str, wanted_latest: Option<&str>) -> bool {
-    // These two hubs belong to Home's whole-server view. A section publishes only its own latest
-    // shelf and the All grid, not Home's Continue Watching or Next Up. Keep accepting the
-    // free-form ids used by test seeds, and reject a different view's `jf.latest.*` as before.
-    if id == "home.continue" || id == "jf.nextup" {
-        return false;
-    }
-    !id.starts_with("jf.latest.") || Some(id) == wanted_latest
-}
-
-/// **What a section publishes as a shelf, for THIS viewer** (#297): Home's whole-server rows stay
-/// out, another view's Latest stays out, and this view's own Latest/Recently-Added shelf is
-/// OPT-IN — off by default, and live the moment Settings flips the process copy.
-fn shelf_visible(id: &str, wanted_latest: Option<&str>, recently_added: bool) -> bool {
-    shelf_allowed_for_section(id, wanted_latest) && (recently_added || !id.starts_with("jf.latest."))
-}
-
-/// Do the document's built shelves already name `hubs` under this preference? The rebuild trigger
-/// for #297's live toggle: the publication object does not move when only the SETTING moved, so
-/// without this comparison the cached document would keep the shelf until the next fetch. Pure, so
-/// a preference flip with no server news is testable without a store.
-fn shelves_match<'a>(
-    built: impl IntoIterator<Item = &'a str>,
-    hubs: &[crate::browse::section_hubs::Shelf],
-    wanted_latest: Option<&str>,
-    recently_added: bool,
-) -> bool {
-    let mut have = built.into_iter();
-    for shelf in hubs
-        .iter()
-        .filter(|shelf| shelf_visible(&shelf.id, wanted_latest, recently_added))
-        .take(MAX_SHELVES)
-    {
-        match have.next() {
-            Some(id) if id == shelf.id => {}
-            _ => return false,
-        }
-    }
-    have.next().is_none()
+/// **What a section publishes as a shelf**: Home's whole-server rows stay out, and so does every
+/// *Recently Added* row, this view's own included (#620). It was an opt-in setting (#297), and the
+/// owner asked for it to go: Home already carries it.
+fn shelf_visible(id: &str) -> bool {
+    // These hubs belong to Home's whole-server view. Keep accepting the
+    // free-form ids used by test seeds.
+    id != "home.continue" && id != "jf.nextup" && !id.starts_with("jf.latest.")
 }
 
 impl LibraryScreen {
@@ -245,11 +224,11 @@ impl LibraryScreen {
                 MasterDetailPolicy::new(MasterSide::Right, Follow::Live), Regions,
             ),
             toolbar: TOOLBAR_GROUP,
+            view_mode: ViewMode::Illustration,
             libraries: Vec::new(), shelves: Vec::new(), section: None, epoch: None, query: None, grid_reset_pending: false,
             shelf_publication: None, layout, target_layout: layout,
             scroll: Spring::at(0.0), scroll_target: 0.0, restore_scroll: None,
             viewports: Vec::new(),
-            open_genre: None,
             pending: PendingTransactions::default(), page_fade: Xfade::new(), grid_fade: Xfade::new(),
             readout: Readout::Loading, live: true, initial: true, provisional: None, placed: Vec::new(), sweep_down: true,
             library_capsules: crate::ui::widgets::TabStrip::new(),
@@ -279,7 +258,7 @@ impl LibraryScreen {
 
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
 
-    /// What the committed listing lists — the TYPE menu's value as the page last synced it.
+    /// What the committed listing lists as the page last synced it.
     pub(crate) fn listed(&self) -> crate::browse::LibraryType { self.listed }
 
     /// The heading row's group for the section on the page.
@@ -302,6 +281,21 @@ impl LibraryScreen {
         self.pending.section().map(|section| SectionAddress {
             epoch: section.epoch, sid: section.identity.sid, section: section.identity.key,
         }).or_else(|| self.address(cx))
+    }
+
+    /// **The section's genre list is fetched for the Géneros popover**, which is the one caller now
+    /// that the chips panel is gone. The store guards its own fetch (in flight / done), so a Tick
+    /// that keeps asking costs nothing.
+    fn fetch_genres<H: LibraryLike>(&self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
+        // Only once this section's FIRST answer has landed: before that there is no listing whose
+        // genres these would be, and a page still waiting for its grid must not send anything at
+        // all (a requested-before-discovery screen stays silent, test-pinned).
+        if matches!(self.readout, Readout::Grid | Readout::Empty) && self.listed.filters()
+        {
+            if let Some(target) = self.requested_address(cx) {
+                self.store(target, LibraryWork::Genres, fx);
+            }
+        }
     }
 
     fn store<H: LibraryLike>(&self, target: SectionAddress, work: LibraryWork, fx: &mut Effects<'_, H>) {
@@ -365,6 +359,14 @@ impl LibraryScreen {
             self.scroll_target = self.scroll.pos;
         }
         self.query = listing.id().map(|id| id.query);
+        // The poster wall's view mode is a persisted per-library preference, published as a
+        // process copy restored at boot — read it here so a restored page (whose section did not
+        // change) still re-opens the way the viewer left it. Absent means Illustration.
+        if let Some(identity) = &identity {
+            let mode = crate::route::library_view_mode(identity.key)
+                .map(ViewMode::from_code).unwrap_or(ViewMode::Illustration);
+            if mode != self.view_mode { self.view_mode = mode; }
+        }
         let table = if directory.sections().is_empty() { directory.discovery() } else { directory.source_fetch() };
         self.readout = readout(table, directory.sections().len(), listing.fetch(), listing.total());
         self.libraries.clear();
@@ -422,25 +424,12 @@ impl LibraryScreen {
         }
         let hubs = H::section_hubs(cx);
         let publication = hubs.id().zip(hubs.revision());
-        // #297: the section's own Latest/Recently-Added shelf is opt-in. The filter reads
-        // `route::show_recently_added` (a process copy, not a field of this screen), so toggling it
-        // in Settings lands on the next frame with no re-fetch. `shelves_match` is what makes the
-        // change LIVE: the publication object is identical either side of a preference flip.
-        let wanted = identity
-            .as_ref()
-            .and_then(|id| crate::jellyfin::browse::view_for_key(id.key))
-            .map(|guid| format!("jf.latest.{guid}"));
-        let recent = crate::route::show_recently_added();
-        let visible = |id: &str| shelf_visible(id, wanted.as_deref(), recent);
-        if self.shelf_publication != publication
-            || !shelves_match(self.shelves.iter().map(|shelf| shelf.id.as_str()), hubs.shelves(),
-                wanted.as_deref(), recent)
-        {
+        if self.shelf_publication != publication {
             let mut old = std::mem::take(&mut self.shelves);
             if let Some(section) = &identity {
                 // `section.key` is the synthetic view key, the hub id carries the Jellyfin GUID.
                 for (index, shelf) in hubs.shelves().iter().enumerate() {
-                    if !visible(&shelf.id) { continue; }
+                    if !shelf_visible(&shelf.id) { continue; }
                     if self.shelves.len() >= MAX_SHELVES { break; }
                     let group = GroupId(self.keys.register(
                         LibraryIdentity::Control { section: section.clone(), kind: "shelf-group".into(), key: shelf.id.clone() },
@@ -469,6 +458,7 @@ impl LibraryScreen {
             self.shelf_publication = publication;
         }
         self.pair.detail.refresh(cx, &mut self.keys);
+
         self.relayout(cx.focus.current);
         self.pair.master.refresh(cx, &mut self.keys);
     }
@@ -482,7 +472,7 @@ impl LibraryScreen {
             f32::from(focus.is_some_and(|key| row.elems.contains(&key.elem))))).collect();
         let rows = self.pair.detail.elems.len().div_ceil(self.layout.cols());
         // A grid transaction's commit empties the store (`browse::requery`) while the grid is
-        // dark and its answer is in flight. The shelves, heading and TYPE chip around it are
+        // dark and its answer is in flight. The shelves and heading around it are
         // NOT dark: sizing the document from the empty interim would shrink `max_scroll` and
         // slide the whole page to the clamp and back when the answer lands. Until the answer
         // says otherwise, the dark grid keeps reserving the extent it had.
@@ -490,15 +480,17 @@ impl LibraryScreen {
             self.layout.rows
         } else { rows };
         let grid_head = rows > 0 || self.grid_fade.is_swapping()
-            // An empty answer keeps the heading row: its TYPE chip is how the reader leaves an
+            // An empty answer keeps the heading row: its controls are how the reader leaves an
             // empty listing (no collections, no episodes) for one that has something in it.
             || (self.section.is_some() && self.wanted_kind.is_none() && self.readout == Readout::Empty);
         let episodes = self.layout.is_episodes();
         self.layout = if self.readout == Readout::Failed {
             Layout::failed(!self.libraries.is_empty(), &pitches)
         } else { Layout::new(!self.libraries.is_empty(), &pitches, rows, grid_head) }.with_episodes(episodes)
+            .with_view_mode(self.view_mode)
             .with_grid_bands(self.pair.detail.band_geometry());
         self.target_layout = Layout::new(!self.libraries.is_empty(), &targets, rows, grid_head).with_episodes(episodes)
+            .with_view_mode(self.view_mode)
             .with_grid_focus(grid_focus.map(|index| index / self.layout.cols()));
         if self.grid_reset_pending {
             self.scroll_target = self.target_layout.row_reveal(0);
@@ -526,6 +518,7 @@ impl LibraryScreen {
             Some(Block::LibraryRow) => LIBRARY_GROUP,
             Some(Block::Shelf(index)) => self.shelves[index].group,
             Some(Block::Status) => STATUS_GROUP,
+            Some(Block::Toolbar | Block::Grid(_)) if self.layout.grid_head => self.toolbar,
             Some(Block::Toolbar | Block::Grid(_)) => self.toolbar,
             None => STRIP,
         }
@@ -562,7 +555,7 @@ impl LibraryScreen {
             Some(self.target_layout.row_reveal(index / self.layout.cols()))
         } else if let Some(index) = self.shelves.iter().position(|row| row.elems.contains(&key.elem)) {
             Some(self.target_layout.shelf_reveal(index))
-        } else if matches!(key.elem, TYPE | SORT | FILTER) {
+        } else if self.toolbar_elems().contains(&key.elem) {
             Some(self.target_layout.grid_block_top().clamp(0.0, self.target_layout.max_scroll()))
         } else if self.libraries.iter().any(|(elem, _)| *elem == key.elem) || key.elem == RETRY {
             Some(0.0)
@@ -598,6 +591,33 @@ impl LibraryScreen {
         H::section_hubs(cx).shelves().iter().find(|s| s.id == self.shelves[row].id)?.items.get(col)
     }
 
+    /// **The film whose backdrop grounds the page, drawn at random from the listing.** The pick is
+    /// deterministic — an FNV-1a hash of the listing's own identity, never the wall clock — so the
+    /// capture scenes and replay stay byte-stable, while it still reads as arbitrary rather than
+    /// "the first title". Walks forward from the seed to the first item that has artwork, so a
+    /// leading run of artless rows cannot leave the page on the flat clear.
+    fn backdrop_item<'a, H: LibraryLike>(&self, cx: &Cx<'a, H>) -> Option<&'a crate::catalog::CatalogMovie> {
+        let listing = H::listing(cx);
+        let total = listing.total().max(0) as usize;
+        if total == 0 { return None; }
+        let id = listing.id()?;
+        let mut h = 0x811c_9dc5u32;
+        for word in [id.epoch, id.query, u32::from(id.sid.raw()), id.section as u32] {
+            h ^= word;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        let start = (h as usize) % total;
+        for offset in 0..total {
+            let index = (start + offset) % total;
+            if let Some(item) = listing.item(index) {
+                if !item.art.is_empty() || !item.thumb.is_empty() {
+                    return Some(item);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn grid_position(&self, focus: Option<FocusKey<u32>>) -> Option<(usize, usize)> {
         let key = focus.filter(|key| key.entry == self.entry)?;
         self.pair.detail.index_of(key.elem).map(|index| (index / self.layout.cols(), index % self.layout.cols()))
@@ -626,7 +646,7 @@ impl LibraryScreen {
             }
         }
         let region = match elem {
-            Some(TYPE | SORT | FILTER) => "toolbar", Some(RETRY) => "status",
+            Some(SORT | FAVORITES | GENRES | VIEW_MODE) => "toolbar", Some(RETRY) => "status",
             Some(elem) if region_of_elem(elem) == Some(KeyRegion::Rail) => "rail",
             Some(elem) if elem >= crate::ui::dispatch::STRIP_BASE => "strip",
             Some(_) => "library", None => "none",
@@ -649,14 +669,42 @@ impl LibraryScreen {
         // A singleton never reaches this screen at all any more (`self.libraries` is cleared in
         // `sync`), so `MORE` is the only remaining way into the Sources menu — an ordinary library
         // pill below always requests a section transition, never a menu.
-        if [TYPE, SORT, FILTER, MORE].contains(&elem) {
+        // **View mode**: cycle List → Illustration → Thumbnail, and persist the pick for the
+        // section so a later visit re-opens the way it was left.
+        if elem == VIEW_MODE {
+            self.view_mode = self.view_mode.next();
+            self.relayout(cx.focus.current);
+            if let Some(identity) = &self.section {
+                crate::route::remember_library_view_mode(identity.key, self.view_mode.code());
+            }
+            fx.invalidate(Provenance::Input);
+            return Handled::Yes;
+        }
+        // **Favoritos**: the listing's own filter, flipped through the store so the pill and the
+        // grid can never disagree about it.
+        if elem == FAVORITES {
+            let on = H::listing(cx).favorites();
+            if let Some(target) = self.requested_address(cx) {
+                self.store(target, LibraryWork::Commit {
+                    select: false, choice: false,
+                    query: Some(crate::stores::browse::QueryEdit::Favorites(!on)),
+                }, fx);
+            }
+            return Handled::Yes;
+        }
+        // **Paging**: the chevrons page the grid, the same jump the PageUp/PageDown keys make.
+        if matches!(elem, PAGING_PREV | PAGING_NEXT) {
+            let direction = if elem == PAGING_PREV { -1 } else { 1 };
+            return self.command(LibraryCmd::Page(direction), cx, fx);
+        }
+        if [SORT, GENRES, SUGGESTIONS, MORE].contains(&elem) {
             if let (Some(target), Some(placed)) = (self.requested_address(cx), <Self as Focusable<H>>::place(self, &elem, cx, At::SpringTarget)) {
                 let r = placed.rest_rect;
                 fx.push(Fx::App(AppFx::Library(LibraryReq::Menu {
                     kind: if elem == MORE { crate::screens::registry::LibraryMenuKind::Sources }
                         else if elem == SORT { crate::screens::registry::LibraryMenuKind::Sort }
-                        else if elem == TYPE { crate::screens::registry::LibraryMenuKind::Type }
-                        else { crate::screens::registry::LibraryMenuKind::Filter },
+                        else if elem == SUGGESTIONS { crate::screens::registry::LibraryMenuKind::Suggestions }
+                        else { crate::screens::registry::LibraryMenuKind::Genre },
                     anchor: [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()], target,
                 })));
             }
@@ -695,12 +743,8 @@ impl LibraryScreen {
             fx.push(Fx::App(AppFx::Library(req)));
             return Handled::Yes;
         }
-        if elem == crate::ui::dispatch::STRIP_BASE + 7 {
-            fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::AccountSettings)));
-            return Handled::Yes;
-        }
-        if elem == crate::ui::dispatch::STRIP_BASE + 8 {
-            fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::AccountSettings)));
+        if elem == crate::screens::registry::CHROME_SETTINGS_ELEM {
+            fx.push(Fx::App(AppFx::Loop(crate::screens::registry::LoopReq::AccountSettings)));
             return Handled::Yes;
         }
         let strip = crate::ui::dispatch::STRIP_BASE;
@@ -708,11 +752,18 @@ impl LibraryScreen {
             Some(0) => Some(LibraryReq::Tab(HomeTab::Home)),
             Some(1) => Some(LibraryReq::Tab(HomeTab::Movies)),
             Some(2) => Some(LibraryReq::Tab(HomeTab::Shows)),
-            Some(3) => Some(LibraryReq::Tab(HomeTab::Search)),
+            Some(3) => {
+                // Search scoped to this section: on Movies it searches movies only.
+                crate::route::set_search_scope(Some(self.kind));
+                Some(LibraryReq::Tab(HomeTab::Search))
+            }
             Some(4) => Some(LibraryReq::Account),
             Some(5) => Some(LibraryReq::Tab(HomeTab::Videos)),
             Some(6) => Some(LibraryReq::Tab(HomeTab::Favorites)),
-            _ => None,
+            // The library row's own marks and tabs.
+            _ if elem == crate::ui::dispatch::LIBRARY_BACK_KEY => Some(LibraryReq::BackToHome { kind: self.kind }),
+            _ => crate::collection::LibView::from_strip_key(elem)
+                .map(|view| LibraryReq::View { kind: self.kind, view }),
         };
         if let Some(req) = req { fx.push(Fx::App(AppFx::Library(req))); return Handled::Yes; }
         if elem == RETRY && self.readout == Readout::Failed
@@ -763,31 +814,6 @@ impl LibraryScreen {
         }
     }
 
-    /// Apply a detail chip's genre request once the listing can resolve it. Returns whether the
-    /// request was consumed. Resolved by NAME against the listing's own genres because the chip
-    /// carries the server's display name, not the library's genre id.
-    fn apply_open_genre<H: LibraryLike>(&mut self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> bool {
-        let Some(wanted) = self.open_genre.clone() else { return false };
-        let Some(target) = GridTarget::from_view(H::listing(cx)) else { return false };
-        let id = H::listing(cx)
-            .genres()
-            .iter()
-            .find(|g| g.title.eq_ignore_ascii_case(&wanted))
-            .map(|g| g.id.clone());
-        let Some(id) = id else {
-            // The listing has genres but not this one: drop the request rather than retrying for
-            // ever (a chip for a genre the library does not carry has nowhere to go).
-            if !H::listing(cx).genres().is_empty() { self.open_genre = None; }
-            return true;
-        };
-        self.open_genre = None;
-        let address = SectionAddress { epoch: target.epoch, sid: target.sid, section: target.section };
-        self.step(&ScreenEvent::App(AppMsg::LibraryEdit {
-            target: address, edit: crate::stores::browse::QueryEdit::Genre(Some(id)),
-        }), cx, fx);
-        true
-    }
-
     fn command<H: LibraryLike>(&mut self, command: LibraryCmd, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         match command {
             LibraryCmd::Enter(kind) => {
@@ -813,7 +839,7 @@ impl LibraryScreen {
                 self.reseat(FocusTarget::Elem(self.key(elem)), fx);
             }
             LibraryCmd::ItemMenu => return cx.focus.current.map_or(Handled::No, |key| self.activate(key.elem, true, cx, fx)),
-            // The TYPE menu's own edit, delivered the way its row delivers it.
+            // A listing type edit, delivered the way a menu row delivers it.
             LibraryCmd::SetType(kind) => {
                 let Some(target) = GridTarget::from_view(H::listing(cx)) else { return Handled::No };
                 let address = SectionAddress { epoch: target.epoch, sid: target.sid, section: target.section };
@@ -824,9 +850,8 @@ impl LibraryScreen {
             }
             LibraryCmd::OpenMenu(kind) => {
                 let elem = match kind {
-                    crate::screens::registry::LibraryMenuKind::Type => TYPE,
                     crate::screens::registry::LibraryMenuKind::Sort => SORT,
-                    crate::screens::registry::LibraryMenuKind::Filter => FILTER,
+                    crate::screens::registry::LibraryMenuKind::Genre => GENRES,
                     _ => return Handled::No,
                 };
                 return self.activate(elem, false, cx, fx);
@@ -873,7 +898,7 @@ impl LibraryScreen {
                             }), cx, fx);
                         }
                     }
-                    7 => return self.activate(FILTER, false, cx, fx),
+                    7 => return self.activate(GENRES, false, cx, fx),
                     12 | 13 => {
                         let letter = if step % 14 == 12 { self.pair.master.elems.last() } else { self.pair.master.elems.first() };
                         if let Some(elem) = letter { self.follow(*elem, fx); }
@@ -901,11 +926,11 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
             }
         }
         match ev {
-            ScreenEvent::Mount | ScreenEvent::StoreChanged(..) => { self.sync(cx); }
-            ScreenEvent::RestoreMemory(PageMemory::Library(memory)) => { self.restore(memory); self.sync(cx); }
-            ScreenEvent::Enter(_) => { self.live = true; self.sync(cx); }
+            ScreenEvent::Mount | ScreenEvent::StoreChanged(..) => { self.sync(cx); self.fetch_genres(cx, fx); }
+            ScreenEvent::RestoreMemory(PageMemory::Library(memory)) => { self.restore(memory); self.sync(cx); self.fetch_genres(cx, fx); }
+            ScreenEvent::Enter(_) => { self.live = true; self.sync(cx); self.fetch_genres(cx, fx); }
             ScreenEvent::Cover => { self.live = false; }
-            ScreenEvent::Uncover => { self.live = true; self.sync(cx); }
+            ScreenEvent::Uncover => { self.live = true; self.sync(cx); self.fetch_genres(cx, fx); }
             ScreenEvent::WillLeave(_) => { self.save_cursor(cx, fx); self.flush(fx); }
             ScreenEvent::App(AppMsg::Library(command)) => return self.command(*command, cx, fx),
             ScreenEvent::App(AppMsg::LibraryEdit { target, edit }) => {
@@ -919,6 +944,8 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
                     QueryEdit::Unwatched(desired) => GridAction::Unwatched { desired: *desired },
                     QueryEdit::Genre(id) => GridAction::Genre { id: id.clone() },
                     QueryEdit::LibraryType(kind) => GridAction::LibraryType(*kind),
+                    // Favoritos commits directly from the pill, never through the menu's edit path.
+                    QueryEdit::Favorites(_) => return Handled::Yes,
                 };
                 if matches!(&action, GridAction::Unwatched { desired } if *desired == H::listing(cx).unwatched())
                     && self.pending.section().is_none() && self.address(cx) == Some(target)
@@ -977,7 +1004,7 @@ impl<H: LibraryLike> Machine<H> for LibraryScreen {
             }
             ScreenEvent::Tick(tick) => {
                 self.sync(cx);
-                self.apply_open_genre(cx, fx);
+                self.fetch_genres(cx, fx);
                 self.watch_plaintext(cx);
                 self.plaintext_alert.update(tick.dt());
                 if self.grid_reset_pending {
@@ -1186,7 +1213,7 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
         if matches!(region_of_elem(key.elem), Some(KeyRegion::Grid | KeyRegion::Rail)) {
             return self.pair.neighbour(key, dir, cx);
         }
-        let elems = self.row_elems(self.group_of(&key.elem, cx));
+        let elems = self.row_elems(self.group_of(&key.elem, cx), cx);
         let Some(index) = elems.iter().position(|elem| *elem == key.elem) else { return Step::Edge };
         let next = match dir { Dir::Left => index.checked_sub(1), Dir::Right => Some(index + 1), _ => None };
         next.and_then(|i| elems.get(i).copied()).map_or(Step::Edge, |elem| Step::Move(self.key(elem)))
@@ -1217,17 +1244,17 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
         }
         if self.place(&want.elem, cx, At::SpringTarget).is_some() { return want; }
         if let Some((group, index)) = self.keys.last_place(want.elem) {
-            let elems = self.row_elems(Some(group));
+            let elems = self.row_elems(Some(group), cx);
             if let Some(elem) = elems.get(index.min(elems.len().saturating_sub(1))) { return self.key(*elem); }
         }
         let group = self.first_group();
-        self.row_elems(Some(group)).first().copied().map(|elem| self.key(elem))
+        self.row_elems(Some(group), cx).first().copied().map(|elem| self.key(elem))
             .unwrap_or_else(|| self.key(crate::ui::dispatch::STRIP_BASE))
     }
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
         if let Some(key) = self.plaintext_alert.seat(group, self.entry) { return key; }
         if group == self.pair.groups_config().detail || group == self.pair.groups_config().master { return self.pair.seat(group, from, cx); }
-        let elems = self.row_elems(Some(group));
+        let elems = self.row_elems(Some(group), cx);
         let elem = elems.iter().filter_map(|elem| self.place(elem, cx, At::SpringTarget)
             .map(|placed| (*elem, (placed.rect.cx() - from.rect.cx()).abs())))
             .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(elem, _)| elem)
@@ -1237,7 +1264,7 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
 }
 
 impl LibraryScreen {
-    fn row_elems(&self, group: Option<GroupId>) -> Vec<u32> {
+    fn row_elems<H: LibraryLike>(&self, group: Option<GroupId>, _cx: &Cx<'_, H>) -> Vec<u32> {
         match group {
             Some(LIBRARY_GROUP) => self.libraries.iter().map(|(elem, _)| *elem).collect(),
             Some(group) if group == self.toolbar => self.toolbar_elems().to_vec(),
@@ -1307,7 +1334,9 @@ impl<H: LibraryLike> Screen<H> for LibraryScreen {
         for row in &self.shelves {
             document.push(row.group);
         }
-        if self.layout.grid_head { document.push(self.toolbar); }
+        if self.layout.grid_head {
+            document.push(self.toolbar);
+        }
         if self.readout == Readout::Failed { document.push(STATUS_GROUP); }
         if !self.pair.detail.elems.is_empty() { document.push(self.pair.groups_config().detail); }
         for pair in document.windows(2) {
@@ -1325,6 +1354,7 @@ impl LogicalState for LibraryScreen {
         c.u32(self.entry.0).u32(self.instance.0);
         c.u32(self.kind.canon());
         c.option(self.wanted_kind, |c, kind| { c.u32(kind.canon()); });
+        c.u32(self.view_mode.code() as u32);
         c.f32(self.scroll.pos).f32(self.scroll.vel).f32(self.scroll_target);
         c.option(self.restore_scroll, |c, value| { c.f32(value); });
         c.bool(self.live).bool(self.initial);

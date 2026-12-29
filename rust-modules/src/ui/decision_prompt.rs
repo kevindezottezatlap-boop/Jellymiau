@@ -26,6 +26,19 @@ impl DecisionPrompt {
         self.alert.set_tone(Tone::Neutral);
         self.alert.open_with_body(question, body);
     }
+    /// Open a DESTRUCTIVE question whose affirmative answer is named `affirm_label` — the same
+    /// prompt a page already hosts, retitled for a second question rather than a second prompt
+    /// (and a second set of focus groups) per page.
+    pub(crate) fn open_destructive(&mut self, question: &'static CStr, body: &'static str,
+        affirm_label: &'static CStr) {
+        self.affirm_label = affirm_label;
+        self.alert.set_tone(Tone::Destructive);
+        self.alert.open_with_body(question, body);
+    }
+    /// Restore the affirmative label the prompt was built with (after a destructive question).
+    pub(crate) fn relabel(&mut self, affirm_label: &'static CStr) {
+        self.affirm_label = affirm_label;
+    }
     pub(crate) fn is_open(&self) -> bool { self.alert.is_open() }
     pub(crate) fn visible(&self) -> bool { self.alert.visible() }
     pub(crate) fn owns(&self, elem: u32) -> bool { elem == self.cancel || elem == self.affirm }

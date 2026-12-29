@@ -187,56 +187,6 @@ fn log_endpoint(path: &str) -> &str {
     }
 }
 
-/// Bytes still owed by the body, as a read-size bound: never negative, and SATURATING at
-/// `usize::MAX` rather than truncating. On the television `usize` is 32 bits, so the plain
-/// `as usize` this replaces wrapped every remainder modulo 4 GiB: a range response with exactly
-/// 2^32 bytes left read as 0 and was finished as complete, and any body over 4 GiB stopped at
-/// byte `size - 4 GiB`. A 9.4 GB remux therefore cut at 54% — and a resume past that point
-/// reopened there and was cut again at once ("no reopen crossed it").
-fn body_remaining(remain: i64) -> usize {
-    saturate_len(remain, usize::MAX)
-}
-
-/// [`body_remaining`] against an explicit ceiling, so the 32-bit case is testable on a 64-bit host.
-fn saturate_len(remain: i64, max: usize) -> usize {
-    if remain <= 0 {
-        0
-    } else if (remain as u64) > max as u64 {
-        max
-    } else {
-        remain as usize
-    }
-}
-
-#[cfg(test)]
-mod body_remaining_tests {
-    use super::saturate_len;
-
-    const U32: usize = u32::MAX as usize;
-
-    #[test]
-    fn a_remainder_of_four_gib_or_more_never_reads_as_zero_on_a_32_bit_target() {
-        let four_gib: i64 = 1 << 32;
-        // What the old cast produced on the television: the remainder vanished.
-        assert_eq!(four_gib as u32, 0);
-        assert_eq!((four_gib + 49) as u32, 49);
-        // The bound saturates instead, so the read goes on.
-        assert_eq!(saturate_len(four_gib, U32), U32);
-        assert_eq!(saturate_len(four_gib + 49, U32), U32);
-        // The real file from the report: 9_414_886_545 bytes, cut at 5_119_919_249.
-        assert_eq!(saturate_len(9_414_886_545 - 5_119_919_249, U32), U32);
-    }
-
-    #[test]
-    fn small_and_spent_remainders_are_unchanged() {
-        assert_eq!(saturate_len(0, U32), 0);
-        assert_eq!(saturate_len(-7, U32), 0);
-        assert_eq!(saturate_len(1, U32), 1);
-        assert_eq!(saturate_len(U32 as i64, U32), U32);
-        assert_eq!(super::body_remaining(123), 123);
-    }
-}
-
 /// The event-log line for a response body that came up short, or `None` when there is nothing to
 /// report. Pure, so the decision can be graded on the host without a socket.
 ///
@@ -281,6 +231,28 @@ fn short_body_line(
         "stream: {method} {} SHORT BODY got={consumed} want={want} ({why})",
         log_endpoint(path)
     ))
+}
+
+/// **How many bytes this body still owes, in a length a 32-bit `usize` can hold.**
+///
+/// `(content_length - consumed) as usize` TRUNCATES on the television: armv7's `usize` is 32 bits,
+/// so a body with exactly 4 GiB left (`2^32`) narrows to `0`, the caller's `remain == 0` reads as
+/// "the body is finished", and the stream ends there. Measured on the set: a 7.7 GB direct-play
+/// film stopped dead at byte 4,018,793,199 of 8,313,760,495 — the exact offset where
+/// `content_length - consumed` is `2^32`, because the server had answered the whole-file request
+/// with `Content-Length: 8,313,760,495` — and every one of the three reopens at that offset died
+/// the same way, since Jellyfin caps a range response at 4 GiB and the reopen's remainder was then
+/// exactly `2^32` too.
+///
+/// So the zero test stays in `i64` and only the CLAMP narrows, saturating: a length too large for
+/// this pointer width means "more than any read asks for", never "nothing".
+#[inline]
+fn remaining_in_body(hs: &HttpStream) -> Option<(i64, usize)> {
+    if hs.content_length < 0 {
+        return None;
+    }
+    let left = (hs.content_length - hs.consumed).max(0);
+    Some((left, usize::try_from(left).unwrap_or(usize::MAX)))
 }
 
 /// [`short_body_line`] applied to a finished stream — call it after the read loop, before or after
@@ -1527,6 +1499,12 @@ unsafe fn perform_http_request(
     pacer: &mut Pacer,
     req_body: &[u8],
 ) -> Result<(), HttpOpenError> {
+    // The path is spliced onto the wire below, and media URLs carry ids and names a server chose:
+    // a control byte would end this request line and start a request of its own.
+    if path_s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        crate::log("stream: refused a request path carrying control bytes");
+        return Err(HttpOpenError::Transport);
+    }
     // build + send the request (default Accept only if caller set none)
     let extra_s: String = if extra.is_null() {
         String::new()
@@ -1913,13 +1891,12 @@ pub(crate) fn http_read_until(
             return 0;
         }
         let mut n = n;
-        if hs.content_length >= 0 {
-            let remain = body_remaining(hs.content_length - hs.consumed);
-            if remain == 0 {
+        if let Some((left, room)) = remaining_in_body(hs) {
+            if left == 0 {
                 finish_body(hs);
                 return 0;
             }
-            n = n.min(remain);
+            n = n.min(room);
         }
         // serve buffered body first
         if (hs.bpos as usize) < (hs.blen as usize) {
@@ -2243,9 +2220,12 @@ pub(crate) fn http_drain_available(hs: *mut HttpStream, dst: &mut [u8]) -> c_int
             }
         }
         let remain = if hs.chunked != 0 {
-            body_remaining(hs.chunk_left)
-        } else if hs.content_length >= 0 {
-            body_remaining(hs.content_length - hs.consumed)
+            hs.chunk_left.max(0) as usize
+        } else if let Some((_, room)) = remaining_in_body(hs) {
+            // A body that genuinely owes nothing converts to a real `0` and falls through to the
+            // `remain == 0` finish below; one that owes exactly 4 GiB saturates instead, which is
+            // the case that used to be read as "finished" (see `remaining_in_body`).
+            room
         } else {
             dst.len()
         };
@@ -2389,3 +2369,7 @@ mod keepalive_reuse_tests;
 #[cfg(test)]
 #[path = "stream_chunked_drain_tests.rs"]
 mod chunked_drain_tests;
+
+#[cfg(test)]
+#[path = "stream_body_length_tests.rs"]
+mod body_length_tests;

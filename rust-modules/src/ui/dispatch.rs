@@ -48,6 +48,16 @@ use super::{Painter, Rect};
 /// A removed pill therefore cannot renumber another destination or collide with a page's tile.
 pub const STRIP_BASE: u32 = 0xFFFF_0000;
 
+/// The Back mark of a library's own bar (`app::chrome::ChromeMode::Library`), a stable id the
+/// global row of destinations never uses.
+pub const LIBRARY_BACK_KEY: u32 = STRIP_BASE + 7;
+
+/// The Settings disc, in the shared bar and on the pages that draw their own.
+pub const SETTINGS_KEY: u32 = STRIP_BASE + 8;
+
+/// The first library-view key: `LIBRARY_VIEW_KEY_BASE + LibView::id()`.
+pub const LIBRARY_VIEW_KEY_BASE: u32 = STRIP_BASE + 16;
+
 /// The Back control's group id - the second chrome group the dispatcher composes above the page's
 /// own, the twin of `containers::tabs::STRIP`. One element, addressed by
 /// `ui::table_screen::CRUMB_ELEM` (`screens::registry::HEADER_CRUMB` on the screen side), and it
@@ -62,7 +72,7 @@ pub const BACK: GroupId = GroupId(0xFFFF_0002);
 /// band), UP reaches the strip on a page that wears one, and a side with nothing in it answers
 /// `Outcome::Nothing` exactly as `Stop` would. LEFT is the one exception: the control sits on the
 /// narrative's leading edge, so nothing can be beside it and the arrow is a wall.
-fn back_group(rect: Rect) -> GroupSpec {
+fn back_group(rect: Rect, len: usize) -> GroupSpec {
     GroupSpec {
         id: BACK,
         kind: GroupKind::Free,
@@ -74,8 +84,9 @@ fn back_group(rect: Rect) -> GroupSpec {
             EdgeRule::Stop,
             EdgeRule::Geometric,
         ],
+        // Back's own box even with the Settings disc in the group: that is where the arrows enter.
         extent: rect,
-        len: 1,
+        len,
         // `Bare`, not `Control`: a press on the crumb is the SAME delivery the pointer's `Direct`
         // stop makes (`ScreenEvent::Activate(CRUMB_ELEM)`) on the DOWN edge, with no dip and no
         // press arm to translate. A `Control` would hand the page a `PressCommit` it never asks
@@ -95,7 +106,21 @@ struct PageWithStrip<'a, H: Host> {
     /// The rectangle the page DRAWS its Back control at ([`Screen::back_control`]), `None` when it
     /// shows none.
     back: Option<Rect>,
+    /// The page's own Settings disc ([`Screen::settings_control`]), the Back group's second stop.
+    settings: Option<Rect>,
     entry: EntryId,
+}
+
+impl<'a, H: Host> PageWithStrip<'a, H>
+where
+    H::Elem: IndexElem,
+{
+    /// **Is this key a SHARED-BAR key?** The wrapper's own namespace: a page that does not wear
+    /// the bar can neither place one nor name its group, which is what makes a carried pill key
+    /// repairable while a page's own spot key is not.
+    fn is_chrome_key(&self, elem: &H::Elem) -> bool {
+        elem.index().is_some_and(|i| i >= STRIP_BASE)
+    }
 }
 
 impl<H: Host> PageWithStrip<'_, H>
@@ -127,6 +152,16 @@ where
         self.back_rect_in(&page)
     }
 
+    fn settings_key(&self) -> FocusKey<H::Elem> {
+        FocusKey { entry: self.entry, elem: H::Elem::of_index(SETTINGS_KEY) }
+    }
+
+    /// Is this the page's OWN Settings disc? A bar-wearing page answers no: there the same key is
+    /// a member of the strip.
+    fn is_settings(&self, key: &H::Elem) -> bool {
+        self.settings.is_some() && key.index() == Some(SETTINGS_KEY)
+    }
+
     fn is_back(&self, key: &H::Elem) -> bool {
         key.index() == Some(super::table_screen::CRUMB_ELEM)
     }
@@ -147,16 +182,16 @@ where
         // one it does not have, and a page that has mounted but not LANDED yet has no group at all
         // on purpose: its rows arrive async and the page seats its own first landing. A crumb group
         // that is always non-empty would silently take that seat and report a `By::Restore` move
-        // the page never asked for - the 12-filmography-detail-return anchor caught exactly that on
+        // the page never asked for - the 12-person-detail-return anchor caught exactly that on
         // Detail's mount. So the crumb joins the model only while the page has something of its own
         // to stand on, which is also the only state in which the arrows have a stop to leave.
         let back = self.back_rect_in(&out[page_from..]);
         if let Some(rect) = back {
-            out.push(back_group(rect));
+            out.push(back_group(rect, 1 + usize::from(self.settings.is_some())));
         }
     }
     fn group_of(&self, key: &H::Elem, cx: &Cx<'_, H>) -> Option<GroupId> {
-        if self.is_back(key) {
+        if self.is_back(key) || self.is_settings(key) {
             return self.back_rect(cx).map(|_| BACK);
         }
         match key.index() {
@@ -167,8 +202,14 @@ where
     }
     fn neighbour(&self, k: FocusKey<H::Elem>, dir: Dir, cx: &Cx<'_, H>) -> Step<H::Elem> {
         if self.is_back(&k.elem) {
-            // one element: every side is the group's own edge rule
-            return Step::Edge;
+            return if dir == Dir::Right && self.settings.is_some() {
+                Step::Move(self.settings_key())
+            } else {
+                Step::Edge
+            };
+        }
+        if self.is_settings(&k.elem) {
+            return if dir == Dir::Left { Step::Move(self.back_key()) } else { Step::Edge };
         }
         match (k.elem.index(), &self.strip) {
             (Some(i), Some((_, members))) if i >= STRIP_BASE => {
@@ -191,6 +232,11 @@ where
             let rect = self.back_rect(cx)?;
             return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: None });
         }
+        if self.is_settings(key) {
+            self.back_rect(cx)?;
+            let rect = self.settings?;
+            return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: None });
+        }
         match (key.index(), &self.strip) {
             (Some(i), Some((_, members))) if i >= STRIP_BASE => {
                 let index = members.iter().position(|m| m.elem == *key)?;
@@ -206,7 +252,7 @@ where
         }
     }
     fn reconcile(&self, want: FocusKey<H::Elem>, cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        if self.is_back(&want.elem) {
+        if self.is_back(&want.elem) || self.is_settings(&want.elem) {
             // keep it while it is a stop; once the page's own content vanishes the crumb leaves
             // the model and the page's own repair takes the cursor back
             return if self.back_rect(cx).is_some() { want } else { self.page.reconcile(want, cx) };
@@ -845,13 +891,19 @@ where
         let inst = e.inst.as_ref()?;
         let page: &dyn Screen<H> = &*inst.screen;
         let is_top_page = nav.top_page().map(|t| t.id) == Some(entry);
-        let strip = (is_top_page && page.strip_reachable() && !nav.tabs.strip.is_empty())
+        // **The strip belongs to the entry that OWNS INPUT, which is not always the top page.** An
+        // opaque surface (Settings) is not a page, so `is_top_page` was false while it held the
+        // remote: its bar was drawn, its stops published, and its group left out of the focus
+        // model — the arrows could not reach a control that was plainly on screen (owner, 2026-12-06).
+        let owns_input = nav.input_owner() == Some(InputOwner::Entry(entry));
+        let strip = ((is_top_page || owns_input) && page.strip_reachable() && !nav.tabs.strip.is_empty())
             .then(|| (nav.tabs.strip_group(), nav.tabs.strip.as_slice()));
         let back = page.back_control(cx).or_else(|| {
             (page.back_chrome() == super::screen::BackChrome::Shared && nav.is_surface(entry))
                 .then(crate::ui::widgets::back_control_frame)
         });
-        Some(PageWithStrip { page, strip, strip_fallback: nav.tabs.strip_fallback, back, entry })
+        Some(PageWithStrip { page, strip, strip_fallback: nav.tabs.strip_fallback, back,
+            settings: page.settings_control(), entry })
     }
 
     /// **Is this frame's picture a hardware VIDEO PLANE?** (spec §9, §16 risk 10.)
@@ -927,6 +979,7 @@ where
 
         // 2. ingest: external events, delivered to the input owner, AHEAD of everything queued
         //    (external_events_are_drained_before_effect_results).
+        self.repair_owner_focus(rig, tick);
         let mut head: Vec<Stamped<H>> = Vec::new();
         for mut ev in inputs {
             // the Input machine's own half first (§3.4): keyboard ownership, the press edges,
@@ -1523,6 +1576,9 @@ where
             // the chrome is drawn after that page, in the same iteration. A page that does not
             // draw this pass (a held transition image) leaves the default, which is the head.
             let mut chrome_navigation = navigation;
+            // The bar's brand stands down while a surface owns the top-left corner (see
+            // `NavPresentation::surface_open`).
+            chrome_navigation.surface_open = !nav.modals.surfaces.is_empty();
             for (index, e) in nav.tabs.stack.entries[from..].iter_mut().enumerate() {
                 let page_z = Z::page(index);
                 if page_z >= ceiling { break; }
@@ -1582,7 +1638,11 @@ where
                     }
                     set.pages += 1;
                     set.bytes += inst.screen.render_report().bytes;
-                    if Z::CHROME < ceiling && top_entry == Some(e.id) && e.arg.chrome() == super::machine::Chrome::TabBar
+                    // **Any chrome the argument asks for**, not only the bar: the reference's Detail
+                    // has no bar and keeps the clock, and that clock is drawn by the same app-side
+                    // pass (`Bridge::draw_chrome` decides WHAT a given chrome is).
+                    if Z::CHROME < ceiling && top_entry == Some(e.id)
+                        && e.arg.chrome() != super::machine::Chrome::None
                         && inst.screen.focus_source() == FocusSource::Engine {
                         let mut chrome_parts = parts.clone();
                         chrome_parts.owner = InputOwner::Entry(e.id);
@@ -1590,30 +1650,6 @@ where
                         drop(page_cx);
                         let _chrome_layer = backdrop::layer(Z::CHROME, true);
                         backdrop::draw_span("chrome", || rig.draw_chrome(&e.arg, &chrome_parts, chrome_navigation, glass.as_deref_mut()));
-                    }
-                }
-            }
-            // The strip is the container's control, not a page-local pointer ladder. Publish
-            // its stops above the page and below surfaces, from the same keyed geometry the
-            // engine queries. A folded page disables hover seating, but its visible controls
-            // retain direct clicks (the legacy Home bar allowed clicks from the grid too).
-            //
-            // Keyed to the strip OWNER (the input owner), not the top page: a bar-wearing SURFACE
-            // (Settings) owns the strip while it is open, so its stops must resolve inside that
-            // surface's entry or the pills would be dead behind the opaque panel.
-            if let Some(owner_id) = strip_owner {
-                if let Some(entry) = nav.entry(owner_id) {
-                    let wearing = entry.arg.chrome() == super::machine::Chrome::TabBar;
-                    let engine = entry.inst.as_ref().is_some_and(|i| i.screen.hit_source() == HitSource::Engine);
-                    if wearing && engine {
-                        let hover = if entry.inst.as_ref().is_some_and(|i| i.screen.strip_reachable()) {
-                            super::screen::Hover::Focus
-                        } else { super::screen::Hover::Ignore };
-                        stops.extend(nav.tabs.strip.iter().map(|member| Stop {
-                            key: FocusKey { entry: owner_id, elem: member.elem },
-                            rect: member.drawn, rest_rect: member.target, clip: member.clip,
-                            hover, activate: Activate::Direct,
-                        }));
                     }
                 }
             }
@@ -1632,6 +1668,39 @@ where
                 backdrop::draw_span("scrims", || nav.modals.draw_scrims(navigation.page_alpha, read));
             }
         }
+        // The strip is the container's control, not a page-local pointer ladder. Publish
+        // its stops above the page and below surfaces, from the same keyed geometry the
+        // engine queries. A folded page disables hover seating, but its visible controls
+        // retain direct clicks (the legacy Home bar allowed clicks from the grid too).
+        //
+        // Keyed to the strip OWNER (the input owner), not the top page: a bar-wearing SURFACE
+        // (Settings) owns the strip while it is open, so its stops must resolve inside that
+        // surface's entry or the pills would be dead behind the opaque panel.
+        //
+        // **OUTSIDE the page pass on purpose.** It used to sit inside `if pages && …`, and a
+        // chrome/surface-only draw (`pages == false`) then filled the hit map WITHOUT the bar's
+        // pills and swapped it in — so with Settings open the pills were drawn, published and
+        // unclickable at once (owner's report, 2026-12-06). The map's contents must not depend on
+        // which layers a given pass repainted.
+        if let Some(owner_id) = strip_owner {
+            if let Some(entry) = nav.entry(owner_id) {
+                let wearing = entry.inst.as_ref()
+                    .and_then(|i| i.screen.chrome_override())
+                    .unwrap_or_else(|| entry.arg.chrome()) == super::machine::Chrome::TabBar;
+                let engine = entry.inst.as_ref().is_some_and(|i| i.screen.hit_source() == HitSource::Engine);
+                if wearing && engine {
+                    let hover = if entry.inst.as_ref().is_some_and(|i| i.screen.strip_reachable()) {
+                        super::screen::Hover::Focus
+                    } else { super::screen::Hover::Ignore };
+                    stops.extend(nav.tabs.strip.iter().map(|member| Stop {
+                        key: FocusKey { entry: owner_id, elem: member.elem },
+                        rect: member.drawn, rest_rect: member.target, clip: member.clip,
+                        hover, activate: Activate::Direct,
+                    }));
+                }
+            }
+        }
+
         if warm.is_some() {
             crate::text::drain_prewarm(
                 super::containers::transition::TEXT_PREWARM_BUDGET_US,
@@ -1669,11 +1738,12 @@ where
                 f.page_alpha = s.motion.appear;
                 f.underlay = Some(field);
                 backdrop::draw_span("surf", || inst.screen.draw(&mut f));
-                // **The second comp has no Back control in the bar.** Its chrome is the avatar and
-                // the nav, unchanged whether or not a surface is open — a surface dismisses with the
-                // remote's BACK, which every one of them answers through the machine, never through
-                // a 46px disc drawn over the profile chip. The shared one is therefore not painted
-                // and not registered as a stop; nothing here is the only way out.
+                // **A SURFACE over a bar-wearing page draws no Back control.** #496 asks for the
+                // disc at the top left of every surface WITHOUT a menu bar, and a popover is not
+                // one: the bar it opened over is still on screen, the page's own wordmark lives in
+                // that top-left corner, and a disc painted here lands on it (#447). A surface
+                // dismisses with the remote's BACK, which every one of them answers through the
+                // machine; the pages that wear no bar draw the shared disc themselves.
                 let _ = inst.screen.back_chrome();
                 report.drawn.push(inst.id);
                 stops.extend(f.into_stops());
@@ -1696,16 +1766,25 @@ where
             let top_chrome = modals.surfaces.iter().rev()
                 .find(|s| matches!(s.phase, super::containers::modal::Phase::Opening
                     | super::containers::modal::Phase::Open))
-                .filter(|s| s.entry.arg.chrome() == super::machine::Chrome::TabBar
-                    && s.entry.inst.as_ref().is_some_and(|i| i.screen.focus_source() == FocusSource::Engine));
+                .filter(|s| {
+                    let chrome = s.entry.inst.as_ref()
+                        .and_then(|i| i.screen.chrome_override())
+                        .unwrap_or_else(|| s.entry.arg.chrome());
+                    matches!(chrome, super::machine::Chrome::TabBar | super::machine::Chrome::Clock)
+                        && s.entry.inst.as_ref().is_some_and(|i| i.screen.focus_source() == FocusSource::Engine)
+                });
             if let Some(s) = top_chrome {
                 let z = Z::surface(modals.surfaces.len());
                 let _chrome_layer = backdrop::layer(z, true);
                 let mut chrome_parts = parts.clone();
                 chrome_parts.owner = InputOwner::Entry(s.entry.id);
                 chrome_parts.focus = input.engine.read(chrome_parts.owner);
+                // The bar is drawn ABOVE a surface here, and a surface owns the top-left corner
+                // for its Back disc — so the brand stands down (see `NavPresentation::surface_open`).
+                let mut surface_navigation = navigation;
+                surface_navigation.surface_open = true;
                 backdrop::draw_span("chrome.surface", || rig.draw_chrome(
-                    &s.entry.arg, &chrome_parts, navigation, glass.as_deref_mut()));
+                    &s.entry.arg, &chrome_parts, surface_navigation, glass.as_deref_mut()));
             }
         }
         // the hit map swaps only on a presented frame (§7.6); a legacy page registers nothing
@@ -2270,12 +2349,65 @@ where
         let Split { views, measure, .. } = rig.split();
         let cx = parts.cx::<H>(views, measure);
         let Some(view) = Self::owner_view(&self.nav, key.entry, &cx) else { return false; };
-        view.place(&key.elem, &cx, At::SpringTarget).is_some()
-            && (!check_group || view.group_of(&key.elem, &cx) == group)
+        let placed = view.place(&key.elem, &cx, At::SpringTarget).is_some();
+        let got = view.group_of(&key.elem, &cx);
+        let ok = placed && (!check_group || got == group);
+        if !ok {
+            // An undescribed refusal is undebuggable — this line is the difference between
+            // "impossible focus resolution" and knowing WHICH contract broke: the owner, whether
+            // the page could place the key at all, and the group it answered (versus the one the
+            // engine claims). It only prints on a bug path.
+            crate::log(&format!(
+                "resolution refused: placed={placed} group_of={got:?} engine={group:?} \
+                 check_group={check_group}"));
+        }
+        ok
     }
 
     /// Resolve on a scratch scope during replay. An experimental algorithm cannot pollute
     /// remembered groups before the recorded answer is installed and its effects are emitted.
+    /// **A focus key the page cannot place is not a focus, and the owner repairs it before the
+    /// frame's inputs are resolved.**
+    ///
+    /// A PUSH can carry the shared bar's key onto a page that has no bar — the person page, a
+    /// collection — because the new entry is seated from the engine's current key when the page's
+    /// own groups have not landed yet. Every press after that resolves against a key the page
+    /// cannot answer: the recording tap refuses it outright (`impossible focus resolution`), and
+    /// live the remote would look dead on that screen. The repair is the page's own
+    /// [`Focusable::reconcile`] — the same door the landing step uses — asked only when the key is
+    /// genuinely unplaceable, so a legitimate seat is never moved.
+    fn repair_owner_focus(&mut self, rig: &mut dyn Rig<H>, tick: Tick) {
+        let Some(owner) = self.nav.input_owner() else { return };
+        let InputOwner::Entry(entry) = owner else { return };
+        let Some(cur) = self.input.engine.current(owner) else { return };
+        let Split { views, measure, .. } = rig.split();
+        let cx = self.parts(tick).cx::<H>(views, measure);
+        let Some(view) = Self::owner_view(&self.nav, entry, &cx) else { return };
+        // **Only the shared bar's own keys.** A page's spot key that is not placeable YET is
+        // mid-landing — the detail page restoring a saved position before its rows arrive — and it
+        // is the thing being remembered, so repairing it would lose the spot. A BAR key, on the
+        // other hand, belongs to a page that is not on screen: the page that has it can neither
+        // place it nor name its group.
+        if !view.is_chrome_key(&cur.elem)
+            || view.place(&cur.elem, &cx, At::SpringTarget).is_some()
+        {
+            return;
+        }
+        let want = view.reconcile(cur, &cx);
+        let group = view.group_of(&want.elem, &cx);
+        let _ = self.input.engine.set(owner, want, group, super::screen::By::Reconcile);
+        if let Some(inst) = self.nav.instance_of(entry) {
+            self.queue.push_back(Stamped {
+                from: MachineId::Input,
+                fx: Fx::Deliver(
+                    MachineId::Instance(inst),
+                    Delivery::Screen(ScreenEvent::FocusMoved { from: Some(cur), to: want,
+                        by: super::screen::By::Reconcile }),
+                ),
+            });
+        }
+    }
+
     fn focus_resolution(&mut self, rig: &mut dyn Rig<H>, parts: &CxParts<H::Elem>, entry: EntryId,
         phase: u8, tap: &mut dyn Tap<H>,
         resolve: impl FnOnce(&mut super::focus::FocusEngine<H::Elem>, &PageWithStrip<'_, H>, &Cx<'_, H>) -> Outcome<H::Elem>,
@@ -2815,6 +2947,8 @@ mod edge_back_tests {
     /// Above and to the left of [`EXTENT`], like a route's crumb.
     const BACK_RECT: Rect = Rect::new(96.0, 142.0, 200.0, 30.0);
 
+    const SETTINGS_RECT: Rect = Rect::new(1700.0, 142.0, 64.0, 64.0);
+
     #[derive(Default)]
     struct EdgeBackState {
         read_memory: Option<u32>,
@@ -2959,6 +3093,9 @@ mod edge_back_tests {
         }
         fn back_control(&self, _cx: &Cx<'_, FixtureHost>) -> Option<Rect> {
             self.back
+        }
+        fn settings_control(&self) -> Option<Rect> {
+            self.back.map(|_| SETTINGS_RECT)
         }
         fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, FixtureHost>) {}
         fn draw(&mut self, _f: &mut DrawFrame<'_, '_, FixtureHost>) {}
@@ -3367,6 +3504,36 @@ mod edge_back_tests {
         assert_eq!(d.nav.tabs.stack.depth(), 2, "…and it is the page's, not the container's");
     }
 
+    /// **The page's own Settings disc keeps the focus the pointer parks on it.** It was drawn and
+    /// clickable but in no group, so the engine moved the focus back within the frame and the disc
+    /// never lit. RIGHT from Back reaches it, LEFT returns, DOWN walks into the content.
+    #[test]
+    fn the_pages_own_settings_disc_is_a_stop() {
+        let _guard = crate::testlock::serial();
+        let (mut d, mut rig) = booted();
+        d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(BACK_PAGE)));
+        d.frame(&mut rig, tick(16), vec![], vec![], &mut NoTap);
+        let top = d.nav.top_page().unwrap().id;
+        seat(&mut d, top);
+        for (i, (k, want)) in [
+            (Key::Up, super::super::table_screen::CRUMB_ELEM),
+            (Key::Right, SETTINGS_KEY),
+            (Key::Left, super::super::table_screen::CRUMB_ELEM),
+            (Key::Right, SETTINGS_KEY),
+            (Key::Down, 0),
+        ].into_iter().enumerate() {
+            let t = tick(32 + 16 * i as u32);
+            d.frame(&mut rig, t, vec![key(k, t)], vec![], &mut NoTap);
+            assert_eq!(elem_of(&d, top), Some(want), "step {i}");
+        }
+        let Split { views, measure, .. } = rig.split();
+        let cx = Cx { views, tick: tick(200), measure, press: PressRead::default(),
+            focus: FocusRead::default(), owner: InputOwner::Entry(top) };
+        let view = Dispatcher::<FixtureHost>::owner_view(&d.nav, top, &cx).unwrap();
+        let parked = FocusKey { entry: top, elem: SETTINGS_KEY };
+        assert_eq!(view.reconcile(parked, &cx), parked, "the pointer's focus survives the repair");
+    }
+
     /// A page that shows no Back control gains no stop: the chrome group is the page's ANSWER, not
     /// a rectangle the wrapper invents. This is the half that keeps the profile chip's spot on a
     /// root tab page from becoming a way out.
@@ -3398,7 +3565,7 @@ mod edge_back_tests {
     /// engine's last-resort fallback takes the first non-empty group when a page names one it does
     /// not have - so a crumb that joined the model here would take a seat the page's own landing
     /// was going to claim and report a `By::Restore` move nobody asked for. The
-    /// 12-filmography-detail-return anchor caught it on Detail's mount; this pins it.
+    /// 12-person-detail-return anchor caught it on Detail's mount; this pins it.
     #[test]
     fn a_page_with_nothing_of_its_own_contributes_no_crumb_group() {
         let _guard = crate::testlock::serial();
@@ -3487,5 +3654,88 @@ mod prewarm_pass_tests {
         assert_eq!(prewarm_text_target(false, true, false), Some(PrewarmTarget::HeldTop));
         // OUT shows the OUTGOING page's image: its text is resident; the destination is not.
         assert_eq!(prewarm_text_target(true, true, false), Some(PrewarmTarget::Pending));
+    }
+}
+
+#[cfg(test)]
+mod owner_focus_repair_tests {
+    use super::*;
+    use crate::ui::containers::tabs::StripMember;
+    use crate::ui::fixture::{key, tick, FixtureArg, FixtureHost, FixtureRig};
+    use crate::ui::machine::{Key, MachineId};
+
+    /// **A bar key carried onto a page that has no bar is repaired before the frame's press.**
+    ///
+    /// A PUSH seats the new entry from the engine's current key when the page's own groups have
+    /// not landed yet, so the shared bar's key can survive onto a page that never wears it (the
+    /// person page, a collection). The recording tap refused the next resolution outright
+    /// ("impossible focus resolution", found re-recording fixture 12 on 2026-12-07) and live the
+    /// remote would look dead there. The owner's own `reconcile` is the repair.
+    #[test]
+    fn a_strip_key_carried_onto_a_page_without_the_bar_is_repaired() {
+        let _g = crate::testlock::serial();
+        let mut d: Dispatcher<FixtureHost> = Dispatcher::new();
+        let mut rig = FixtureRig::new();
+        d.request(MachineId::Nav, NavOp::Root(FixtureArg::Home));
+        let _ = d.frame(&mut rig, tick(0), vec![], vec![], &mut NoTap);
+
+        // The bar publishes one pill and the remote is standing on it.
+        let elem = STRIP_BASE + 2;
+        let rect = Rect::new(300.0, 16.0, 120.0, 49.0);
+        d.nav.tabs.strip.clear();
+        d.nav.tabs.strip.push(StripMember { elem, drawn: rect, target: rect, clip: Rect::FULL });
+        let home = d.nav.top_page().unwrap().id;
+        d.input.engine.set(InputOwner::Entry(home),
+            FocusKey { entry: home, elem }, None, crate::ui::screen::By::Dir);
+
+        // A page WITHOUT the bar is pushed over it.
+        d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(7)));
+        let _ = d.frame(&mut rig, tick(1), vec![], vec![], &mut NoTap);
+        let page = d.nav.top_page().unwrap().id;
+        assert_ne!(page, home, "the page without a bar is on top");
+
+        // The next press resolves against a seat the page can answer: the carried bar key is
+        // gone, and nothing refused it on the way.
+        let down = key(Key::Down, tick(2));
+        let before = d.focus();
+        let _ = d.frame(&mut rig, tick(2), vec![down], vec![], &mut NoTap);
+        let after = d.focus().expect("the page holds a focus");
+        assert_eq!(after.entry, page, "focus belongs to the page that is up");
+        assert_ne!(after.elem, elem, "the bar's key did not survive onto this page");
+        assert!(before.is_none_or(|b| b.elem != elem || after.elem != elem));
+    }
+}
+
+#[cfg(test)]
+mod strip_stops_in_every_pass_tests {
+    use super::*;
+    use crate::ui::fixture::{tick, FixtureArg, FixtureHost, FixtureRig};
+    use crate::ui::machine::MachineId;
+
+    /// **The bar's pills survive a pass that repaints no page.** A chrome/surface-only draw
+    /// (`pages == false`) still ends with `hit.fill` + `hit.swap`, so anything it does not publish
+    /// leaves the map: the strip's stops used to live INSIDE the page pass, and a partial pass then
+    /// made the pills unclickable while they were on screen — reproduced with Settings open on the
+    /// simulator, 2026-12-06 ("the top menu inside Settings does not navigate").
+    #[test]
+    fn a_pass_that_repaints_no_page_still_publishes_the_bars_pills() {
+        use crate::ui::containers::tabs::StripMember;
+        let _g = crate::testlock::serial();
+        let mut d: Dispatcher<FixtureHost> = Dispatcher::new();
+        let mut rig = FixtureRig::new();
+        d.request(MachineId::Nav, NavOp::Root(FixtureArg::Home));
+        let _ = d.frame(&mut rig, tick(0), vec![], vec![], &mut NoTap);
+
+        let elem = crate::ui::dispatch::STRIP_BASE + 2;
+        let rect = Rect::new(300.0, 16.0, 120.0, 49.0);
+        d.nav.tabs.strip.clear();
+        d.nav.tabs.strip.push(StripMember { elem, drawn: rect, target: rect, clip: Rect::FULL });
+
+        let mut glass = crate::ui::frame::glass::GlassPlan::new();
+        let _ = d.draw_with_glass_below(&mut rig, &mut glass, false, super::super::frame::backdrop::Z::ALL);
+        assert!(
+            d.last_stops().iter().any(|s| s.key.elem == elem),
+            "a pass that repaints no page must still publish the bar's pills"
+        );
     }
 }

@@ -11,7 +11,6 @@ fn content(arg: &crate::screens::registry::ContentArg) -> Value {
     match arg {
         ContentArg::Detail { sid, rk } => json!({"detail":[sid.raw(),rk]}),
         ContentArg::Person { sid, key, guid, name, thumb } => json!({"person":[sid.raw(),key,guid,name,thumb]}),
-        ContentArg::Filmography { sid, key } => json!({"filmography":[sid.raw(),key]}),
         ContentArg::Collection(id) => json!({"collection":[id.sid.raw(),id.rk,id.sec,id.tag,id.name]}),
     }
 }
@@ -82,9 +81,6 @@ fn page_memory(memory: &crate::screens::registry::PageMemory) -> Result<Value, &
             "header_marked":m.header_marked,"card_keys":card_keys(&m.cards)}}),
         PageMemory::Collection(m) => json!({"collection":{"next_elem":m.cards.next,
             "header_marked":m.header_marked,"card_keys":card_keys(&m.cards)}}),
-        PageMemory::Filmography(m) => json!({"filmography":{"next_elem":m.next_elem,
-            "department":m.department,"preview":m.preview,"keys":m.keys.iter()
-                .map(|k| json!([k.department,k.catalog_id,k.elem])).collect::<Vec<_>>()}}),
         PageMemory::Home(memory) => json!({"home":{
             "groups":memory.groups.iter().map(|key|
                 json!([home_hub(&key.identity),key.group])).collect::<Vec<_>>(),
@@ -180,7 +176,7 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
         ContentReq::PreviewSeek(position) => json!({"preview_seek":position}),
         ContentReq::ItemMenu => json!("itemmenu"),
         ContentReq::Panel(panel) => json!({"panel":match panel {
-            ContentPanel::AltSources { anchor } => json!({"alt_sources":anchor}),
+            ContentPanel::AltSources { anchor, versions } => json!({"alt_sources":anchor,"versions":versions}),
             ContentPanel::Tracks { page } => json!({"tracks":page}),
             ContentPanel::About => json!("about"),
             ContentPanel::Bio => json!("bio"),
@@ -212,6 +208,7 @@ pub(crate) fn app(effect: &AppFx) -> Result<Value, &'static str> {
         AppFx::Library(_) => return Err("unsupported Library application effect"),
         AppFx::Search(_) => return Err("unsupported Search application effect"),
         AppFx::Player(_) => return Err("unsupported Player application effect"),
+        AppFx::Playlists(_) => return Err("unsupported Playlists application effect"),
     })
 }
 
@@ -280,7 +277,7 @@ fn store(command: &crate::stores::StoreCmd) -> Result<Value, &'static str> {
                 CollectionCmd::Open { target } => json!({"open":[target.id.sid.raw(),target.id.rk,target.id.sec,target.id.tag,target.id.name,target.want]}),
                 CollectionCmd::Close => json!("close"),
                 CollectionCmd::Reset => json!("reset"),
-                CollectionCmd::SetWatchedLocal { .. } => return Err("unsupported controlled collection command"),
+                CollectionCmd::EditLocal { .. } => return Err("unsupported controlled collection command"),
             }})
         }
         _ => return Err("unsupported Home store command"),
@@ -408,8 +405,8 @@ mod tests {
             (ContentReq::PreviewSeek(i64::MAX), json!({"preview_seek":i64::MAX})),
             (ContentReq::PreviewSeek(i64::MIN), json!({"preview_seek":i64::MIN})),
             (ContentReq::ItemMenu, json!("itemmenu")),
-            (ContentReq::Panel(ContentPanel::AltSources { anchor: [0, 1, u32::MAX, 0x80000000] }),
-                json!({"panel":{"alt_sources":[0,1,u32::MAX,0x80000000_u32]}})),
+            (ContentReq::Panel(ContentPanel::AltSources { anchor: [0, 1, u32::MAX, 0x80000000], versions: false }),
+                json!({"panel":{"alt_sources":[0,1,u32::MAX,0x80000000_u32],"versions":false}})),
             (ContentReq::Panel(ContentPanel::Tracks { page: -1 }), json!({"panel":{"tracks":-1}})),
             (ContentReq::Panel(ContentPanel::About), json!({"panel":"about"})),
             (ContentReq::Panel(ContentPanel::Bio), json!({"panel":"bio"})),

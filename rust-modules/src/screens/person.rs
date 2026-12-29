@@ -1,11 +1,10 @@
-//! The owned person page for restructure phase 7. Its measured header keeps the Filmography
-//! action below the biography in the text column. Shelves, biography panel and animation share
+//! The owned person page for restructure phase 7: a measured header over the person's films and
+//! shows, which are the whole filmography the server holds. Shelves, biography panel and animation share
 //! the UI system, while navigation and focus are explicit contracts:
 //! the engine is the only cursor, card keys preserve item identity across store reshapes, and page
-//! changes leave through `ContentReq` effects. Filmography is a separate modal `Screen`; this page
-//! presents it and never imports or stores a sibling screen. The Person owner observes the
+//! changes leave through `ContentReq` effects. The Person owner observes the
 //! visible session generation and retires credential-bound metadata on identity changes; its
-//! normal store landing rebuilds this page and the filmography without reopening either.
+//! normal store landing rebuilds this page without reopening it.
 //!
 //! **The biography sheet left in phase 10** (`screens::person_bio`, `ContentPanel::Bio`): it is a
 //! `Style::Alert` surface on the container tree, so its input, its phase and its teardown are the
@@ -23,7 +22,6 @@ use crate::stores::person::PersonCmd;
 use crate::ui::card_row::{self, CardRow, RowStyle};
 use crate::ui::consts::*;
 use crate::ui::label::{Label, VAlign};
-use crate::ui::linked_heading::LinkedHeading;
 use crate::ui::machine::{
     Canon, Cx, Edge, Effects, EntryId, GroupId, Handled, InputEvent, InputKind, Key, Leave,
     LogicalState, Machine, Measure, Tick,
@@ -50,15 +48,13 @@ use super::registry::{
 // -------------------------------------------------------------------------------------------
 
 const HEADER_ELEM: u32 = 0;
+/// The cursor's place while the shelves are still on their way: nothing is drawn for it.
 const ENTRY_ELEM: u32 = 1;
 const FIRST_CARD_ELEM: u32 = 0x1000;
 
 const HEADER_GROUP: GroupId = GroupId(1);
-/// `GroupId(0)` — matches the container's own fresh-mount default target (`stack.rs::fresh`),
-/// which is what lets this screen mount focused on the entry row (module doc, and the legacy
-/// page's own "opens on the Filmography entry, not the header or the first shelf" rule) with no
-/// correction of its own, exactly as `screens::login::LoginScreen` reused the same group id for
-/// its own single control for the same reason.
+/// `GroupId(0)`, the container's own fresh-mount target: the page opens here and hands the cursor to
+/// the first card when a shelf lands, so a landing cannot leave it on the wrong thing.
 const ENTRY_GROUP: GroupId = GroupId(0);
 const SHELF_GROUP: [GroupId; NSHELF] = [GroupId(2), GroupId(3)];
 
@@ -73,16 +69,23 @@ enum Located {
 }
 
 // -------------------------------------------------------------------------------------------
-// geometry constants — the shared person header, biography and compact Filmography action
+// geometry constants — the shared person header, biography
 // -------------------------------------------------------------------------------------------
 
-const PORTRAIT_EXP: f32 = 320.0;
+/// The portrait's HEIGHT. 320 until the header moved below Back (#629): at 264 the first shelf
+/// still fits at rest.
+const PORTRAIT_EXP: f32 = 264.0;
 const PORTRAIT_BARE: f32 = 220.0;
-const PORTRAIT_RES: (std::os::raw::c_int, std::os::raw::c_int) = (300, 300);
-// The owner's reference mock, 2026-09-19: the portrait's top sits on the page's ordinary top
-// margin, not 42px below it — the header is the top of the page's content, not a band offset
-// from it.
-const HEADER_TOP: f32 = crate::ui::consts::MARGIN_Y;
+/// The cast card's own request, so arriving from one finds its picture already decoded.
+const PORTRAIT_RES: (std::os::raw::c_int, std::os::raw::c_int) = (300, 450);
+/// The portrait wears the cast card's 2:3 shape: the photos are 2:3, and the circle it used to be
+/// cut a third of each one away, which read as zoomed in on the face.
+const fn portrait_w(h: f32) -> f32 {
+    h * RowStyle::CAST.w / RowStyle::CAST.h
+}
+// Clear of the Back disc, which stands in the same corner. The mock of 2026-09-19 put the portrait
+// on the page's top margin, before the page drew a Back of its own, and the disc covered it (#629).
+const HEADER_TOP: f32 = crate::ui::consts::MARGIN_Y + crate::ui::widgets::BACK_DISC_D + theme::space::SM;
 const BAND_GAP: f32 = theme::space::XL;
 // The owner's reference mock, 2026-09-19: name→roles measures one rung tighter than the shipped
 // `LG` — the header reads as one tight block rather than a loose stack.
@@ -97,7 +100,7 @@ const LIFE_GAP: f32 = theme::space::MD;
 const BIO_GAP: f32 = theme::space::MD + HL_PAD_Y;
 const SHELF_COUNT_GAP: f32 = theme::space::SM;
 const fn text_w_const(d: f32) -> f32 {
-    SCR_W - MARGIN_X - (MARGIN_X + d + BAND_GAP)
+    SCR_W - MARGIN_X - (MARGIN_X + portrait_w(d) + BAND_GAP)
 }
 const BIO_W: f32 = text_w_const(PORTRAIT_EXP);
 /// **The header shows the WHOLE biography** (the owner's 2026-11-10 pass: "la bio completa sin
@@ -106,23 +109,25 @@ const BIO_W: f32 = text_w_const(PORTRAIT_EXP);
 /// a truncation is furniture. The alert panel behind that mark is retired with it.
 const BIO_LINES: usize = 0;
 const BIO_LEAD: f32 = 40.0;
+/// A biography too long for the first shelf to fit under it is set one size smaller.
+const BIO_SMALL_LEAD: f32 = 34.0;
+/// The tallest header that still leaves room for the whole first shelf at rest.
+fn header_room() -> f32 {
+    SCR_H - BOTTOM_PAD - HEADER_TOP - BAND_GAP_TO_SHELF - shelf_block_h_at(card_row::under_band(1.0))
+}
 const HL_PAD_X: f32 = 26.0;
 const HL_PAD_Y: f32 = 24.0;
 #[allow(dead_code)] // The mark it spaced is retired with the truncation (`BIO_LINES = 0`).
 const BIO_MORE_GAP: f32 = theme::space::LG;
-// The owner's reference mock, 2026-09-19: the Filmography pill sits one rung under the shelf
-// heading below it, not the full `XL` region gap the band and its first shelf shipped with — the
-// pill is part of the header's own block, not a separate section.
 const BAND_GAP_TO_SHELF: f32 = theme::space::MD;
 const SHELF_GAP: f32 = UNDER_LABEL_AIR;
 const SHELF_LABEL_H: f32 = TITLE_DY + CARD_DY;
-const SHELF_STYLE: RowStyle = RowStyle::HOME;
+/// About the cast's own size, so the header, a whole shelf and its titles fit one screen, and so do both
+/// shelves once the header has scrolled away.
+const SHELF_STYLE: RowStyle = RowStyle { w: 188.0, h: 282.0, ..RowStyle::HOME };
 const TOP_MARGIN: f32 = HEADER_TOP;
 const BOTTOM_PAD: f32 = crate::ui::consts::MARGIN_Y;
 
-// The owner's reference mock, 2026-09-19: the bio-to-pill gap drops two rungs from `LG` to `SM` —
-// the pill reads as the header block's own closing line, not a new section starting under it.
-const ENTRY_GAP: f32 = theme::space::SM;
 
 
 // -------------------------------------------------------------------------------------------
@@ -146,44 +151,14 @@ fn nshelves(p: &Person) -> usize {
     present(p).1
 }
 
-/// Is there a real, resolved Filmography entry to enter? (`p.credited` gates it — see
-/// [`entry_reachable`] for the PENDING half this alone cannot answer.) Pure over the two facts
-/// that decide it, so [`has_entry_of`] is testable with no `Person` in scope — `Person`'s own
-/// `credits`/`srcs`/`roster_gen` fields are private to `crate::person`, so a host test outside
-/// that module cannot build one by hand; the two existing `#[cfg(test)]` seams it exposes
-/// (`install_for_test`/`install_credits_for_test`) both force `credited = true`, so the PENDING
-/// half of this predicate can only be exercised through its pure form today.
-fn has_entry_of(credited: bool, filmography_total: usize) -> bool {
-    credited && filmography_total > 0
-}
-
-fn has_entry(p: &Person) -> bool {
-    has_entry_of(p.credited, crate::person::filmography_total(p))
-}
-
-/// **Should the entry row be OFFERED at all right now** — present or merely still pending an
-/// answer? This is `groups()`'s own question, not `has_entry`'s: the legacy `Scene::on_entry` HELD
-/// focus on the entry row through the whole credits load (mounting there — module doc — "the one
-/// landing spot data arriving underneath cannot move") and only gave it up once the answer was
-/// genuinely in. Under the engine this is expressed as "does the entry GROUP exist yet", which the
-/// reconcile step (mirroring legacy's `clamp_focus`) evicts focus from the moment this turns false
-/// while `has_entry` is also false.
-///
-/// Mirrors legacy's release condition exactly, inverted: `clamp_focus` released `on_entry` when
-/// `(p.credited || p.guid.is_empty()) && !has_entry(p)`, i.e. it stayed held while
-/// `!(p.credited || p.guid.is_empty()) || has_entry(p)`.
-fn entry_reachable_of(credited: bool, guid_empty: bool, has_entry: bool) -> bool {
-    has_entry || !(credited || guid_empty)
-}
-
-fn entry_reachable(p: &Person) -> bool {
-    entry_reachable_of(p.credited, p.guid.is_empty(), has_entry(p))
+/// Still waiting for the first shelf?
+fn awaiting_shelves(p: &Person) -> bool {
+    nshelves(p) == 0 && !p.landed
 }
 
 // -------------------------------------------------------------------------------------------
 // Header measurement uses explicit meta/life presence flags, so the pure layout remains
-// testable without a PersonScreen or server data. The measured entry frame belongs to this
-// same flow and is reused for painting, focus and hit geometry.
+// testable without a PersonScreen or server data.
 // -------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
@@ -196,18 +171,16 @@ struct HeaderFlow {
     meta_y: Option<f32>,
     life_y: Option<f32>,
     bio_y: Option<f32>,
-    entry_y: Option<f32>,
+    /// The biography is set at the smaller size (`BIO_SMALL_LEAD`).
+    bio_small: bool,
 }
 
-/// Pure over the facts it needs, so it is testable with no `Person`/`PersonScreen` in scope — see
-/// [`has_entry_of`]'s doc for why that matters here specifically (the PENDING header state, which
-/// this decides the placeholder geometry for, has no live `Person` seam to exercise it through).
+/// Pure over the facts it needs, so it is testable with no `Person`/`PersonScreen` in scope.
 fn header_flow(
     pending: bool,
     bio: &str,
     has_roles: bool,
     has_life: bool,
-    has_entry: bool,
     measure: &dyn Measure,
 ) -> HeaderFlow {
     let mut f = HeaderFlow::default();
@@ -235,15 +208,11 @@ fn header_flow(
         y += if pending && bio.is_empty() {
             BIO_LEAD * BIO_LINES as f32
         } else {
-            let view = bio_view(bio, 1.0, measure);
+            f.bio_small = y + bio_view(bio, false, measure).measure_h(BIO_W) > header_room();
+            let view = bio_view(bio, f.bio_small, measure);
             f.bio_truncated = view.truncates(BIO_W);
             view.measure_h(BIO_W)
         };
-    }
-    if has_entry {
-        y += ENTRY_GAP;
-        f.entry_y = Some(y);
-        y += LinkedHeading::HEIGHT;
     }
     let bare = !pending && f.meta_y.is_none() && f.life_y.is_none() && f.bio_y.is_none();
     f.exp_d = if bare { PORTRAIT_BARE } else { PORTRAIT_EXP };
@@ -252,7 +221,7 @@ fn header_flow(
         f.portrait_y = (f.exp_h - f.exp_d) * 0.5;
         let ty = (f.exp_h - y) * 0.5;
         f.name_y = ty;
-        for v in [&mut f.meta_y, &mut f.life_y, &mut f.bio_y, &mut f.entry_y]
+        for v in [&mut f.meta_y, &mut f.life_y, &mut f.bio_y]
             .into_iter()
             .flatten()
         {
@@ -262,14 +231,14 @@ fn header_flow(
     f
 }
 
-fn bio_view<'a>(bio: &'a str, a: f32, measure: &'a dyn Measure) -> TextView<'a> {
+fn bio_view<'a>(bio: &'a str, small: bool, measure: &'a dyn Measure) -> TextView<'a> {
     TextView::new(
         bio,
-        theme::size::BODY,
-        theme::with_a(theme::TEXT_READING, a),
+        if small { theme::size::LABEL } else { theme::size::BODY },
+        theme::TEXT_READING,
     )
     .with_measure(measure)
-    .leading(BIO_LEAD)
+    .leading(if small { BIO_SMALL_LEAD } else { BIO_LEAD })
     .max_lines(BIO_LINES)
 }
 
@@ -278,7 +247,7 @@ fn text_w(d: f32) -> f32 {
 }
 
 fn col_x(d: f32) -> f32 {
-    MARGIN_X + d + BAND_GAP
+    MARGIN_X + portrait_w(d) + BAND_GAP
 }
 
 fn cstr_elide(s: &str, w: f32, sz: std::os::raw::c_int, bold: std::os::raw::c_int, measure: &dyn Measure) -> CString {
@@ -290,7 +259,7 @@ fn cstr_elide(s: &str, w: f32, sz: std::os::raw::c_int, bold: std::os::raw::c_in
 }
 
 fn shelf_block_h_at(band: f32) -> f32 {
-    SHELF_LABEL_H + CARD_H + band
+    SHELF_LABEL_H + SHELF_STYLE.h + band
 }
 
 fn reveal_block(cur: f32, top: f32, h: f32, content: f32) -> f32 {
@@ -378,6 +347,10 @@ fn scroll_target(col: &ScrollColumn, live: &Flow<'_>, settled: &Flow<'_>) -> f32
     let Some(fi) = live.focus_child else {
         return 0.0;
     };
+    // The first shelf rests under the header whenever both fit, so going back up brings it back.
+    if fi == 1 && !live.screen.header_reachable(live.person) {
+        return 0.0;
+    }
     reveal_block(
         col.scroll.pos,
         col.child_top(settled, fi),
@@ -414,7 +387,7 @@ impl<H: ContentLike> Focusable<H> for OffsetShelf<'_> {
             kind: GroupKind::Row { wrap: false },
             seat: Seat::Remembered,
             reachable: AxisMask::BOTH,
-            edge: [EdgeRule::Geometric; 4],
+            edge: [EdgeRule::Geometric, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop],
             extent: self.extent,
             len: self.keys.len(),
             elem: ElemKind::Card,
@@ -560,7 +533,6 @@ pub(crate) struct PersonScreen {
     /// this is never joined into one string the way `name_c`/the shelf-count runs are.
     life_parts: Vec<String>,
     shelf_count_c: [CString; NSHELF],
-    entry_count_c: CString,
     header: HeaderFlow,
     header_dirty: bool,
     links_c: Vec<Link>,
@@ -616,7 +588,7 @@ fn person_age(born: &str, died: &str) -> Option<i64> {
 impl PersonScreen {
     pub(crate) const SHAPE: &'static str = "PersonScreen{entry:EntryId,sid:ServerId,key:String,guid:String,name:String,thumb:String,header_marked:bool,return_pending:bool,next_card_elem:u32,card_keys:[{sid:ServerId,rk:String,elem:u32}]}";
 
-    /// Mount a person from the header a cast row (or, later, the Filmography route) handed in —
+    /// Mount a person from the header a cast row handed in —
     /// mirrors `PersonCmd::Open`'s fields exactly. Issues the store command directly; see the
     /// module doc for why an `Enter` (fresh OR restored) does so again rather than assuming the
     /// single-slot store still holds this instance's data.
@@ -648,7 +620,6 @@ impl PersonScreen {
             name_c: CString::default(),
             life_parts: Vec::new(),
             shelf_count_c: [CString::default(), CString::default()],
-            entry_count_c: CString::default(),
             header: HeaderFlow::default(),
             header_dirty: true,
             links_c: Vec::new(),
@@ -691,16 +662,9 @@ impl PersonScreen {
         self.links_c.clear();
         self.covered_ready_c = false;
         let Some(person) = self.person(cx) else { return };
-        self.covered_ready_c = person.credited && !H::person(cx).loading();
+        self.covered_ready_c = !H::person(cx).loading();
         let (kinds, n) = present(person);
-        if entry_reachable(person) {
-            self.links_c.push(Link { from: HEADER_GROUP, dir: Dir::Down, to: ENTRY_GROUP });
-            self.links_c.push(Link { from: ENTRY_GROUP, dir: Dir::Up, to: HEADER_GROUP });
-            if let Some(&first) = kinds[..n].first() {
-                self.links_c.push(Link { from: ENTRY_GROUP, dir: Dir::Down, to: SHELF_GROUP[first] });
-                self.links_c.push(Link { from: SHELF_GROUP[first], dir: Dir::Up, to: ENTRY_GROUP });
-            }
-        } else if let Some(&first) = kinds[..n].first() {
+        if let Some(&first) = kinds[..n].first().filter(|_| self.header_reachable(person)) {
             self.links_c.push(Link { from: HEADER_GROUP, dir: Dir::Down, to: SHELF_GROUP[first] });
             self.links_c.push(Link { from: SHELF_GROUP[first], dir: Dir::Up, to: HEADER_GROUP });
         }
@@ -819,10 +783,6 @@ impl PersonScreen {
                 n => CString::new(crate::i18n::current().number(n as i64)).unwrap_or_default(),
             };
         }
-        self.entry_count_c = match crate::person::filmography_total(p) {
-            0 => CString::default(),
-            n => CString::new(crate::i18n::current().number(n as i64)).unwrap_or_default(),
-        };
     }
 
     fn remeasure_header(&mut self, p: &Person, measure: &dyn Measure) {
@@ -832,7 +792,6 @@ impl PersonScreen {
             &p.bio,
             !p.roles.is_empty(),
             !self.life_parts.is_empty(),
-            has_entry(p),
             measure,
         );
         self.header_dirty = false;
@@ -877,7 +836,7 @@ impl PersonScreen {
     }
 
     /// The actual drawn/clickable header band. `place` and the hit-map stop both return this exact
-    /// rectangle; the Filmography pill overlaps it but is registered later and therefore wins z.
+    /// rectangle.
     fn header_rect(&self) -> Rect {
         Rect::new(
             MARGIN_X,
@@ -887,30 +846,11 @@ impl PersonScreen {
         )
     }
 
-    /// **Regression (phase-7 port): the pill belongs in the TEXT column.** Before the port
-    /// (`894f20f8^:rust-modules/src/ui/person.rs`'s `draw_entry`) it drew at `col_x`, the same x
-    /// the name and roles start at; the port dropped that and both this rect and the draw call
-    /// below fell back to bare `MARGIN_X` — under the circular portrait. `col_x(self.header.
-    /// exp_d)` is the one expression both read, so the drawn pill and its focus/hit rect cannot
-    /// disagree about where it sits.
-    /// The Filmography entry: the shared linked-heading control, titled from the catalog.
-    fn entry_heading(&self) -> LinkedHeading<'_> {
-        LinkedHeading::entry(crate::i18n::msg::browse_person_filmography(), self.entry_count_c.to_str().unwrap_or(""))
-    }
-
-    fn entry_rect(&self, _p: &Person, measure: &dyn Measure) -> Rect {
-        let x = col_x(self.header.exp_d);
-        let Some(ey) = self.header.entry_y else {
-            return Rect::new(x, HEADER_TOP, 0.0, 1.0);
-        };
-        let entry = self.entry_heading();
-        let measured = entry.measure(measure);
-        entry.face_rect(
-            x,
-            HEADER_TOP + ey - self.scroll.scroll.pos,
-            0.0,
-            &measured,
-        )
+    /// **Is the header a stop?** Only when it has to be: with nothing under it yet, or when it is so
+    /// tall that the first shelf scrolls it away and UP is how the biography comes back. Otherwise
+    /// it is all in view, does nothing, and would swallow a press of UP on the way to Back.
+    fn header_reachable(&self, p: &Person) -> bool {
+        nshelves(p) == 0 || self.header.exp_h > header_room()
     }
 
     /// A shelf's absolute SCREEN-space row-y, given its flow position among the present shelves —
@@ -958,7 +898,7 @@ impl PersonScreen {
             row_y: self.shelf_row_y(p, pos),
             group: SHELF_GROUP[kind],
             entry: self.entry,
-            extent: Rect::new(0.0, self.shelf_row_y(p, pos), SCR_W, CARD_H),
+            extent: Rect::new(0.0, self.shelf_row_y(p, pos), SCR_W, SHELF_STYLE.h),
         })
     }
 
@@ -1057,20 +997,6 @@ impl PersonScreen {
         !self.header_dirty && self.header.bio_truncated
     }
 
-    fn activate_entry<H: ContentLike + PersonLike>(&mut self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
-        let Some(p) = self.person(cx) else {
-            return;
-        };
-        if has_entry(p) {
-            fx.push(crate::ui::machine::Fx::App(AppFx::Content(
-                ContentReq::Present(ContentArg::Filmography {
-                    sid: self.sid,
-                    key: self.key.clone(),
-                }),
-            )));
-        }
-    }
-
     fn commit_card<H: ContentLike + PersonLike>(&mut self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
         if let Some(m) = self.focused_item(cx.focus.current, cx) {
             fx.push(crate::ui::machine::Fx::App(AppFx::Content(
@@ -1143,7 +1069,7 @@ impl PersonScreen {
     fn draw_header(&self, p: Painter, person: &Person, focus_elem: Option<u32>, measure: &dyn crate::ui::machine::Measure) {
         let flow = self.header;
         let d = flow.exp_d;
-        let portrait = Rect::new(MARGIN_X, flow.portrait_y, d, d);
+        let portrait = Rect::new(MARGIN_X, flow.portrait_y, portrait_w(d), d);
         crate::ui::widgets::card(
             p,
             portrait,
@@ -1152,7 +1078,7 @@ impl PersonScreen {
                 key: &person.thumb,
                 res: PORTRAIT_RES,
             },
-            d * 0.5,
+            RowStyle::CAST.radius,
             false,
             1.0,
             0.0,
@@ -1165,7 +1091,7 @@ impl PersonScreen {
             .bio_y
             .filter(|_| marked && !person.bio.is_empty())
             .map(|by| {
-                let bio = bio_view(&person.bio, 1.0, measure);
+                let bio = bio_view(&person.bio, flow.bio_small, measure);
                 let bh = bio.measure_h(BIO_W);
                 let ink =
                     bio.last_line_cap_y(by, bh) - by + measure.cap_h(theme::size::BODY);
@@ -1227,19 +1153,12 @@ impl PersonScreen {
                 }
             }
         } else if let Some(by) = flow.bio_y {
-            let bio = bio_view(&person.bio, 1.0, measure);
+            let bio = bio_view(&person.bio, flow.bio_small, measure);
             let bh = bio.measure_h(BIO_W);
             bio.draw(p, Rect::new(col_x_, by, BIO_W, 0.0));
             if truncated {
                 bio.draw_more(p, col_x_, by, BIO_W, bh, mark.is_some());
             }
-        }
-        if let Some(y) = flow.entry_y {
-            // Same x the name/roles/life column starts at (`col_x_`, above) — never bare
-            // `MARGIN_X`, which is the pre-phase-7 regression `entry_rect`'s doc explains.
-            let entry = self.entry_heading();
-            let measured = entry.measure(measure);
-            entry.draw(p, col_x_, y, f32::from(focus_elem == Some(ENTRY_ELEM)), &measured, measure);
         }
     }
 
@@ -1301,7 +1220,7 @@ impl PersonScreen {
             return;
         }
         let y = self.scroll.child_top(&self.live_flow(person, None), 1) - self.scroll.scroll.pos;
-        let band = Rect::new(0.0, y, SCR_W, CARD_H);
+        let band = Rect::new(0.0, y, SCR_W, SHELF_STYLE.h);
         if !person.landed {
             let phase = crate::ui::widgets::skeleton_phase(self.spin_ms as u32);
             crate::ui::widgets::skeleton_bar(
@@ -1310,11 +1229,11 @@ impl PersonScreen {
                 phase,
             );
             let cy = y + TITLE_DY + CARD_DY;
-            for i in 0..5 {
-                let cx_ = MARGIN_X + i as f32 * (CARD_W + GAP);
+            for i in 0..7 {
+                let cx_ = MARGIN_X + i as f32 * (SHELF_STYLE.w + SHELF_STYLE.gap);
                 crate::ui::widgets::skeleton_sheet(
                     p,
-                    Rect::new(cx_, cy, CARD_W, CARD_H),
+                    Rect::new(cx_, cy, SHELF_STYLE.w, SHELF_STYLE.h),
                     theme::CARD_RING_RAD,
                     phase,
                 );
@@ -1343,8 +1262,8 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
         let Some(p) = self.person(cx) else {
             return;
         };
-        out.push(GroupSpec {
-            id: HEADER_GROUP,
+        let mut bare = |id, extent| out.push(GroupSpec {
+            id,
             kind: GroupKind::Free,
             seat: Seat::First,
             reachable: AxisMask::VERTICAL,
@@ -1354,26 +1273,15 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
                 EdgeRule::Stop,
                 EdgeRule::Stop,
             ],
-            extent: self.header_anchor(),
+            extent,
             len: 1,
             elem: ElemKind::Bare,
         });
-        if entry_reachable(p) {
-            let down = if nshelves(p) > 0 {
-                EdgeRule::Geometric
-            } else {
-                EdgeRule::Stop
-            };
-            out.push(GroupSpec {
-                id: ENTRY_GROUP,
-                kind: GroupKind::Free,
-                seat: Seat::First,
-                reachable: AxisMask::VERTICAL,
-                edge: [EdgeRule::Geometric, down, EdgeRule::Stop, EdgeRule::Stop],
-                extent: self.entry_rect(p, cx.measure),
-                len: 1,
-                elem: ElemKind::Bare,
-            });
+        if self.header_reachable(p) {
+            bare(HEADER_GROUP, self.header_anchor());
+        }
+        if awaiting_shelves(p) {
+            bare(ENTRY_GROUP, self.header_anchor());
         }
         for kind in 0..NSHELF {
             if let Some(shelf) = self.offset_shelf(p, kind) {
@@ -1385,8 +1293,8 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
     fn group_of(&self, key: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
         let p = self.person(cx)?;
         match self.locate(p, *key)? {
-            Located::Header => Some(HEADER_GROUP),
-            Located::Entry => entry_reachable(p).then_some(ENTRY_GROUP),
+            Located::Header => self.header_reachable(p).then_some(HEADER_GROUP),
+            Located::Entry => awaiting_shelves(p).then_some(ENTRY_GROUP),
             Located::Shelf(kind, _) => self
                 .offset_shelf(p, kind)
                 .and_then(|s| Focusable::<H>::group_of(&s, key, cx)),
@@ -1423,18 +1331,10 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
                     index: Some(0),
                 })
             }
-            Located::Entry => {
-                if !entry_reachable(p) {
-                    return None;
-                }
-                let r = self.entry_rect(p, cx.measure);
-                Some(Placed {
-                    rect: r,
-                    rest_rect: r,
-                    clip: Rect::FULL,
-                    index: Some(0),
-                })
-            }
+            Located::Entry => awaiting_shelves(p).then(|| {
+                let r = self.header_anchor();
+                Placed { rect: r, rest_rect: r, clip: Rect::FULL, index: Some(0) }
+            }),
             Located::Shelf(kind, _) => self
                 .offset_shelf(p, kind)
                 .and_then(|s| Focusable::<H>::place(&s, key, cx, at)),
@@ -1466,20 +1366,11 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
             };
         };
         match self.locate(p, want.elem) {
-            Some(Located::Header) => crate::ui::machine::FocusKey {
-                entry: self.entry,
-                elem: HEADER_ELEM,
-            },
-            Some(Located::Entry) => {
-                if entry_reachable(p) {
-                    crate::ui::machine::FocusKey {
-                        entry: self.entry,
-                        elem: ENTRY_ELEM,
-                    }
-                } else {
-                    self.fallback(p)
-                }
-            }
+            Some(Located::Header) if self.header_reachable(p) => header_key,
+            Some(Located::Entry) if awaiting_shelves(p) => want,
+            // The page opens at its top: a header too tall for one screen is read first.
+            Some(Located::Entry) if self.header_reachable(p) => header_key,
+            Some(Located::Header | Located::Entry) => self.fallback(p),
             Some(Located::Shelf(_, _)) => crate::ui::machine::FocusKey {
                 entry: self.entry,
                 elem: want.elem,
@@ -1490,7 +1381,8 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
                 want
             }
             None if self.card_for_elem(want.elem).is_some() => self.fallback(p),
-            None => header_key,
+            None if self.header_reachable(p) => header_key,
+            None => self.fallback(p),
         }
     }
 
@@ -1532,11 +1424,7 @@ impl<H: ContentLike + PersonLike> Focusable<H> for PersonScreen {
 }
 
 impl PersonScreen {
-    /// The entry-row-gone-under-focus fallback: the first PRESENT shelf's own head, else the
-    /// header. Mirrors `clamp_focus`'s observed behaviour exactly (see the module doc's worked
-    /// trace against `a_vanishing_entry_row_hands_its_focus_back`) — legacy's own comment claimed
-    /// "the last shelf", which the code it sat above never actually did; this states what the code
-    /// does, not what the comment said it did.
+    /// The first card there is, else the header.
     fn fallback(&self, p: &Person) -> crate::ui::machine::FocusKey<u32> {
         for kind in 0..NSHELF {
             if !p.shelf(kind).is_empty() {
@@ -1603,10 +1491,14 @@ impl<H: ContentLike + PersonLike> Machine<H> for PersonScreen {
                 fx.push(crate::ui::machine::Fx::App(AppFx::Content(ContentReq::Back)));
                 Handled::Yes
             }
+            ScreenEvent::Activate(e) if *e == crate::screens::registry::CHROME_SETTINGS_ELEM => {
+                fx.push(crate::ui::machine::Fx::App(AppFx::Loop(
+                    crate::screens::registry::LoopReq::AccountSettings)));
+                Handled::Yes
+            }
             ScreenEvent::Activate(e) => {
                 match self.person(cx).and_then(|p| self.locate(p, *e)) {
                     Some(Located::Header) => self.activate_header(cx, fx),
-                    Some(Located::Entry) => self.activate_entry(cx, fx),
                     _ => {}
                 }
                 Handled::Yes
@@ -1685,8 +1577,6 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
         PersonScreen::redraw_focused::<H>(self, f, focus)
     }
     fn name(&self) -> &'static str {
-        // Filmography deliberately returns the same word: the manifest records that opaque modal
-        // as the Person route with a separate `filmography=1` state bit.
         super::registry::word::PERSON
     }
     fn state(&self) -> &dyn LogicalState {
@@ -1699,12 +1589,16 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
         // The disc is drawn on both arms of `draw`, so it is always a stop here.
         Some(crate::ui::widgets::back_control_frame())
     }
+    fn settings_control(&self) -> Option<crate::ui::Rect> {
+        Some(crate::ui::detail_layout::SETTINGS_DISC)
+    }
     fn prepare(&mut self, _b: &mut crate::ui::frame::Budget, _cx: &Cx<'_, H>) {}
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let p = f.painter.alpha(f.page_alpha);
         let cur = f.focus.current.map(|k| k.elem);
         let env = Env::inert();
         let Some(person) = self.person(f.cx) else {
+            self.draw_settings_disc(f, p);
             crate::ui::widgets::draw_back_control(p, crate::ui::widgets::back_control_focused(f));
             crate::ui::widgets::back_control_stop(f, self.entry, crate::screens::registry::HEADER_CRUMB);
             return;
@@ -1714,6 +1608,7 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
         let live = self.live_flow(person, cur);
         col.draw(&live, &env, p, f.measure);
         self.draw_shelf_state(p, &env, person);
+        self.draw_settings_disc(f, p);
         crate::ui::widgets::draw_back_control(p, crate::ui::widgets::back_control_focused(f));
 
         self.record_stops(f, person, cur);
@@ -1745,6 +1640,18 @@ impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
 }
 
 impl PersonScreen {
+    /// **The Settings disc, top-right on every barless page** (owner, 2026-12-16: "botón ajustes
+    /// ... esté donde esté ... siempre a la derecha"). Same frame as Detail's own right-hand disc.
+    fn draw_settings_disc<H: ContentLike + PersonLike>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
+        let focused = f.focus.current.is_some_and(|k| k.entry == self.entry
+            && k.elem == crate::screens::registry::CHROME_SETTINGS_ELEM);
+        crate::ui::widgets::draw_own_disc(p, focused, crate::ui::icons::Icon::Settings,
+            crate::ui::detail_layout::SETTINGS_DISC);
+        crate::ui::widgets::back_control_stop_at(f, self.entry,
+            crate::screens::registry::CHROME_SETTINGS_ELEM,
+            crate::ui::detail_layout::SETTINGS_DISC);
+    }
+
     /// Register this frame's hit-map stops for the header/entry Bare rows — the shelves' own
     /// stops are the engine's ordinary `Card` hit-testing over [`OffsetShelf::place`], which needs
     /// no separate registration; only the two Bare rows (no drawn tile the strip already stops)
@@ -1756,20 +1663,22 @@ impl PersonScreen {
         cur: Option<u32>,
     ) {
         let hp = f.painter;
-        f.stop(
-            hp,
-            Stop {
-                key: crate::ui::machine::FocusKey {
-                    entry: self.entry,
-                    elem: HEADER_ELEM,
+        if self.header_reachable(person) {
+            f.stop(
+                hp,
+                Stop {
+                    key: crate::ui::machine::FocusKey {
+                        entry: self.entry,
+                        elem: HEADER_ELEM,
+                    },
+                    rect: self.header_rect(),
+                    rest_rect: self.header_rect(),
+                    clip: Rect::FULL,
+                    hover: Hover::Focus,
+                    activate: Activate::Direct,
                 },
-                rect: self.header_rect(),
-                rest_rect: self.header_rect(),
-                clip: Rect::FULL,
-                hover: Hover::Focus,
-                activate: Activate::Direct,
-            },
-        );
+            );
+        }
         for kind in 0..NSHELF {
             let Some(shelf) = self.offset_shelf(person, kind) else {
                 continue;
@@ -1791,16 +1700,6 @@ impl PersonScreen {
                         hover: Hover::Focus,
                         activate: Activate::Press,
                     },
-                );
-            }
-        }
-        if entry_reachable(person) {
-            let r = self.entry_rect(person, f.measure);
-            if crate::ui::on_axis(r.y, r.h, SCR_H, 0.0) {
-                self.entry_heading().stop(
-                    f,
-                    r,
-                    crate::ui::machine::FocusKey { entry: self.entry, elem: ENTRY_ELEM },
                 );
             }
         }
@@ -1864,10 +1763,7 @@ mod tests {
     }
 
     /// Mounts through [`PersonScreen::new`] (which issues the real `PersonCmd::Open`) and then
-    /// seeds the shelves the way a landing does — `install_for_test` ALSO settles `credited =
-    /// true`, which is why every test below that wants a genuinely PENDING entry row reasons about
-    /// [`entry_reachable_of`] directly instead (see that function's own doc for why no test seam
-    /// can force `credited` back to `false` on a live `Person` from outside `crate::person`).
+    /// seeds the shelves the way a landing does.
     fn seed(movies: usize, shows: usize) -> (crate::stores::person::PersonStore, PersonScreen) {
         let mut store = crate::stores::person::PersonStore::default();
         store.run(PersonCmd::Open {
@@ -1905,7 +1801,6 @@ mod tests {
         assert!(!path.exists(), "this test needs an isolated runtime root");
         std::fs::write(&path, "A populated biography whose words must pass through the recorded measurement capability. ".repeat(60)).unwrap();
         let (mut store, mut s) = seed(3, 2);
-        store.install_credits_for_test(&[("Actor", 9)]);
         std::fs::remove_file(path).unwrap();
         assert!(!store.view().current().unwrap().bio.is_empty());
         crate::ui::rec::assert_measured_geometry(|measure| {
@@ -1913,12 +1808,13 @@ mod tests {
             let context = cx(measure, store.view());
             let mut groups = Vec::new();
             Focusable::<PersonHost>::groups(&s, &context, &mut groups);
-            assert_eq!(groups.len(), 4);
+            let header = s.header_reachable(store.view().current().unwrap());
+            assert_eq!(groups.len(), 2 + usize::from(header));
             let mut bits = Vec::new();
             for g in groups {
                 bits.extend([g.extent.x, g.extent.y, g.extent.w, g.extent.h].map(f32::to_bits));
             }
-            for key in [HEADER_ELEM, ENTRY_ELEM, focus_of(&s, &store, 0, 0).elem, focus_of(&s, &store, 1, 0).elem] {
+            for key in [HEADER_ELEM, focus_of(&s, &store, 0, 0).elem, focus_of(&s, &store, 1, 0).elem] {
                 for at in [At::Drawn, At::SpringTarget] {
                     let p = Focusable::<PersonHost>::place(&s, &key, &context, at).unwrap();
                     bits.extend([p.rect.x, p.rect.y, p.rect.w, p.rect.h].map(f32::to_bits));
@@ -2078,44 +1974,67 @@ mod tests {
         assert_eq!(closes, 1, "a bare Unmount must close the Person store exactly once");
     }
 
-    /// **The mount-on-entry-pill rule's PENDING half** (module doc, point 2 of `ui/person.rs`'s
-    /// own doc): with no filmography answered yet but a guid to resolve credits with,
-    /// `entry_reachable_of` holds the entry group open even though `has_entry_of` is false — which
-    /// is exactly what lets a fresh mount's default `ContainerGroup(GroupId(0))` target
-    /// (`ENTRY_GROUP`) have somewhere to land before credits have answered at all.
+    /// Until a shelf lands the cursor waits on a place of its own, and then goes to the first card.
     #[test]
-    fn a_fresh_mount_holds_the_entry_group_pending_credits() {
-        assert!(
-            entry_reachable_of(false, false, false),
-            "no credits answer yet, but a guid to ask the account service with — the hold must not release early"
-        );
+    fn a_fresh_mount_waits_for_the_first_shelf_and_opens_on_its_first_card() {
+        let _serial = crate::testlock::serial();
+        let want = crate::ui::machine::FocusKey { entry: EntryId(0), elem: ENTRY_ELEM };
+        let m = FixtureMeasure;
+        // A server that has not answered yet; with none registered nothing would be pending.
+        crate::registry::reset_for_test();
+        let sid = ServerId::from_raw(0);
+        let mut store = crate::stores::person::PersonStore::default();
+        store.run(PersonCmd::Open { sid, key: "161".into(), guid: "g".into(),
+            name: "Idina Menzel".into(), thumb: String::new() });
+        let s = PersonScreen::new(EntryId(0), sid, "161".into(), "g".into(),
+            "Idina Menzel".into(), String::new());
+        assert!(awaiting_shelves(store.view().current().unwrap()));
+        assert_eq!(Focusable::<PersonHost>::reconcile(&s, want, &cx(&m, store.view())), want);
+        store.run(PersonCmd::Close);
+        crate::registry::reset_for_test();
+
+        let (mut store, s) = seed(1, 0);
+        assert_eq!(Focusable::<PersonHost>::reconcile(&s, want, &cx(&m, store.view())),
+            focus_of(&s, &store, 0, 0));
+        store.run(PersonCmd::Close);
     }
 
-    /// Once credits settle with nothing found, the entry group releases and `reconcile` hands
-    /// focus to the first present shelf — `clamp_focus`'s `p.credited || p.guid.is_empty()` gate.
+    /// A header that is all in view does nothing, so UP from the first card must not stop on it.
+    /// One too tall for the screen is where the page opens, and UP is how it comes back.
     #[test]
-    fn the_entry_group_releases_once_credits_settle_with_nothing_found() {
+    fn the_header_is_a_stop_only_when_the_first_shelf_scrolls_it_away() {
         let _serial = crate::testlock::serial();
         let (mut store, mut s) = seed(1, 0);
-        let p = store.view().current().unwrap();
-        assert!(!has_entry(p), "no credits were installed");
-        assert!(
-            !entry_reachable(p),
-            "credited=true (install_for_test) with zero total: settled and empty"
-        );
         let m = FixtureMeasure;
-        let want = crate::ui::machine::FocusKey {
-            entry: EntryId(0),
-            elem: ENTRY_ELEM,
-        };
-        let got = Focusable::<PersonHost>::reconcile(&s, want, &cx(&m, store.view()));
-        assert_eq!(
-            got,
-            focus_of(&s, &store, 0, 0),
-            "falls to the first present shelf's own head"
-        );
-        let _ = &mut s;
+        let want = crate::ui::machine::FocusKey { entry: EntryId(0), elem: ENTRY_ELEM };
+        for tall in [false, true] {
+            s.header.exp_h = header_room() + if tall { 1.0 } else { 0.0 };
+            s.refresh_store_cache(&cx(&m, store.view()));
+            let context = cx(&m, store.view());
+            let mut groups = Vec::new();
+            Focusable::<PersonHost>::groups(&s, &context, &mut groups);
+            assert_eq!(groups.iter().any(|g| g.id == HEADER_GROUP), tall);
+            assert_eq!(s.links_c.iter().any(|l| l.to == HEADER_GROUP), tall);
+            let mut frame = crate::ui::screen::DrawFrame::new(&context, crate::ui::Painter::root());
+            s.record_stops(&mut frame, store.view().current().unwrap(), None);
+            assert_eq!(frame.stops().iter().any(|stop| stop.key.elem == HEADER_ELEM), tall);
+            let opens = Focusable::<PersonHost>::reconcile(&s, want, &context).elem;
+            assert_eq!(opens == HEADER_ELEM, tall);
+        }
         store.run(PersonCmd::Close);
+    }
+
+    /// The owner's rule: the header, the first shelf and its titles on one screen. A biography that
+    /// would push them out is set smaller first.
+    #[test]
+    fn a_longer_biography_goes_smaller_before_it_pushes_the_shelf_off_screen() {
+        let m = FixtureMeasure;
+        let sentence = "A biography that takes its time to say who this is. ";
+        let flows: Vec<HeaderFlow> =
+            (0..40).map(|n| header_flow(false, &sentence.repeat(n), true, true, &m)).collect();
+        assert!(!flows[1].bio_small && flows[1].exp_h <= header_room());
+        assert!(flows.iter().any(|f| f.bio_small && f.exp_h <= header_room()));
+        assert!(flows.iter().all(|f| f.bio_small || f.exp_h <= header_room()));
     }
 
     /// **`focused_item`/`focused_target` split** — mining `ui/person.rs`'s own regression: the
@@ -2203,133 +2122,6 @@ mod tests {
         store.run(PersonCmd::Close);
     }
 
-    /// **Regression: the Filmography entry pill must draw in the TEXT column, not under the
-    /// portrait.** Before phase-7 (`894f20f8^:rust-modules/src/ui/person.rs`) `draw_entry` was
-    /// called at `col_x`, the same x the name/roles start at; the phase-7 port dropped that and
-    /// drew — and hit-tested — the pill at bare `MARGIN_X` instead, under the circular portrait.
-    /// `entry_rect` is the one seam both the draw call and the focus/hit rect read, so fixing it
-    /// here fixes both at once.
-    #[test]
-    fn the_entry_pill_sits_in_the_text_column_not_under_the_portrait() {
-        let _serial = crate::testlock::serial();
-        let (mut store, mut s) = seed(1, 0);
-        store.install_credits_for_test(&[("Actor", 3)]);
-        let m = FixtureMeasure;
-        let p = store.view().current().unwrap();
-        s.remeasure_header(p, &m);
-        assert_eq!(
-            s.header.exp_d, PORTRAIT_EXP,
-            "the header must be in its expanded band for this assertion to mean anything"
-        );
-        let rect = s.entry_rect(p, &m);
-        assert_eq!(
-            rect.x,
-            col_x(PORTRAIT_EXP),
-            "the pill must sit in the text column, exactly where the name/roles start"
-        );
-        store.run(PersonCmd::Close);
-    }
-
-    /// The Filmography entry follows the biography's text column, and in the compact header with
-    /// no biography it stays in the centred identity stack.
-    #[test]
-    fn person_filmography_entry_follows_the_biography_text_column() {
-        let measure = FixtureMeasure;
-        let long = "A long biography whose visible lines must all remain above Filmography. ".repeat(60);
-        for (pending, bio) in [(false, "Short biography."), (false, long.as_str()), (true, "")] {
-            let flow = header_flow(pending, bio, true, true, true, &measure);
-            let entry_y = flow.entry_y.expect("credits offer the entry");
-            let biography_top = flow.bio_y.expect("biography or its placeholder is present");
-            let biography_h = if pending { BIO_LEAD * BIO_LINES as f32 }
-                else { bio_view(bio, 1.0, &measure).measure_h(BIO_W) };
-            assert!(col_x(flow.exp_d) >= MARGIN_X + flow.exp_d + BAND_GAP,
-                "the action must sit under the text, not the portrait");
-            assert!((entry_y - biography_top - biography_h - ENTRY_GAP).abs() < 0.01);
-            assert!(flow.exp_h >= entry_y + LinkedHeading::HEIGHT, "the next shelf clears the action");
-        }
-        let bare = header_flow(false, "", false, false, true, &measure);
-        let entry_y = bare.entry_y.unwrap();
-        assert!((entry_y - bare.name_y - measure.cap_h(theme::size::DISPLAY) - ENTRY_GAP).abs() < 0.01,
-            "without biography the centered identity and action remain one text stack");
-        assert!(bare.exp_h >= entry_y + LinkedHeading::HEIGHT);
-    }
-
-    /// Every shipped translation of the entry, and the expanded pseudo-locale, fits at rest and
-    /// focused inside the safe frame at its existing size.
-    #[test]
-    fn person_filmography_entry_keeps_translated_labels_and_focus_inside_the_safe_frame() {
-        let measure = FixtureMeasure;
-        let flow = header_flow(false, "A short biography.", true, false, true, &measure);
-        let mut labels = Vec::new();
-        for preference in [crate::i18n::Preference::En, crate::i18n::Preference::Es, crate::i18n::Preference::Be] {
-            let locale = crate::i18n::LocaleContext::resolve(preference, None, None, None, None);
-            labels.push(crate::i18n::msg::browse_person_filmography_in(&locale).to_owned());
-        }
-        labels.push("[!! Fïlmöögrááphy !!]".to_owned());
-        for label in &labels {
-            let entry = LinkedHeading::entry(label, "9 223 372 036 854 775 807");
-            let measured = entry.measure(&measure);
-            let y = HEADER_TOP + flow.entry_y.unwrap();
-            for focus in [0.0, 1.0] {
-                assert!(inside_safe(entry.face_rect(col_x(flow.exp_d), y, focus, &measured)),
-                    "{label:?} at focus {focus} must keep the safe inset");
-            }
-        }
-    }
-
-    /// The entry stop is appended after the shelf stops, so a stale unscrolled pill rectangle
-    /// wins their overlap in `HitMap`'s last-stop z-order. Put a first-shelf tile exactly under
-    /// that stale rectangle: the live, scrolled entry geometry must leave the click with the tile.
-    #[test]
-    fn a_scrolled_filmography_stop_does_not_steal_the_first_shelf_tile() {
-        use crate::ui::hit::{HitMap, PointerKind};
-        use crate::ui::screen::DrawFrame;
-
-        let _serial = crate::testlock::serial();
-        let (mut store, mut s) = seed(2, 0);
-        store.install_credits_for_test(&[("Actor", 3)]);
-        let measure = FixtureMeasure;
-        s.refresh_store_cache(&cx(&measure, store.view()));
-        s.remeasure_header(store.view().current().unwrap(), &measure);
-        s.header.exp_d = PORTRAIT_BARE;
-        for _ in 0..120 {
-            s.shelves[0].update(2, Some(1), &SHELF_STYLE, 0.016);
-        }
-
-        let key = focus_of(&s, &store, 0, 1);
-        let stale_entry = s.entry_rect(store.view().current().unwrap(), &measure);
-        let initial_tile = Focusable::<PersonHost>::place(
-            &s, &key.elem, &cx(&measure, store.view()), At::Drawn)
-            .expect("the seeded first-shelf tile is drawn");
-        let scroll = initial_tile.rect.cy() - stale_entry.cy();
-        assert!(scroll > 0.0, "the shelf starts below Filmography");
-        s.scroll.scroll.jump(scroll);
-
-        let context = cx(&measure, store.view());
-        let tile = Focusable::<PersonHost>::place(&s, &key.elem, &context, At::Drawn)
-            .expect("the scrolled first-shelf tile remains drawn");
-        let stale_overlap = stale_entry.intersect(tile.rect);
-        assert!(stale_overlap.w > 0.0 && stale_overlap.h > 0.0,
-            "the fixture must reproduce the stale pill/tile overlap");
-        let (x, y) = (stale_overlap.cx(), stale_overlap.cy());
-        let mut frame = DrawFrame::new(&context, crate::ui::Painter::root());
-        s.record_stops(&mut frame, store.view().current().unwrap(), None);
-        let mut hit = HitMap::new();
-        hit.fill(frame.into_stops());
-        hit.swap();
-        let resolved = hit.resolve(Some(s.entry), PointerKind::Click, x, y, None);
-        assert_eq!(resolved.hit, Some(key), "the tile must remain above no stale pill stop");
-
-        let entry = s.entry_rect(store.view().current().unwrap(), &measure);
-        s.scroll.scroll.jump(s.scroll.scroll.pos + entry.y + entry.h + 1.0);
-        let context = cx(&measure, store.view());
-        let mut frame = DrawFrame::new(&context, crate::ui::Painter::root());
-        s.record_stops(&mut frame, store.view().current().unwrap(), None);
-        assert!(frame.stops().iter().all(|stop| stop.key.elem != ENTRY_ELEM),
-            "an entry wholly above the viewport registers no pointer stop");
-        store.run(PersonCmd::Close);
-    }
-
     /// **Header pending vs answered-with-nothing vs answered-fully** — `header_flow`'s three
     /// states, mined from `ui/person.rs`'s own module doc ("Every header line below the name is
     /// optional… a header line is drawn only when it has content").
@@ -2337,12 +2129,12 @@ mod tests {
     fn header_flow_distinguishes_pending_from_answered_empty_from_answered_full() {
         let m = FixtureMeasure;
         // answered, with nothing: no reserved space for the meta/life/bio lines at all.
-        let flow = header_flow(false, "", false, false, false, &m);
+        let flow = header_flow(false, "", false, false, &m);
         assert!(flow.meta_y.is_none() && flow.life_y.is_none() && flow.bio_y.is_none());
 
         // pending: not yet asked at all — reserves the full placeholder stack even though every
         // cached run is still empty.
-        let pending_flow = header_flow(true, "", false, false, false, &m);
+        let pending_flow = header_flow(true, "", false, false, &m);
         assert!(
             pending_flow.meta_y.is_some()
                 && pending_flow.life_y.is_some()
@@ -2354,7 +2146,7 @@ mod tests {
         );
 
         // answered, WITH content: the runs actually drive the reserved space.
-        let full_flow = header_flow(false, "", true, false, false, &m);
+        let full_flow = header_flow(false, "", true, false, &m);
         assert!(full_flow.meta_y.is_some());
         assert!(full_flow.life_y.is_none(), "no life facts were given");
     }
@@ -2375,36 +2167,17 @@ mod tests {
         // flag, not a fresh wrap.
         let long = "A biography far longer than the header's three lines can hold. ".repeat(40);
         for bio in [long.as_str(), "One short line."] {
-            let flow = header_flow(false, bio, false, false, false, &m);
-            assert_eq!(flow.bio_truncated, bio_view(bio, 1.0, &m).truncates(BIO_W));
+            let flow = header_flow(false, bio, false, false, &m);
+            assert_eq!(flow.bio_truncated, bio_view(bio, flow.bio_small, &m).truncates(BIO_W));
             assert!(!flow.bio_truncated, "the header never truncates now: {:.20}", bio);
             s.header = flow;
             s.header_dirty = false;
             assert!(!s.bio_more());
         }
-        s.header = header_flow(false, &long, false, false, false, &m);
+        s.header = header_flow(false, &long, false, false, &m);
         s.header_dirty = true;
         assert!(!s.bio_more(), "a header awaiting its remeasure offers no panel yet");
         store.run(PersonCmd::Close);
-    }
-
-    /// The Filmography entry pill's group vanishes the instant the header releases it — the two
-    /// must never both answer "present" (which would let focus land on nothing drawn) nor both
-    /// answer "absent" while data is still pending (which would strand a fresh mount nowhere).
-    #[test]
-    fn entry_reachable_matches_has_entry_once_credits_settle() {
-        assert!(
-            entry_reachable_of(false, false, false),
-            "pending: held open"
-        );
-        assert!(
-            !entry_reachable_of(true, false, false),
-            "settled with nothing: released"
-        );
-        assert!(
-            entry_reachable_of(true, false, true),
-            "settled WITH something: reachable via has_entry"
-        );
     }
 
     /// A page with NO shelves at all still walks header ↔ entry, and OK on either does nothing to
@@ -3084,10 +2857,9 @@ mod tests {
     }
 
     #[test]
-    fn entry_back_and_hold_emit_their_content_effects_without_latches() {
+    fn back_and_hold_emit_their_content_effects_without_latches() {
         let _serial = crate::testlock::serial();
         let (mut store, mut s) = seed(1, 0);
-        store.install_credits_for_test(&[("Actor", 7)]);
         let measure = FixtureMeasure;
         let mut present = crate::ui::present::Present::new();
         let mut out = Vec::new();
@@ -3111,10 +2883,6 @@ mod tests {
             Machine::<PersonHost>::step(screen, &event, &context, &mut fx)
         };
 
-        assert_eq!(
-            run(&mut s, ScreenEvent::Activate(ENTRY_ELEM), None),
-            Handled::Yes
-        );
         let card = focus_of(&s, &store, 0, 0);
         assert_eq!(
             run(
@@ -3138,12 +2906,6 @@ mod tests {
         assert_eq!(run(&mut s, back, Some(card)), Handled::Yes);
         drop(run);
 
-        assert!(out.iter().any(|st| matches!(
-            &st.fx,
-            crate::ui::machine::Fx::App(AppFx::Content(ContentReq::Present(
-                ContentArg::Filmography { sid, key }
-            ))) if *sid == ServerId::UNSET && key == "161"
-        )));
         assert!(out.iter().any(|st| matches!(
             &st.fx,
             crate::ui::machine::Fx::App(AppFx::Content(ContentReq::ItemMenu))
@@ -3184,7 +2946,7 @@ mod tests {
         let wash = ops.iter().position(|(tag, rect)| {
             *tag == 16 && [rect.x, rect.y, rect.w, rect.h] == [0.0, 0.0, SCR_W, SCR_H]
         }).expect("the loaded draw paints its opaque ambient wash");
-        let origin = crate::ui::widgets::CHIP_FRAME;
+        let origin = crate::ui::widgets::back_control_frame();
         let back = ops.iter().rposition(|(tag, rect)| {
             *tag == 10 && [rect.x, rect.y, rect.w, rect.h] == [origin.x, origin.y, origin.w, origin.h]
         }).expect("the loaded draw paints the shared Back disc");
@@ -3204,7 +2966,7 @@ mod tests {
         crate::gfx::without_frame_clear(|| Screen::<PersonHost>::draw(&mut s, &mut frame));
         let stop = frame.stops().iter().find(|stop| stop.key.elem == crate::screens::registry::HEADER_CRUMB)
             .expect("the loading state keeps a way back");
-        let origin = crate::ui::widgets::CHIP_FRAME;
+        let origin = crate::ui::widgets::back_control_frame();
         assert_eq!([stop.rect.x, stop.rect.y, stop.rect.w, stop.rect.h],
             [origin.x, origin.y, origin.w, origin.h]);
         let mut out = Vec::new();
@@ -3226,7 +2988,7 @@ mod tests {
         let person = s.person(&context).expect("seeded person");
         let mut frame = crate::ui::screen::DrawFrame::new(&context, crate::ui::Painter::root());
         s.record_stops(&mut frame, &person, None);
-        let origin = crate::ui::widgets::CHIP_FRAME;
+        let origin = crate::ui::widgets::back_control_frame();
         let stop = frame.stops().iter().find(|stop| stop.key.elem == crate::screens::registry::HEADER_CRUMB)
             .expect("Person publishes its visible Back control");
         assert_eq!([stop.rect.x, stop.rect.y, stop.rect.w, stop.rect.h],
@@ -3271,7 +3033,7 @@ mod tests {
     #[test]
     fn focus_walks_only_the_shelves_that_exist() {
         let _serial = crate::testlock::serial();
-        let (mut store, mut s) = seed(3, 0);
+        let (mut store, s) = seed(3, 0);
         let measure = FixtureMeasure;
         let context = cx(&measure, store.view());
         let mut groups = Vec::new();
@@ -3283,15 +3045,46 @@ mod tests {
             Focusable::<PersonHost>::neighbour(&s, last, Dir::Right, &context),
             Step::Edge
         ));
-        drop(context);
-        store.install_credits_for_test(&[("Actor", 3)]);
-        s.refresh_store_cache(&cx(&measure, store.view()));
-        let mut links = Vec::new();
-        Screen::<PersonHost>::links(&s, &mut links);
-        assert!(links.iter().any(|link| {
-            link.from == ENTRY_GROUP && link.dir == Dir::Down && link.to == SHELF_GROUP[0]
-        }));
         store.run(PersonCmd::Close);
+    }
+
+    /// A shelf ends where its tiles end, as on Home, Search and Detail: LEFT and RIGHT past either
+    /// end stay put. The show shelf used to hand RIGHT to the wider film shelf above it.
+    #[test]
+    fn a_shelf_stops_at_both_ends_instead_of_jumping_to_the_other_one() {
+        use crate::ui::focus::{FocusEngine, Outcome};
+        let _serial = crate::testlock::serial();
+        let (mut store, s) = seed(3, 1);
+        let measure = FixtureMeasure;
+        let context = cx(&measure, store.view());
+        let show = focus_of(&s, &store, 1, 0);
+        let owner = InputOwner::Entry(show.entry);
+        for dir in [Dir::Left, Dir::Right] {
+            let mut engine: FocusEngine<u32> = FocusEngine::new();
+            engine.set(owner, show, Some(SHELF_GROUP[1]), crate::ui::screen::By::Restore);
+            let moved = engine.move_dir::<PersonHost>(owner, &s, &[], dir, &context);
+            assert!(matches!(moved, Outcome::Nothing), "{dir:?} left the shelf: {moved:?}");
+            assert_eq!(engine.current(owner), Some(show));
+        }
+        store.run(PersonCmd::Close);
+    }
+
+    #[test]
+    fn the_portrait_stands_clear_of_the_back_disc() {
+        let back = crate::ui::widgets::back_control_frame();
+        assert!(HEADER_TOP >= back.y + back.h);
+    }
+
+    /// A 2:3 photo is drawn whole, at both header sizes.
+    #[test]
+    fn the_portrait_shows_the_whole_photo() {
+        for h in [PORTRAIT_BARE, PORTRAIT_EXP] {
+            let uv = Rect::new(0.0, 0.0, portrait_w(h), h).cover_uv(
+                PORTRAIT_RES.0 as f32, PORTRAIT_RES.1 as f32, crate::ui::Crop::Headshot);
+            for (got, want) in uv.iter().zip(crate::gfx::UV_FULL) {
+                assert!((got - want).abs() < 1e-3, "{uv:?} crops the photo at height {h}");
+            }
+        }
     }
 
     #[test]
@@ -3301,6 +3094,28 @@ mod tests {
             let top = HEADER_TOP + band + BAND_GAP_TO_SHELF;
             assert_eq!(reveal_block(0.0, top, h, top + h + BOTTOM_PAD), 0.0);
         }
+    }
+
+    #[test]
+    fn both_shelves_fit_under_the_back_disc() {
+        let open = shelf_block_h_at(card_row::under_band(1.0));
+        let rest = shelf_block_h_at(card_row::under_band(0.0));
+        assert!(rest + SHELF_GAP + open <= SCR_H - BOTTOM_PAD - TOP_MARGIN);
+    }
+
+    /// Leaving the first shelf scrolls the header away; returning to it brings the header back.
+    #[test]
+    fn going_back_to_the_first_shelf_returns_to_the_top() {
+        let _serial = crate::testlock::serial();
+        let (mut store, mut s) = seed(1, 1);
+        s.header.exp_h = PORTRAIT_EXP;
+        s.scroll.scroll.jump(200.0);
+        let person = store.view().current().unwrap();
+        let at = |kind| Some(focus_of(&s, &store, kind, 0).elem);
+        let want = |kind| scroll_target(&s.scroll, &s.live_flow(person, at(kind)), &s.settled_flow(person, at(kind)));
+        assert_eq!(want(0), 0.0);
+        assert!(want(1) > 0.0);
+        store.run(PersonCmd::Close);
     }
 
     #[test]
@@ -3317,8 +3132,9 @@ mod tests {
     #[test]
     fn a_shelf_here_pitches_like_a_shelf_on_home() {
         assert_eq!(
-            SHELF_GAP + shelf_block_h_at(card_row::under_band(1.0)),
-            crate::ui::consts::ROW_PITCH
+            SHELF_GAP + shelf_block_h_at(card_row::under_band(1.0)) - SHELF_STYLE.h,
+            crate::ui::consts::ROW_PITCH - CARD_H,
+            "only the card's own height differs"
         );
         assert_eq!(SHELF_LABEL_H, TITLE_DY + CARD_DY);
     }

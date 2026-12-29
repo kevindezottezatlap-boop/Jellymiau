@@ -124,6 +124,12 @@ pub(crate) fn apply_more_action(ps: &mut crate::route::PlaybackSession, pa: &mut
         }
         // Lab builds only. Nothing about playback changes: the snapshot is taken and the toast
         // reports, over whatever the player is doing.
+        crate::ui::more_menu::Action::SetSleep(choice) => {
+            log(&format!("sleep timer: set to {choice:?}"));
+            ps.sleep = crate::route::SleepTimer::start(choice, clock::uptime_ms());
+        }
+        // The panel opens its own ([`PlayerOverlayScreen`]'s `activate`); nothing reaches here.
+        crate::ui::more_menu::Action::OpenSleep => {}
         crate::ui::more_menu::Action::SendDiagnostics => crate::lab::request_upload("menu", ps),
         crate::ui::more_menu::Action::None => {}
     }
@@ -498,11 +504,11 @@ pub(crate) fn commit_track(
             crate::route::commit_subtitle_selection(ps, render_ordinal, stream_id, client_renderable);
             // An EXTERNAL pick has no demuxer ordinal (`render_ordinal` is -1, so the embedded
             // renderer is off) — on direct play `player::sidecar` fetches and draws it instead.
-            // While transcoding the commit above already asked for a burn and the sidecar draw
-            // is silenced for as long as that is true, so selecting here is harmless and means
-            // the line survives the playback going BACK to direct play.
+            // The menu also hands over the file of an EMBEDDED text track, which is what a transcode
+            // draws: its HLS stream carries no subtitles and the server never burns one.
+            let embedded = render_ordinal >= 0;
             match sidecar_key {
-                Some(key) => crate::player::sidecar::select(crate::route::cur_sid(ps), stream_id, key, sidecar_codec),
+                Some(key) => crate::player::sidecar::select(crate::route::cur_sid(ps), stream_id, key, sidecar_codec, embedded),
                 None => crate::player::sidecar::deselect(),
             }
         }
@@ -606,6 +612,16 @@ pub(crate) fn player_requests(
                 commit_track(ps, commit);
                 remember_series_pick(ps, bridge);
             }
+            // A provider download was accepted: the server indexes it on its own schedule, so the
+            // record the track menu reads is re-read here rather than at the next open of the menu.
+            PlayerReq::RefreshPlayingSubs => {
+                let cmd = crate::stores::metadata::MetadataCmd::RefreshPlayingSubs {
+                    sid: crate::route::cur_sid(ps),
+                    rk: crate::route::cur_rk(ps),
+                    source: crate::route::cur_media_source(ps).to_string(),
+                };
+                bridge.metadata_mut().run(cmd);
+            }
             PlayerReq::ArmInfoPress => {
                 press.begin_ctl(now);
                 *ok_armed = true;
@@ -657,8 +673,6 @@ pub(super) fn return_from_player(
             AppArg::Content(crate::screens::registry::ContentArg::Detail { rk, .. }) => rk.is_empty(),
             AppArg::Content(crate::screens::registry::ContentArg::Person { key, guid, .. }) =>
                 key.is_empty() && guid.is_empty(),
-            AppArg::Content(crate::screens::registry::ContentArg::Filmography { key, .. }) =>
-                key.is_empty(),
             AppArg::Content(crate::screens::registry::ContentArg::Collection(id)) => id.is_identityless(),
             _ => false,
         }
@@ -692,6 +706,7 @@ pub(crate) fn exit_player(
     refresh_hubs_at: &mut u32,
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
+    ps.sleep = crate::route::SleepTimer::OFF;
     crate::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
     close_player_overlays(pages);
     crate::player::stop_bufferfeed(ps, pa);
@@ -714,8 +729,8 @@ pub(crate) fn exit_player(
 }
 
 /// The episode is OVER — drained to EOS, or the user skipped a `final` credits marker.
-/// Starts the queued episode when the show has one, else leaves the player exactly as
-/// `exit_player` would. There is no interstitial: "always the next episode".
+/// Starts the queued episode when the show has one and the user lets it start by itself
+/// (`Countdown::continues_at_end`, `route::goes_on_by_itself`), else leaves the player exactly as `exit_player` would.
 ///
 /// Returns whether playback was handed off to Up Next (`true`) or the player was left (`false`).
 /// `exit_player`'s `PopTo` only PARKS the navigation (`Dispatcher::request`, applied at the next
@@ -729,7 +744,9 @@ pub(crate) fn finish_playback(
     pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
-    if play_up_next(ps, pa, HUD_LINGER_MS, pages, bridge) {
+    let auto = crate::route::goes_on_by_itself(ps);
+    let goes_on = super::bridge::player(pages).is_some_and(|p| p.up_next.continues_at_end(auto));
+    if goes_on && play_up_next(ps, pa, HUD_LINGER_MS, pages, bridge) {
         return true;
     }
     exit_player(ps, pa, refresh_hubs_at, pages);
@@ -757,7 +774,7 @@ pub(crate) fn activate_ctrl_row(
     match slot {
         // The row's two items, off the cursor the caller already parked (a click sets it
         // from the hit-test, a key press moved it). *Next Episode* starts the successor;
-        // *Watch Credits* does nothing beyond the cancel the frame block below performs
+        // *Cancel* does nothing beyond the cancel the frame block below performs
         // for it — the button exists so that "let it run" is a THING YOU CAN PRESS rather
         // than an absence, which on a countdown is the difference between choosing and
         // being caught out.
@@ -1036,17 +1053,48 @@ pub(crate) unsafe fn activate_player_row(
         // that order is how OK on "Stop" ends up opening the subtitle menu.
         use crate::ui::player_hud::DiscAction;
         match crate::ui::player_hud::disc_action(btn, next) {
+            // The two seek discs are a ten-second hop each, clamped to what the pipeline can
+            // prime: `scrub_clamp_target` is the scrubber's own rule (never before zero, never
+            // inside the last three seconds), reused so the discs and the bar cannot disagree
+            // about where an item ends.
+            Some(DiscAction::SeekBack) | Some(DiscAction::SeekForward) => {
+                let delta = if matches!(
+                    crate::ui::player_hud::disc_action(btn, next),
+                    Some(DiscAction::SeekBack)
+                ) {
+                    -crate::ui::player_hud::SEEK_NUDGE_NS
+                } else {
+                    crate::ui::player_hud::SEEK_NUDGE_NS
+                };
+                let target = crate::ui::player_hud::scrub_clamp_target(
+                    intended_pos(ps) + delta,
+                    crate::player::duration_ns(),
+                );
+                request_seek(target);
+                resume_if_paused(pa);
+            }
+            // A chapter hop lands on a chapter's OWN start — nowhere at all when there is no
+            // chapter in that direction, which is what stops the last chapter's disc from
+            // seeking to zero.
+            Some(DiscAction::PrevChapter) | Some(DiscAction::NextChapter) => {
+                let forward = matches!(
+                    crate::ui::player_hud::disc_action(btn, next),
+                    Some(DiscAction::NextChapter)
+                );
+                if let Some(ns) = crate::ui::player_hud::chapter_target(
+                    bridge.metadata_view().playing_chapters(),
+                    intended_pos(ps),
+                    forward,
+                ) {
+                    request_seek(ns);
+                    resume_if_paused(pa);
+                }
+            }
             Some(DiscAction::PlayPause) => {
                 // The disc is the transport toggle. `set_transport_paused` is the same door the
                 // PAUSE and PLAY keys use, so the three inputs cannot disagree about what the
                 // current state is.
                 set_transport_paused(pa, !paused());
-            }
-            Some(DiscAction::Stop) => {
-                // Leaves the item. `finish_playback` is the path Skip Credits takes on a `final`
-                // segment and the one EOS takes: it stops the engine, posts the stopped timeline
-                // (which is what commits the watched state) and pops the player.
-                let _ = finish_playback(ps, pa, refresh_hubs_at, pages, bridge);
             }
             Some(DiscAction::Next) => {
                 play_up_next(ps, pa, HUD_LINGER_MS, pages, bridge);
@@ -1657,7 +1705,6 @@ mod player_return_tests {
             AppArg::Content(ContentArg::Detail { sid: A, rk: String::new() }),
             AppArg::Content(ContentArg::Person { sid: A, key: String::new(), guid: String::new(),
                 name: String::new(), thumb: String::new() }),
-            AppArg::Content(ContentArg::Filmography { sid: A, key: String::new() }),
             AppArg::Content(ContentArg::Collection(crate::collection::CollectionRef { sid: A, rk: String::new(), sec: 0, tag: 0, name: String::new() })),
         ] {
             let mut p = Pages::new();

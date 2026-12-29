@@ -170,25 +170,6 @@
       "_fps_ceiling_note": "This screen SETTLES, so once its appear springs, its shelf scroll and the ambient wash's twelve corner springs are done it must fall to the keepalive (0.5/s). 5 leaves room for a late poster landing. (It used to name a band CONDENSE spring too; that band stopped condensing, so anything debugging a ceiling failure here should not go looking for one.) Guards the over-reporting direction: an animator that reports when it should not costs the whole feature and trips no floor anywhere."
     },
     {
-      "name": "filmography-idle",
-      "tier": "ui",
-      "route": "person",
-      "loop_floor": 50,
-      "fps_ceiling": 5,
-      "run_secs": 22,
-      "warmup_s": 8,
-      "item": "movie_cast0_in_both_libraries",
-      "comment": "The Filmography route, at rest. It is a screen-owned modal over the person page, so the heartbeat still says route=person; butaca-filmography opens it on the same frame detailok mounts the person store, and butaca-personcredits seeds seven departments so the strip is the overflowing one rather than a two-pill row. Reached ONLY this way: the route has no boot trigger that does not go through a cast press.",
-      "triggers": {
-        "butaca-detail": "$rk",
-        "butaca-detailsec": 1,
-        "butaca-detailok": true,
-        "butaca-filmography": true,
-        "butaca-personcredits": 9
-      },
-      "_fps_ceiling_note": "This route had NO fps scene at all while it grew three clocks: a horizontal scroll spring for its department strip (tab_hscroll), a preview poster on its own settle timer (PV_SETTLE) and an Xfade for the swap. Only the spring reports to ui::idle for free. The ceiling is the direction that catches all three, because an animator that never reports done costs the whole present gate and trips no floor anywhere in the suite. 5 leaves room for a late preview poster landing. There is no FLOOR twin yet and that is a stated gap rather than an oversight: the strip has no oscillator trigger, and a scene with no motion grades nothing."
-    },
-    {
       "name": "library-scroll",
       "tier": "ui",
       "route": "library",
@@ -466,7 +447,7 @@
         "butaca-modalbench": "100,$rk",
         "butaca-framedrop": true
       },
-      "comment": "100 present->settle->dismiss cycles through the real modal bridge calls (open_settings/open_account_menu/open_item_menu/open_content_panel, dismiss_surfaces), rotating every Style reachable without a TV-only gesture: Settings (Opaque), the account menu (Sheet), the item menu (Compact, built from a synthetic CatalogMovie row through open_item_menu exactly as nav_osc supplies identity directly rather than deriving it from focus) and the About panel (Alert). `butaca-modalbench=<n>,<rk>` carries its own item id — deliberately NOT reusing butaca-navosc's trigger here, because setting that file also arms navosc's own independent Home<->tab/Detail bounce (`nav_osc = nav_osc_rk.is_some()`), which would race this bench's own nav stack use. Library menu and Filmography are NOT in the rotation: both need a live, already-mounted page (a Library page instance's SectionAddress/InstanceId, or a Person page gated on Detail cast data) that only push navigation produces, which push-100 already exercises separately — see ModalBench::new's doc for the full reasoning. butaca-framedrop is required for the same reason as push-100. NOT YET MEASURED on the television; run once to seed real baselines and replace this note.",
+      "comment": "100 present->settle->dismiss cycles through the real modal bridge calls (open_settings/open_account_menu/open_item_menu/open_content_panel, dismiss_surfaces), rotating every Style reachable without a TV-only gesture: Settings (Opaque), the account menu (Sheet), the item menu (Compact, built from a synthetic CatalogMovie row through open_item_menu exactly as nav_osc supplies identity directly rather than deriving it from focus) and the About panel (Alert). `butaca-modalbench=<n>,<rk>` carries its own item id — deliberately NOT reusing butaca-navosc's trigger here, because setting that file also arms navosc's own independent Home<->tab/Detail bounce (`nav_osc = nav_osc_rk.is_some()`), which would race this bench's own nav stack use. The Library menu is NOT in the rotation: it needs a live, already-mounted Library page (its instance's SectionAddress/InstanceId) that only push navigation produces, which push-100 already exercises separately — see ModalBench::new's doc for the full reasoning. butaca-framedrop is required for the same reason as push-100. NOT YET MEASURED on the television; run once to seed real baselines and replace this note.",
       "_ceiling_note": "bench_worst_ms=20.0, same first-guess reasoning as push-100 — modal-ramp's 75ms is the uncached Settings RAMP frame specifically (TV session 1/2 bimodal cost, documented above); this bench's settle point is the settled, dismissed-back-to-idle side of the cycle, closer to page-panel/about-panel's cached-host tier."
     },
     {
@@ -587,6 +568,20 @@
       },
       "fps_ceiling": 3,
       "_fps_ceiling_note": "The page settles; this guards a retry/spinner/scroll path reporting frames forever. MEASURED on the dev set 2026-09-28: robust_max 1, median 0 after settle. Ceiling moved 5 -> 3 to match home-idle/library-idle's settled-scene ceiling (ui::idle's KEEPALIVE_MS backstop is 2s, i.e. 0.5/s, so 3 leaves room for a late poster landing without letting a regression through)."
+    },
+    {
+      "name": "playlists-page",
+      "tier": "ui",
+      "route": "playlists",
+      "loop_floor": 50,
+      "run_secs": 20,
+      "warmup_s": 6,
+      "comment": "Direct Playlists-page boot (`butaca-playlists`, empty value) onto the list of the account's playlists, loaded through the real playlists store, which settles after the posters and the grid's scroll motion. An account with no playlists settles on the Empty read-out and passes the ceiling vacuously.",
+      "triggers": {
+        "butaca-playlists": true
+      },
+      "fps_ceiling": 3,
+      "_fps_ceiling_note": "The page settles; this guards a retry/spinner/scroll path reporting frames forever, mirroring collection-page's ceiling."
     },
     {
       "name": "detail-collection-shelf",

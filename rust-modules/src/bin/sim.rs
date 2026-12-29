@@ -18,7 +18,7 @@
 //! the parts that do transfer — and they are most of the UI work.
 //!
 //! Usage:
-//!   butaca-sim [--write-synthetic-initial <path> <seed> <port> [flow12|settings=…]]
+//!   butaca-sim [--write-synthetic-initial <path> <seed> <port> [flow12=…|show=…|settings=…]]
 //! Environment:
 //!   BUTACA_SERVER_HOST / BUTACA_SERVER_PORT   accepted and ignored: older scripts still pass
 //!                                             them, but the app reads its server from the
@@ -48,7 +48,8 @@ fn main() {
             let port = args.next().and_then(|value| value.parse::<u16>().ok()).ok_or("invalid port")?;
             let settings = match args.next() {
                 None => None,
-                Some(value) if value == "flow12" || value.starts_with("flow12=") => Some(value),
+                Some(value) if value == "flow12" || value.starts_with("flow12=")
+                    || value.starts_with("show=") => Some(value),
                 Some(value) if value.starts_with("settings=") =>
                     Some(value.trim_start_matches("settings=").to_string()),
                 Some(_) => return Err("unsupported synthetic initial argument"),

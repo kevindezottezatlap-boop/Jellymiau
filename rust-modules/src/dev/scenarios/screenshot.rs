@@ -254,11 +254,10 @@ pub(crate) fn libmenu_arm(app: &mut App, fr: &Frame) {
     let (name, rest) = parse_menu(&v);
     let kind = match name {
         "sort" => LibraryMenuKind::Sort,
-        "filter" => LibraryMenuKind::Filter,
-        "type" => LibraryMenuKind::Type,
+        "genre" => LibraryMenuKind::Genre,
         _other => {
             #[cfg(feature = "devtriggers")]
-            crate::log(&format!("BADTRIGGER libmenu {_other:?}: expected sort, filter or type"));
+            crate::log(&format!("BADTRIGGER libmenu {_other:?}: expected sort or genre"));
             app.scenarios.shots.libmenu_done = true;
             return;
         }

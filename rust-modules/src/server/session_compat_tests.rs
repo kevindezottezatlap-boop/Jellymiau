@@ -335,6 +335,33 @@ fn remembered_library_sorts_survive_the_canonical_split() {
     assert_eq!(joined.sorts_for("u-sorter").map(|sorts| sorts.libs.len()), Some(1));
 }
 
+/// Remembered library view modes (#504) ride the PUBLIC preferences beside [`library_sorts`], so
+/// they must survive `split_public` → `join_canonical` and the locked-bundle snapshot, and a
+/// session that never changed one must not grow the key.
+#[test]
+fn remembered_library_view_modes_survive_the_canonical_split() {
+    let mut session = Session::default();
+    assert!(split_public(&session).unwrap().preferences.get("library_view_modes").is_none());
+    session.set_view_mode_for("u-viewer", 3, Some(2)); // Thumbnail
+    let public = split_public(&session).unwrap();
+    let joined = join_canonical(&public, MINIMAL_PROTECTED_AUTH).unwrap();
+    for restored in [&joined, &public_session(&public)] {
+        assert_eq!(restored.library_view_modes.iter().find(|m| m.user == "u-viewer")
+            .and_then(|m| m.get(3)), Some(2));
+        assert!(restored.library_view_modes.iter().all(|m| m.user != ""),
+            "another profile's record is its own");
+    }
+    // a malformed entry costs itself, never the preferences beside it
+    let mut public = public;
+    public.preferences["library_view_modes"][0]["libs"].as_array_mut().unwrap()
+        .push(serde_json::json!({"key": "bad"}));
+    public.preferences["library_view_modes"].as_array_mut().unwrap()
+        .push(serde_json::json!("bad"));
+    let joined = join_canonical(&public, MINIMAL_PROTECTED_AUTH).unwrap();
+    assert_eq!(joined.library_view_modes.len(), 1);
+    assert_eq!(joined.library_view_modes[0].libs.len(), 1);
+}
+
 /// **The subtitle timing offset is not in the session file.** A timing error belongs to one
 /// subtitle track against one media file, so the offset lives and dies with the playback
 /// (`player::set_subtitle_offset`) and a stored one would put the last film's correction on the

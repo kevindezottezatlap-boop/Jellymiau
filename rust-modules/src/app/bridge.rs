@@ -99,6 +99,7 @@ pub(crate) struct AppViews<'a> {
     pub(crate) search: crate::search::view::SearchView<'a>,
     pub(crate) person: crate::person::PersonView<'a>,
     pub(crate) collection: crate::collection::CollectionView<'a>,
+    pub(crate) playlists: crate::playlists::PlaylistsView<'a>,
     /// Stage A of the store-ownership migration (`docs/stores-as-machines.md`): the owner's
     /// borrowed read handle, shaped like [`crate::person::PersonView`]. It still reads the
     /// process-wide `metadata` statics underneath — see `crate::metadata::MetadataView`'s doc.
@@ -124,7 +125,8 @@ impl Bridge {
         AppViews { hubs: self.hubs.view(), listing: self.listing.view(),
             directory: self.directory.view(), section_hubs: self.section_hubs.view(),
             search: self.search.view(), metadata: self.stores.metadata_view(),
-            person: self.stores.person_view(), collection: self.stores.collection_view(), session }
+            person: self.stores.person_view(), collection: self.stores.collection_view(),
+            playlists: self.stores.playlists_view(), session }
     }
 }
 
@@ -155,7 +157,7 @@ impl Host for AppHost {
     type Views<'a> = AppViews<'a>;
     type Init = BridgeInit;
     // Entry-owned content memory preserves Detail's Spot and the stable element registries
-    // of Detail, Person and Filmography across eviction. The opaque payload belongs to the
+    // of Detail and Person across eviction. The opaque payload belongs to the
     // screen bundle; current focus and group cursors remain the input engine's state.
     type Memory = PageMemory;
 
@@ -167,11 +169,20 @@ impl Host for AppHost {
 
 impl HomeLike for AppHost {
     fn hubs<'a>(cx: &Cx<'a, Self>) -> crate::catalog::HubsView<'a> { cx.views.hubs }
+    fn browse_directory<'a>(cx: &Cx<'a, Self>) -> Option<crate::stores::browse::DirectoryView<'a>> {
+        Some(cx.views.directory)
+    }
 }
 
 impl crate::screens::registry::CollectionLike for AppHost {
     fn collection<'a>(cx: &Cx<'a, Self>) -> crate::collection::CollectionView<'a> {
         cx.views.collection
+    }
+}
+
+impl crate::screens::registry::PlaylistsLike for AppHost {
+    fn playlists<'a>(cx: &Cx<'a, Self>) -> crate::playlists::PlaylistsView<'a> {
+        cx.views.playlists
     }
 }
 
@@ -263,6 +274,7 @@ pub(crate) struct Bridge {
     content_reqs: Vec<(MachineId, ContentReq, ReturnState<u32, PageMemory>)>,
     home_reqs: Vec<(MachineId, HomeReq, ReturnState<u32, PageMemory>)>,
     library_reqs: Vec<(MachineId, LibraryReq, ReturnState<u32, PageMemory>)>,
+    playlists_reqs: Vec<(MachineId, crate::screens::registry::PlaylistsReq, ReturnState<u32, PageMemory>)>,
     search_reqs: Vec<(MachineId, crate::screens::registry::SearchReq, ReturnState<u32, PageMemory>)>,
     /// What the player's overlay surfaces asked of the loop this frame (§14) — drained by
     /// `playback::player_requests`, which holds the `MainThread` token they cannot.
@@ -281,6 +293,8 @@ pub(crate) struct Bridge {
 }
 
 impl Bridge {
+
+
     // Its only readers are the recorder's product tests, which are Jellyfin-world gated.
     #[cfg(test)]
     pub(crate) fn measurement_queries(&self)->Vec<crate::ui::rec::MetricKey> { self.measure.queries() }
@@ -432,6 +446,7 @@ impl Bridge {
             content_reqs: Vec::new(),
             home_reqs: Vec::new(),
             library_reqs: Vec::new(),
+            playlists_reqs: Vec::new(),
             search_reqs: Vec::new(),
             player_reqs: Vec::new(),
             item_menu_reqs: Vec::new(),
@@ -475,6 +490,10 @@ impl Bridge {
 
     pub(crate) fn take_library_reqs(&mut self) -> Vec<(MachineId, LibraryReq, ReturnState<u32, PageMemory>)> {
         std::mem::take(&mut self.library_reqs)
+    }
+
+    pub(crate) fn take_playlists_reqs(&mut self) -> Vec<(MachineId, crate::screens::registry::PlaylistsReq, ReturnState<u32, PageMemory>)> {
+        std::mem::take(&mut self.playlists_reqs)
     }
 
     pub(crate) fn take_player_reqs(&mut self) -> Vec<crate::screens::registry::PlayerReq> {
@@ -579,13 +598,6 @@ impl Bridge {
         matches!(page.probe_viewport(d.input.engine.current(InputOwner::Entry(entry.id))).0, "grid" | "shelf")
     }
 
-    /// Open the Library filtered by one genre — a detail page's genre chip. The name travels on
-    /// the mounter and the Library resolves it against its own genre list once the listing is up.
-    pub(crate) fn open_library_genre(&mut self, genre: &str) {
-        self.mounter.pending_genre = Some(genre.to_string());
-        self.mounter.library_kind = None;
-    }
-
     pub(crate) fn enter_library(&mut self, kind: crate::browse::SecKind) {
         self.mounter.library_kind = Some(kind);
         self.library_commands.clear();
@@ -649,6 +661,17 @@ impl Bridge {
         d.input.engine.current(InputOwner::Entry(entry))
     }
 
+    /// **The bar's focus: the INPUT OWNER's, which is not always the top page's.** On Home, Library,
+    /// Search and Detail the two are the same entry, so this is `home_focus` there. With Settings
+    /// open they are not — the surface holds the remote and the page underneath is frozen — and
+    /// reading the page's focus left the strip unlit while the arrows stood on it.
+    fn bar_focus(d: &Dispatcher<AppHost>) -> Option<FocusKey<u32>> {
+        match d.nav.input_owner() {
+            Some(owner @ InputOwner::Entry(_)) => d.input.engine.current(owner),
+            _ => Self::home_focus(d),
+        }
+    }
+
     fn with_home<R>(&self, d: &Dispatcher<AppHost>, f: impl for<'a> FnOnce(&crate::screens::home::HomeScreen,
         &'a Cx<'a, AppHost>, Option<FocusKey<u32>>) -> R) -> Option<R> {
         let entry = d.nav.top_page()?;
@@ -692,12 +715,50 @@ impl Bridge {
         let route = &route;
         let search = *route == AppArg::Search;
         let favorites = matches!(route, AppArg::Content(ContentArg::Collection(id)) if id.is_favorites());
+        // A library VIEW page (Sugerencias, Géneros, a genre's grid…) wears its library's row.
+        let view_page = library_view_of(route);
+        let library_kind = (*route == AppArg::Library)
+            .then(|| self.directory.view().current().map(|i| self.directory.view().sections()[i].kind))
+            .flatten();
+        // **The Settings surface over the page** is what turns the bar's Home pill off: the
+        // surface does not replace the page, so `top_arg()` still names the page underneath
+        // (owner, 2026-12-15).
+        let settings = settings_up(d) || matches!(route, AppArg::Settings(_));
+        let settings_back = settings
+            && d.nav.modals.surfaces.iter().rev()
+                .find(|s| is_settings(&s.entry.arg) && s.phase != crate::ui::containers::modal::Phase::Hidden)
+                .and_then(|s| s.entry.inst.as_ref())
+                .is_some_and(|i| i.screen.wants_back_mark());
+        self.chrome.set_mode(if settings {
+            if settings_back {
+                crate::app::chrome::ChromeMode::SettingsBack
+            } else {
+                crate::app::chrome::ChromeMode::Settings
+            }
+        } else {
+            match (library_kind, view_page) {
+                (Some(kind), _) | (None, Some((kind, _))) => crate::app::chrome::ChromeMode::Library(kind),
+                _ => crate::app::chrome::ChromeMode::Global,
+            }
+        });
         // Detail also wears the bar (mockup fidelity phase 1): the same strip, with no pill
         // selected — it is not a tab destination, so `strip_fallback` stays `None`.
         let detail = matches!(route, AppArg::Content(ContentArg::Detail { .. }));
-        if matches!(route, AppArg::Home | AppArg::Library) || search || favorites || detail {
-            if !detail {
-                d.nav.tabs.strip_fallback = Some(if search {
+        // **Settings wears the bar too, and its strip must be published or its pills are dead.**
+        // The surface is opaque, so the bar the viewer sees is the one the dispatcher draws OVER it
+        // (`draw_chrome`), while the rects a click is tested against are these members. The route
+        // match used to end at Detail, so every frame with Settings open CLEARED them
+        // (`d.nav.tabs.strip.clear()` below) and the bar was drawn but unclickable: the owner's
+        // "the top menu inside Settings does not navigate" (2026-12-06). No `strip_fallback` —
+        // Settings is not a tab destination, exactly like Detail.
+        if matches!(route, AppArg::Home | AppArg::Library) || search || favorites || view_page.is_some()
+            || detail || settings {
+            if !detail && !settings {
+                d.nav.tabs.strip_fallback = Some(if let Some((_, view)) = view_page {
+                    crate::app::chrome::view_key(view)
+                } else if library_kind.is_some() {
+                    crate::app::chrome::view_key(crate::collection::LibView::Main)
+                } else if search {
                     crate::ui::dispatch::STRIP_BASE + 3
                 } else if favorites {
                     crate::ui::dispatch::STRIP_BASE + 6
@@ -711,7 +772,11 @@ impl Bridge {
             } else {
                 refresh_chrome(&mut self.chrome, &self.measure, self.directory.view(), None);
             }
-            self.chrome_selection = if *route == AppArg::Library {
+            self.chrome_selection = if let Some((_, view)) = view_page {
+                self.chrome.view_selection(view)
+            } else if library_kind.is_some() {
+                self.chrome.view_selection(crate::collection::LibView::Main)
+            } else if *route == AppArg::Library {
                 self.directory.view().current().map(|i| self.chrome.library_selection(self.directory.view().sections()[i].kind)).unwrap_or(0)
             } else if search {
                 self.chrome.search_selection()
@@ -719,8 +784,14 @@ impl Bridge {
                 crate::app::chrome::pill_of(self.directory.view(), crate::app::chrome::Pill::Favorites)
                     .unwrap_or(0) as u32
             } else { 0 };
-            let selected = self.navigation_presentation().view_tab.unwrap_or(self.chrome_selection) as i32;
-            self.chrome.members(selected, Self::home_focus(d), self.strip.scroll_pos(), &mut d.nav.tabs.strip);
+            // Settings and Search mark no pill: Settings is not a destination and Search is the
+            // bar's own right-hand disc, not a tab (owner, 2026-12-16).
+            let selected = if settings || search {
+                -1
+            } else {
+                self.navigation_presentation().view_tab.unwrap_or(self.chrome_selection) as i32
+            };
+            self.chrome.members(selected, Self::bar_focus(d), self.strip.scroll_pos(), &mut d.nav.tabs.strip);
         } else {
             d.nav.tabs.strip.clear();
             d.nav.tabs.strip_fallback = None;
@@ -785,10 +856,29 @@ impl Bridge {
     /// `pill_of_arg`'s snapshot for the very route `top_arg` names, and every arm it takes
     /// (`Home`, `Library`, `Search`, the favourites collection) is one `pill_of_arg` answers.
     fn selection_now(&self, d: &Dispatcher<AppHost>) -> i32 {
+        // **Settings marks no pill**: its bar has no Home entry and Settings is not a destination;
+        // 0 would light the first library tab (owner, 2026-12-15).
+        if settings_up(d) { return -1; }
+        // **Search marks no pill**: it is the bar's own magnifier disc now (owner, 2026-12-16).
+        if matches!(d.top_arg(), Some(AppArg::Search)) { return -1; }
         self.navigation_presentation()
             .view_tab
             .map(|t| t as i32)
             .unwrap_or_else(|| {
+                // A library page and its own views answer in the LIBRARY row's order, not in the
+                // global pills' (`pill_of_arg`): on the library page the global Section pill's
+                // index lands on Home, which the row no longer carries, and on a view it answered
+                // 0 (the Back mark). The row's order is the kind's tab list after Back.
+                let row = match d.top_arg() {
+                    Some(AppArg::Library) => self.directory.view().current()
+                        .map(|i| (self.directory.view().sections()[i].kind, crate::collection::LibView::Main)),
+                    arg => arg.and_then(library_view_of),
+                };
+                if let Some((kind, view)) = row {
+                    let slot = crate::collection::LibView::tabs(kind).iter()
+                        .position(|v| *v == view).unwrap_or(0);
+                    return 1 + slot as i32;
+                }
                 d.top_arg()
                     .and_then(|arg| pill_of_arg(arg, self.directory.view()))
                     .unwrap_or(0) as i32
@@ -798,7 +888,7 @@ impl Bridge {
     pub(crate) fn update_home_chrome(&mut self, d: &mut Dispatcher<AppHost>,
         glass: &mut crate::ui::frame::glass::GlassPlan, dt: f32) {
         let selected = self.selection_now(d);
-        let focus = Self::home_focus(d);
+        let focus = Self::bar_focus(d);
         let labels = self.chrome.labels();
         let chrome_focus = self.chrome.focus(focus);
         self.strip.update(labels, selected, chrome_focus, dt);
@@ -840,7 +930,6 @@ impl Bridge {
         let Some(entry) = d.nav.top_page() else { return false };
         let Some(home) = entry.inst.as_ref().and_then(|i| i.screen.as_any())
             .and_then(|s| s.downcast_ref::<crate::screens::home::HomeScreen>()) else { return false };
-        if <crate::screens::home::HomeScreen as Screen<AppHost>>::strip_reachable(home) { return false; }
         let parts = CxParts { tick: Tick { ms: 0, dt_us: 0 }, press: Default::default(),
             focus: crate::ui::machine::FocusRead { current: Self::home_focus(d) , ..Default::default() }, owner: InputOwner::Entry(entry.id) };
         let cx = parts.cx::<AppHost>(self.views(), &self.measure);
@@ -1020,6 +1109,12 @@ impl Bridge {
 
     pub(crate) fn collection_pump(&mut self) -> bool { self.stores.collection_pump() }
 
+    pub(crate) fn playlists_run(&mut self, cmd: crate::stores::playlists::PlaylistsCmd) -> bool {
+        self.stores.playlists_run(cmd)
+    }
+
+    pub(crate) fn playlists_pump(&mut self) -> bool { self.stores.playlists_pump() }
+
     pub(crate) fn metadata_mut(&mut self) -> &mut crate::stores::metadata::MetadataStore {
         &mut self.stores.metadata
     }
@@ -1089,7 +1184,22 @@ impl Bridge {
 
     /// The `MetadataStore`'s own async detail landing — `app/run.rs`'s route-unconditional pump.
     pub(crate) fn metadata_pump_detail(&mut self) -> bool {
-        self.stores.metadata.pump_detail_with_gate(&self.stores.landgate)
+        let landed = self.stores.metadata.pump_detail_with_gate(&self.stores.landgate);
+        if landed {
+            // The record may have been read before a write the viewer has already seen happen. The
+            // refresh that write owes brings the server's answer; until then the press stands.
+            use crate::{stores::metadata::MetadataCmd, viewstate::Write};
+            for (sid, rk, write) in self.stores.viewstate.borrow().unanswered() {
+                let rk = rk.to_string();
+                self.stores.metadata.run(match write {
+                    Write::Watched => MetadataCmd::SetWatchedLocal { sid, rk, on: true },
+                    Write::Unwatched => MetadataCmd::SetWatchedLocal { sid, rk, on: false },
+                    Write::Favorite(on) => MetadataCmd::SetFavoriteLocal { sid, rk, on },
+                    Write::RemoveFromDeck => continue,
+                });
+            }
+        }
+        landed
     }
 
     /// The `MetadataStore`'s own async season landing — `app/run.rs`'s route-unconditional pump.
@@ -1114,6 +1224,11 @@ impl Bridge {
     /// download's verdict, `app/run.rs`'s route-unconditional pump.
     pub(crate) fn metadata_pump_images(&mut self) -> bool {
         self.stores.metadata.pump_images(&self.stores.landgate)
+    }
+
+    /// The items whose artwork the server has just replaced (see `metadata::take_changed_images`).
+    pub(crate) fn metadata_take_changed_images(&mut self) -> Vec<String> {
+        self.stores.metadata.take_changed_images()
     }
 
     /// The `MetadataStore`'s local-intros landing (#370), `app/run.rs`'s route-unconditional pump.
@@ -1194,7 +1309,31 @@ impl Bridge {
     /// route over" — has nothing left to resolve and went with the routes in D1.
     fn draws_chrome_for(arg: &AppArg) -> bool {
         use crate::ui::screen::ScreenArg;
-        arg.chrome() == crate::ui::machine::Chrome::TabBar
+        !matches!(arg.chrome(), crate::ui::machine::Chrome::None)
+    }
+
+    /// **Does this frame's bar paint the wordmark?** — one corner, one occupant (#447).
+    ///
+    /// The brand and the control a surface offers as its way out are drawn into the same box at
+    /// the top left: the wordmark at [`crate::ui::widgets::CHROME_MARGIN_X`] with its own height,
+    /// the shared Back disc at [`crate::ui::widgets::back_control_frame`]. Both paths live at once
+    /// and a surface's control lands on the brand — the Settings sidebar's disc was the one the
+    /// owner saw sitting behind "butaca". The rule is therefore that a surface takes the corner
+    /// and the brand leaves it: while [`NavPresentation::surface_open`], the wordmark is not
+    /// painted at all, which is a visibility answer rather than a shove to a second position the
+    /// bar has no room for.
+    ///
+    /// It is a named predicate beside [`Self::draws_chrome_for`] for that one's reason: a host
+    /// test cannot drive `draw_chrome`'s body (real text measurement with no font loaded), so the
+    /// state rule has to be callable by itself. Its route term is the BAR
+    /// ([`crate::ui::machine::Chrome::TabBar`]) rather than `draws_chrome_for`'s "paints something":
+    /// a page that keeps only the clock reaches that method and returns before the brand, so the
+    /// narrower question is the one that answers for the corner.
+    ///
+    /// [`NavPresentation::surface_open`]: crate::ui::screen::NavPresentation::surface_open
+    fn paints_wordmark(arg: &AppArg, nav: &crate::ui::screen::NavPresentation) -> bool {
+        use crate::ui::screen::ScreenArg;
+        arg.chrome() == crate::ui::machine::Chrome::TabBar && !nav.surface_open
     }
 }
 
@@ -1223,6 +1362,20 @@ impl Bridge {
     }
 }
 
+/// **The wall clock, drawn** — the bar's and the barless page's, in one place.
+///
+/// `font-variant-numeric: tabular-nums`, which SDL_ttf cannot ask for: the cut the clock is set in
+/// has the tabular figures baked into its cmap, so `21:34` measures the reference's 47.98 whatever
+/// the time is and the box never breathes.
+fn draw_clock(p: crate::ui::Painter, frame: crate::ui::Rect, sz: i32, ink: [f32; 4]) {
+    let clock = clock_text();
+    crate::ui::label::Label::new(clock.as_ptr(), sz, ink)
+        .face(crate::text::FontRole::Clock)
+        .h(crate::ui::label::HAlign::Right)
+        .v(crate::ui::label::VAlign::Middle)
+        .draw(p, frame);
+}
+
 /// The bar's wall clock, in the television's own timezone. `localtime_r` rather than a UTC
 /// subtraction: a living-room clock that ignores the household's offset is simply wrong.
 fn clock_text() -> std::ffi::CString {
@@ -1234,10 +1387,29 @@ fn clock_text() -> std::ffi::CString {
 }
 
 impl Rig<AppHost> for Bridge {
-    fn draw_chrome(&mut self, arg: &AppArg, _parts: &CxParts<u32>,
+    fn draw_chrome(&mut self, arg: &AppArg, parts: &CxParts<u32>,
         nav: crate::ui::screen::NavPresentation,
         glass: Option<&mut crate::ui::frame::glass::GlassPlan>) {
         if !Self::draws_chrome_for(arg) { return; }
+        // **A page without the bar still tells the time** (the reference's Detail and Series): it
+        // gets the clock and nothing else. The clock stays the APP's — this file reads
+        // `localtime_r`; a screen never owns a wall clock. It is drawn BEFORE the glass plan is
+        // required, because it is not part of that plate: a barless page has no plate to plan.
+        use crate::ui::screen::ScreenArg as _;
+        if arg.chrome() == crate::ui::machine::Chrome::Clock {
+            if !crate::route::show_clock() { return; }
+            let p = crate::ui::Painter::root().alpha(nav.chrome_alpha);
+            // **The barless clock is the reference's OWN**: 28px and near-white, because it
+            // sits on the artwork, not on the bar's plate (at the bar's 17px `--muted` it disappeared into
+            // the poster).
+            draw_clock(p, crate::ui::Rect::new(
+                crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X - 96.0,
+                crate::ui::consts::MARGIN_Y,
+                96.0,
+                crate::ui::widgets::back_disc_h(),
+            ), crate::ui::theme::size::BODY, crate::ui::theme::TEXT_SECONDARY);
+            return;
+        }
         let Some(glass) = glass else { return };
         let p = crate::ui::Painter::root().alpha(nav.chrome_alpha);
         // **The second comp's bar is a SLAB, not a band**: `#topbar { height:79px;
@@ -1269,40 +1441,33 @@ impl Rig<AppHost> for Bridge {
             hair,
             0.0,
         );
-        if let Some(instance) = self.chrome.instance().map(|label| label.as_ptr()) {
-            let badge = crate::ui::widgets::CircleButton::new(instance)
-                .frame(crate::ui::widgets::INSTANCE_FRAME)
-                .focused(self.strip.instance_focused());
-            crate::ui::View::draw(&badge, &crate::ui::Env::inert(), p);
+        // The wordmark shares the top-left box with a surface's control, so it stands down while
+        // one is up ([`Self::paints_wordmark`]).
+        if Self::paints_wordmark(arg, &nav) {
+            crate::ui::widgets::draw_wordmark(p);
         }
         let chrome = self.chrome.read(self.strip.chip_expand_pos());
         self.strip.draw(chrome.labels, p, glass.tab_band_mut());
         let bar_face = glass.tab_face();
+        // The bar's right-hand action disc, Search: the accent plate is the focus alone, and on
+        // the Search page itself the resting mark wears the accent, as the current tab does.
+        let focus_elem = parts.focus.current.map(|key| key.elem);
+        let search_lit = focus_elem == Some(crate::ui::dispatch::STRIP_BASE + 3);
+        crate::ui::widgets::draw_bar_disc(
+            p, search_lit, matches!(arg, AppArg::Search), crate::ui::icons::Icon::Search,
+            crate::ui::widgets::SEARCH_DISC_FRAME,
+        );
         crate::ui::widgets::profile_chip_with(p, chrome.profile, chrome.chip_expand, bar_face);
-        // The mockup's clock: 17px/700 `--muted`, right-aligned on the 56px margin (`1864`) and
-        // centred on the bar's line. It sits 18px right of the gear, which is what puts the gear's
-        // own left edge at `GEAR_X`.
-        let clock = clock_text();
-        let clock_frame = crate::ui::Rect::new(
-            crate::ui::consts::SCR_W - crate::ui::widgets::CHROME_MARGIN_X - crate::ui::widgets::CLOCK_W,
-            crate::ui::widgets::TOP_BAR_LINE_Y,
-            crate::ui::widgets::CLOCK_W,
-            crate::ui::widgets::CHIP_D,
-        );
-        // `font-variant-numeric: tabular-nums`, which SDL_ttf cannot ask for: the cut the clock is
-        // set in has the tabular figures baked into its cmap, so `21:34` measures the reference's
-        // 47.98 whatever the time is and the box never breathes.
-        crate::ui::label::Label::new(clock.as_ptr(), 17, crate::ui::theme::CHROME_MUTED)
-            .face(crate::text::FontRole::Clock)
-            .h(crate::ui::label::HAlign::Right)
-            .draw(p, clock_frame);
-        // The idle gear is the mockup's `--muted` glyph at full strength on its own 55% disc: the
-        // owner's earlier "transparencia al icono de ajustes" predates this reference.
-        crate::ui::widgets::draw_settings_gear(
-            p,
-            crate::ui::widgets::SETTINGS_GEAR_FRAME,
-            self.strip.gear_focused(),
-        );
+        // The mockup's clock: 17px/700 `--muted`, right-aligned on the 72px margin, centred on the
+        // bar's line. The chip sits one gap left of it (Settings moved into the profile menu, #503).
+        if crate::route::show_clock() {
+            draw_clock(p, crate::ui::Rect::new(
+                crate::ui::consts::SCR_W - crate::ui::widgets::CHROME_MARGIN_X - crate::ui::widgets::CLOCK_W,
+                crate::ui::widgets::TOP_BAR_LINE_Y,
+                crate::ui::widgets::CLOCK_W,
+                crate::ui::widgets::CHIP_D,
+            ), 26, crate::ui::theme::CHROME_MUTED);
+        }
     }
     /// See [`crate::ui::dispatch::Rig::scrim_chrome_read`] — a scrim lift borrows the SAME
     /// captured profile, labels and unfurl [`Bridge::draw_chrome`] used. The dispatcher adds this
@@ -1319,12 +1484,19 @@ impl Rig<AppHost> for Bridge {
             blur_amount: crate::ui::nav::blur_amount(),
             // the bar's brand rides the page's own answer, not a second static
             page_scroll: 0.0,
+            // `nav` is the transition publication and knows nothing about surfaces; the bar's own
+            // draw gets the answer from the dispatcher's page pass
+            // (`dispatch.rs`), which is the path that draws the wordmark.
+            surface_open: false,
         }
     }
     /// The bar's marked pill for `arg`, answered from the LIVE directory. See
     /// [`crate::ui::dispatch::Rig::strip_fallback`] for why the dispatcher has to ask at the commit
     /// rather than read the frame's capture.
     fn strip_fallback(&self, arg: &AppArg) -> Option<u32> {
+        if let Some((_, view)) = library_view_of(arg) {
+            return Some(crate::app::chrome::view_key(view));
+        }
         pill_of_arg(arg, self.directory.view()).and_then(|i| self.chrome.elem_at(i))
     }
     fn surface_scope(&mut self) -> Option<crate::ui::popover::host::Live> {
@@ -1336,7 +1508,7 @@ impl Rig<AppHost> for Bridge {
             views: AppViews { hubs: self.hubs.view(),
                 listing: self.listing.view(),
                 directory: self.directory.view(),
-                section_hubs: self.section_hubs.view(), search: self.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), session: &self.playback,
+                section_hubs: self.section_hubs.view(), search: self.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), playlists: self.stores.playlists_view(), session: &self.playback,
             },
             measure: &self.measure,
         }
@@ -1349,7 +1521,7 @@ impl Rig<AppHost> for Bridge {
             }
             let cx = parts.cx::<AppHost>(AppViews {
                 hubs: self.hubs.view(), listing: self.listing.view(), directory: self.directory.view(),
-                section_hubs: self.section_hubs.view(), search: self.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), session: &self.playback,
+                section_hubs: self.section_hubs.view(), search: self.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), playlists: self.stores.playlists_view(), session: &self.playback,
             }, &self.measure);
             return self.session.step(event, &cx, fx);
         }
@@ -1407,6 +1579,10 @@ impl Rig<AppHost> for Bridge {
             }
             AppMsg::Store(StoreCmd::Collection(command)) => {
                 self.collection_run(command.clone());
+                return Handled::Yes;
+            }
+            AppMsg::Store(StoreCmd::Playlists(command)) => {
+                self.playlists_run(command.clone());
                 return Handled::Yes;
             }
             AppMsg::Store(StoreCmd::ViewState(command)) => {
@@ -1538,6 +1714,7 @@ impl Bridge {
             AppFx::Content(req) => self.content_reqs.push((from, req, self.effect_return.clone())),
             AppFx::Home(req) => self.home_reqs.push((from, req, self.effect_return.clone())),
             AppFx::Library(req) => self.library_reqs.push((from, req, self.effect_return.clone())),
+            AppFx::Playlists(req) => self.playlists_reqs.push((from, req, self.effect_return.clone())),
             AppFx::Search(req) => self.search_reqs.push((from, req, self.effect_return.clone())),
             AppFx::Player(req) => self.player_reqs.push(req),
             AppFx::ItemMenu(req) => self.item_menu_reqs.push(req),
@@ -1619,6 +1796,7 @@ fn step_store(cmd: &StoreCmd, _cx: &Cx<'_, AppHost>, _fx: &mut Effects<'_, AppHo
         StoreCmd::Search(_) => unreachable!("Search is stepped by Bridge with its Browse directory"),
         StoreCmd::Person(_) => unreachable!("Person is stepped by Bridge's owned store"),
         StoreCmd::Collection(_) => unreachable!("Collection is stepped by Bridge's owned store"),
+        StoreCmd::Playlists(_) => unreachable!("Playlists is stepped by Bridge's owned store"),
         StoreCmd::ViewState(_) => unreachable!("ViewState is stepped by Bridge with its Browse owner"),
     }
 }
@@ -1945,9 +2123,7 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
         let position = home.grid_position::<AppHost>(focus, &cx);
         let (row, col) = position.map(|(r, c)| (r as i64, c as i64)).unwrap_or((-1, -1));
         let hf = match rig.chrome.focus(focus) {
-            crate::ui::widgets::TopFocus::Chip
-            | crate::ui::widgets::TopFocus::Gear
-            | crate::ui::widgets::TopFocus::Instance => -1,
+            crate::ui::widgets::TopFocus::Chip => -1,
             crate::ui::widgets::TopFocus::Pill(i) => -(i as i64 + 2),
             crate::ui::widgets::TopFocus::Away => focus.filter(|key| key.elem < 2).map_or(-1, |key| key.elem as i64),
         };
@@ -1985,11 +2161,15 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
         // group space (`SearchScreen::probe`'s doc), so asking the screen about them would just
         // be asking it about a `FocusKey` it has no group for and getting the same default back.
         let top = rig.chrome.focus(focus);
+        let on_bar_disc = focus.map(|k| k.elem).is_some_and(|elem| {
+            elem == crate::screens::registry::CHROME_SETTINGS_ELEM
+                || elem == crate::ui::dispatch::STRIP_BASE + 3
+        });
         let (zone, row, col, recent, card) = match top {
             crate::ui::widgets::TopFocus::Chip => ("Chip", -1i64, -1i64, -1i64, false),
-            crate::ui::widgets::TopFocus::Gear => ("Gear", -1i64, -1i64, -1i64, false),
-            crate::ui::widgets::TopFocus::Instance => ("Instance", -1i64, -1i64, -1i64, false),
             crate::ui::widgets::TopFocus::Pill(_) => ("Strip", -1i64, -1i64, -1i64, false),
+            // The bar's own Search/Settings discs are strip stops without a pill index.
+            crate::ui::widgets::TopFocus::Away if on_bar_disc => ("Strip", -1i64, -1i64, -1i64, false),
             crate::ui::widgets::TopFocus::Away => search.probe(focus),
         };
         let pill = match top { crate::ui::widgets::TopFocus::Pill(i) => i as i64, _ => -1 };
@@ -2057,9 +2237,7 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
             } else { out.push_str("- epwatched=-"); }
         }
         AppArg::Content(ContentArg::Person { .. }) => {
-            let filmography = d.nav.is_surface(owner)
-                && d.nav.entry(owner).is_some_and(|e| matches!(e.arg, AppArg::Content(ContentArg::Filmography { .. })));
-            let _ = write!(out, " card={} filmography={}", card as u8, filmography as u8);
+            let _ = write!(out, " card={}", card as u8);
             let item = instance.screen.as_any()
                 .and_then(|s| s.downcast_ref::<crate::screens::person::PersonScreen>())
                 .and_then(|s| s.focused_item(focus, &cx));
@@ -2183,12 +2361,11 @@ pub(crate) fn player_hud_policy(d: &Dispatcher<AppHost>) -> HudPolicy {
 /// the screen, but during playback that content routinely spans ~90% of the screen's width from
 /// the left safe margin — wide enough to reach every one of those panels' bottom-right-anchored
 /// rects — and on the player route it has always painted genuinely last, i.e. on TOP of them.
-/// `More` is the sharpest case: it carries the very "Stats for nerds" toggle this panel answers
-/// to, so drawing over it hid the control that turns the panel off (issue #163). The non-player
-/// routes never had this problem because `app/run.rs`'s other `diagnostics.draw()` call already
-/// sits UNDER that route's own popovers (the account/item menu carries the same toggle there) —
-/// this is the player route catching up to a rule the rest of the app already keeps, now that one
-/// of its own panels carries a control too.
+/// `More` was the sharpest case: it used to carry the very "Stats for nerds" toggle this panel
+/// answers to, so drawing over it hid the control that turned the panel off (issue #163). That row
+/// is gone (#494) and the panel has no product control at all now, but the rule stands on its own —
+/// a read-out painted over the panel you are operating is a defect whether or not the panel is the
+/// way to dismiss it.
 pub(crate) fn player_diagnostics_visible(d: &Dispatcher<AppHost>) -> bool {
     !player_overlay_up(d)
 }
@@ -2463,20 +2640,23 @@ pub(crate) fn nav_root_if_unsettled(d: &mut Dispatcher<AppHost>, arg: AppArg) {
 /// "outside the phase this asks nothing" needs no help from the function it is testing.
 pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut Bridge) {
     // The Jellyfin flavor's sign-in landing: a successful form attempt (first boot OR the Settings
-    // "quick connect" add) has installed the client and persisted the config. Reset the stores the
+    // "quick connect" add) installs the client and persists the config as it is taken. Reset the stores the
     // previous server filled and land on Home, the same reset the boot gate runs. With no Jellyfin
     // client in the build this arm is compiled out and `take_ready` is a jellyfin-only fn, so the
     // chain below is unchanged there.
     if crate::jellyfin::signin::take_ready() {
         crate::jellyfin::signin::set_add_mode(false);
+        // A server added from Settings is a page inside the Settings surface: dismiss the
+        // surface so the landing is Home, not the Settings family still showing the form.
+        dismiss_surfaces(pages);
         super::boot::activate_server_owned(bridge);
         nav_root_if_unsettled(pages, AppArg::Home);
         return;
     }
-    // Quick Connect's landing mirrors the password form's: the worker has installed the client
-    // and persisted the config, so reset the stores and land on Home.
+    // Quick Connect's landing mirrors the password form's, so reset the stores and land on Home.
     if crate::jellyfin::quick_connect::take_ready() {
         crate::jellyfin::quick_connect::set_add_mode(false);
+        dismiss_surfaces(pages);
         super::boot::activate_server_owned(bridge);
         nav_root_if_unsettled(pages, AppArg::Home);
         return;
@@ -2563,6 +2743,14 @@ pub(crate) fn nav_push_with_return(
 /// The Library's pill is its TYPE, and the argument carries none (which library the grid shows is
 /// the `browse` store's business): the answer is the section the store is pointing at, which
 /// `nav_tab`'s `LibraryCmd::Enter` has already aimed.
+/// The library view a page argument names, if it is one of a library's own listing pages.
+fn library_view_of(arg: &AppArg) -> Option<(crate::browse::SecKind, crate::collection::LibView)> {
+    match arg {
+        AppArg::Content(ContentArg::Collection(id)) => id.library_view(),
+        _ => None,
+    }
+}
+
 fn pill_of_arg(arg: &AppArg, directory: crate::stores::browse::DirectoryView<'_>) -> Option<usize> {
     use crate::app::chrome::{pill_of, Pill};
     match arg {
@@ -2629,6 +2817,24 @@ pub(crate) fn nav_tab(
     nav_peer(d, arg, ret);
 }
 
+/// **A tab of a library's own bar** (2026-12-14). `Main` re-enters the Library page for that
+/// kind; every other view selects its listing as a peer page, so switching tabs never deepens the
+/// history and Back from any of them returns where the library was entered from.
+pub(crate) fn nav_library_view(
+    d: &mut Dispatcher<AppHost>, rig: &mut Bridge,
+    kind: crate::browse::SecKind, view: crate::collection::LibView,
+    ret: Option<ReturnState<u32, PageMemory>>,
+) {
+    if view == crate::collection::LibView::Main {
+        rig.enter_library(kind);
+        nav_peer(d, AppArg::Library, ret);
+        return;
+    }
+    let arg = AppArg::Content(ContentArg::Collection(
+        crate::collection::CollectionRef::view(crate::jellyfin::SERVER_ID, kind, view)));
+    nav_peer(d, arg, ret);
+}
+
 /// A peer of Home: select that pill unless it is already the page on top.
 fn nav_peer(d: &mut Dispatcher<AppHost>, arg: AppArg, ret: Option<ReturnState<u32, PageMemory>>) {
     use crate::ui::screen::ScreenArg;
@@ -2666,7 +2872,9 @@ pub(crate) fn open_detail_from_card(
     sid: crate::registry::ServerId, rk: &str, season: Option<std::os::raw::c_int>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    open_detail_from(d, rig, sid, rk, season, ret, true);
+    // The pre-playback window is not armed by a poster press any more: the owner does not want
+    // a window between the page and the film.
+    open_detail_from(d, rig, sid, rk, season, ret, false);
 }
 
 fn open_detail_from(
@@ -2954,6 +3162,29 @@ pub(crate) fn host_frozen(d: &Dispatcher<AppHost>) -> bool {
     d.host_policy().0 == HostUpdate::Frozen
 }
 
+/// **Is the frame's top surface one that WEARS the shared bar?** Settings is opaque, so the host
+/// page underneath is frozen and the loop skips its chrome — but the bar the viewer sees is drawn
+/// by the dispatcher OVER the surface, and its capsule/chip springs are `Bridge::strip`'s. The
+/// frame loop asks this to keep stepping them: without it the bar drew a stale capsule and a
+/// remote focus standing on it lit nothing (owner, 2026-12-06).
+pub(crate) fn bar_surface_open(d: &Dispatcher<AppHost>) -> bool {
+    use crate::ui::screen::ScreenArg;
+    d.nav.modals.surfaces.iter().rev().any(|s| {
+        matches!(s.phase, crate::ui::containers::modal::Phase::Opening
+            | crate::ui::containers::modal::Phase::Open)
+            && s.entry.arg.chrome() == crate::ui::machine::Chrome::TabBar
+    })
+}
+
+/// **Is the shared bar on screen and live this frame, whoever wears it?** Its capsule, scroll and
+/// chip springs belong to the bar, not to the page under it: Settings opened from a film page
+/// wears the bar over a page that has none, and asking that page froze every pill.
+pub(crate) fn steps_shared_bar(d: &Dispatcher<AppHost>) -> bool {
+    use crate::ui::screen::ScreenArg;
+    bar_surface_open(d) || (!host_frozen(d)
+        && d.top_arg().is_some_and(|arg| arg.chrome() == crate::ui::machine::Chrome::TabBar))
+}
+
 /// The host page is REPLACED: the loop skips drawing it.
 pub(crate) fn host_replaced(d: &Dispatcher<AppHost>) -> bool {
     d.host_policy().1 == HostRender::Replaced
@@ -3184,6 +3415,8 @@ mod test_support;
 #[cfg(test)]
 #[path = "session_dispatch_tests.rs"]
 mod session_dispatch_tests;
+
+#[cfg(test)]
 
 #[cfg(test)]
 #[path = "home_retention_tests.rs"]

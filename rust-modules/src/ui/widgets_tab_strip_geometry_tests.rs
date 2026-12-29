@@ -4,50 +4,48 @@ use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
 
-/// **The bar's numbers ARE the second comp's, measured off its DOM at 1920x1080.**
+/// **The bar's numbers ARE the Litefin comp's, measured off its DOM at 1920x1080.**
 ///
-/// `#topbar { height:79px; padding:16px 48px }`, `#avatar` 46px at (48,16), `#mainnav` starting 20px
-/// to its right (114) with `gap:4px` and NO track (`#mainnav` has no background, border or
-/// padding, which is why `TAB_TRACK_PAD` is 0), its labelled buttons 43 tall at y 17.5 with
-/// `padding:10px 18px` around a 17px/600 label, the icon buttons 45x39, and the gear on the same
-/// line at 1760 with the clock right-aligned on the 48px margin.
-///
-/// The FIRST comp's numbers (`56` / `34.5` / `707.84` / a 59px track at 28) are gone on purpose:
-/// the owner replaced the comp, and this is the one place that says so.
+/// `header { height:112px; padding:0 72px; gap:40px }` with the pill group in a `padding:6px`
+/// track of `border-radius:22`, its buttons 60 tall at `padding:0 26px` around a 24px/500 label
+/// and a 26px icon, and the right group's discs 56px with a 16px gap and the clock on the 72px
+/// margin. The second comp's numbers (79 / 48 / 49 / no track) are gone on purpose: the owner
+/// replaced the comp, and this is the one place that says so.
 #[test]
 fn the_top_bar_is_the_supplied_mockups_own_geometry() {
-    assert_eq!(CHROME_MARGIN_X, 48.0);
-    assert_eq!(TOP_BAR_H, 79.0);
-    assert_eq!(TOP_BAR_LINE_Y, 16.0);
-    assert_eq!(TAB_ROW_X, 114.0);
-    assert_eq!(TAB_PILL_Y, 17.5);
-    assert_eq!(TAB_PILL_H, 43.0);
-    assert_eq!(TAB_TRACK_PAD, 0.0);
-    assert_eq!(TAB_GAP, 4.0);
-    assert_eq!(CHIP_D, 46.0);
-    let same = |r: Rect, x: f32, y: f32, w: f32, h: f32| {
-        (r.x - x).abs() < 0.01 && (r.y - y).abs() < 0.01 && (r.w - w).abs() < 0.01
-            && (r.h - h).abs() < 0.01
-    };
-    assert!(same(CHIP_FRAME, 48.0, 16.0, 46.0, 46.0), "chip {:?}", CHIP_FRAME);
-    assert!(
-        same(SETTINGS_GEAR_FRAME, 1760.0, 16.0, 46.0, 46.0),
-        "gear {:?}",
-        SETTINGS_GEAR_FRAME
-    );
-    // The clock's right edge is the same 48px margin the avatar's left edge is, mirrored.
-    let clock_right = crate::ui::consts::SCR_W - CHROME_MARGIN_X;
-    assert_eq!(clock_right, 1872.0);
-    assert_eq!(clock_right - CLOCK_W, 1824.0);
-    assert_eq!(SETTINGS_GEAR_FRAME.x + CHIP_D + CLOCK_GAP, 1824.0);
+    assert_eq!(CHROME_MARGIN_X, 72.0);
+    assert_eq!(TOP_BAR_H, 112.0);
+    assert_eq!(TOP_BAR_LINE_Y, 28.0);
+    assert_eq!(TAB_PILL_Y, 26.0);
+    assert_eq!(TAB_PILL_H, 60.0);
+    assert_eq!(TAB_TRACK_PAD, 6.0);
+    assert_eq!(TAB_GAP, 6.0);
+    assert_eq!(CHIP_D, 56.0);
 
-    // The row begins 20px right of the avatar and runs with no inset at all.
-    let widths = [91.72, 121.09, 99.41, 122.09, 104.0];
+    // The right group, from the margin inwards: clock, profile.
+    let clock_right = crate::ui::consts::SCR_W - CHROME_MARGIN_X;
+    assert_eq!(clock_right, 1848.0);
+    assert_eq!(clock_right - CLOCK_W, 1762.0);
+    assert_eq!(CHIP_FRAME.x + CHIP_D + CLOCK_GAP, 1762.0);
+    assert_eq!(CHIP_FRAME.y, TOP_BAR_LINE_Y);
+    assert_eq!(CHIP_FRAME.h, CHIP_D);
+
+    // The pill group is LEFT-aligned after the wordmark (owner, 2026-12-16: "falta alinear menu a
+    // la izquierda"): the track starts at TAB_SLOT_LEFT (72 + logo width + 40) and grows right.
+    let widths = [178.0, 214.0, 178.0, 240.0];
     let g = tab_geometry(&widths, 0.0);
-    assert!((g.clip.x - 114.0).abs() < 0.01, "row x {}", g.clip.x);
-    assert!((g.clip.y - 17.5).abs() < 0.01);
-    assert!((g.track.x - g.clip.x).abs() < 0.01, "no inset left of the row any more");
-    assert!((g.track.w - g.clip.w).abs() < 0.01, "and none around it");
+    assert!((g.track.x - TAB_SLOT_LEFT).abs() < 0.01, "track at {}", g.track.x);
+    assert!((g.clip.x - (TAB_SLOT_LEFT + TAB_TRACK_PAD)).abs() < 0.01);
+    assert!((g.clip.y - 26.0).abs() < 0.01);
+    assert!((g.track.y - 20.0).abs() < 0.01);
+    assert!((g.track.h - 72.0).abs() < 0.01);
+
+    // The bar's right-hand Search disc sits beside the profile chip (the profile chip opens the
+    // server/profile menu and the settings row); the separate settings disc is gone.
+    assert_eq!(SEARCH_DISC_FRAME.x, 1618.0);
+    assert_eq!(SEARCH_DISC_FRAME.x + SEARCH_DISC_FRAME.w + 16.0, CHIP_FRAME.x);
+    assert_eq!(SEARCH_DISC_FRAME.y, TOP_BAR_LINE_Y);
+    assert_eq!(SEARCH_DISC_FRAME.w, 56.0);
 }
 
 #[test]
@@ -59,7 +57,7 @@ fn keyed_tab_geometry_uses_the_same_centered_lattice_for_draw_and_target() {
     tab_members_at(&widths, &keys, 17.0, 43.0, &mut members);
     assert_eq!(members.iter().map(|m| m.elem).collect::<Vec<_>>(), keys);
     let content = widths.iter().sum::<f32>() + 2.0 * TAB_GAP;
-    let left = TAB_ROW_X;
+    let left = tab_geometry(&widths, 0.0).clip.x;
     assert_eq!(members[0].drawn.x, left - 17.0);
     assert_eq!(members[0].target.x, left - 43.0);
     for (i, member) in members.iter().enumerate() {
@@ -97,16 +95,20 @@ fn tab_geometry_is_shared_by_paint_members_and_clipping() {
 /// control family draws its icons in. The owner's 2026-11-10 pass made Inicio and Favoritos marks
 /// too, so this is no longer "the last pill is the Search icon".
 #[test]
-fn captured_tab_labels_measure_words_and_give_every_mark_a_square_pill() {
+fn captured_tab_labels_measure_words_and_a_mark_widens_its_pill_by_the_glyph() {
     use super::*;
-    let labels = vec![String::new(), "Фильмы".into(), "Movies".into(), String::new()];
+    let labels = vec!["Inicio".to_string(), "Фильмы".into(), "Movies".into(), "Buscar".to_string()];
     let icons = [Some(crate::ui::icons::Icon::Home), None, None, Some(crate::ui::icons::Icon::Search)];
     let (words, widths) = tab_metrics_from(&labels, &icons, |s| s.to_bytes().len() as f32 * 7.0);
     assert_eq!(words.len(), labels.len());
-    assert_eq!(widths[0], TAB_ICON_PILL_W, "the house is a mark");
+    // **Litefin gives every destination a mark AND its word** (the previous comp drew the mark
+    // alone), so a marked pill is the glyph, the 12px air and the label, plus the same padding as
+    // an unmarked one.
+    let marked = |n: usize| TAB_ICON_D + TAB_ICON_GAP + n as f32 * 7.0 + 2.0 * TAB_PILL_PAD;
+    assert_eq!(widths[0], marked(6), "Inicio: house + word");
     assert_eq!(widths[1], "Фильмы".len() as f32 * 7.0 + 2.0 * TAB_PILL_PAD);
     assert_eq!(widths[2], 6.0 * 7.0 + 2.0 * TAB_PILL_PAD);
-    assert_eq!(widths[3], TAB_ICON_PILL_W, "the magnifier is a mark");
+    assert_eq!(widths[3], marked(6), "Buscar: magnifier + word");
     assert_eq!(words[1].to_bytes(), "Фильмы".as_bytes());
 }
 
@@ -158,17 +160,15 @@ fn continuous_document_rail_tracks_both_ends_and_disappears_when_content_fits() 
     assert_eq!(continuous_rail_geom(0.0, 300.0, 300.0), None);
 }
 
-/// **The chip's frame and its hit test are one rect, and it really does sit LEFT of the pills.**
+/// **The chip's frame and its hit test are one rect, and it is the bar's RIGHTMOST stop.**
 ///
 /// Both halves matter and neither is visible in a diff. The hit test is what makes the chip
-/// clickable on all three screens that draw it (it was Home's alone, recorded at Home's draw),
-/// so it must address exactly the rect the draw uses. And the D-pad rule every one of those
-/// screens now adopts — ◀ off the FIRST pill reaches the chip, ▶ walks back — is only sane
-/// while the chip is genuinely the bar's leftmost thing: [`TAB_SIDE_CLEAR`] is the margin that
-/// keeps the CENTRED strip off it, and a strip that grew far enough left to overlap would make
-/// the walk cross two controls occupying one place.
+/// clickable on all three screens that draw it, so it must address exactly the rect the draw uses.
+/// Litefin moved the profile from the left end to the right group, so the walk that used to run
+/// "◀ off the first pill reaches the chip" now ends at the last pill and the arrows carry on into
+/// the discs.
 #[test]
-fn the_profile_chip_is_hit_where_it_is_drawn_and_sits_left_of_the_pills() {
+fn the_profile_chip_is_hit_where_it_is_drawn_and_is_the_rightmost_stop() {
     let r = CHIP_FRAME;
     assert!(
         profile_chip_at(r.cx(), r.cy()),
@@ -179,22 +179,23 @@ fn the_profile_chip_is_hit_where_it_is_drawn_and_sits_left_of_the_pills() {
         "…and a pixel outside it is not"
     );
     assert!(!profile_chip_at(r.cx(), r.y + r.h + 1.0), "…on either axis");
-    // It stands on the bar's own 16px line, and the row starts 20px to its right: the second comp
-    // has no band to centre a control in any more, so the 46px disc IS the line's height.
     assert_eq!(r.y, TOP_BAR_LINE_Y);
-    assert_eq!(r.x + r.w + 20.0, TAB_ROW_X);
-    assert_eq!(r.h, 46.0);
     assert_eq!(r.h, CHIP_D);
+    // clock, then the margin, to its right.
+    assert_eq!(
+        r.x + r.w + CLOCK_GAP + CLOCK_W,
+        crate::ui::consts::SCR_W - CHROME_MARGIN_X
+    );
 
-    // the widest strip the row will ever lay out still starts to the chip's right: the row is
-    // anchored at `TAB_ROW_X`, not centred, so this is now a property of that one number.
+    // The widest strip the row will ever lay out still ends left of the chip.
     for n in 1..=16usize {
-        let _ = widths_for(n);
-        let row_l = TAB_ROW_X - TAB_TRACK_PAD;
+        let widths = widths_for(n);
+        let g = tab_geometry(&widths, 0.0);
+        let track_right = g.track.x + g.track.w;
         assert!(
-            row_l >= r.x + r.w,
-            "n={n}: the row reaches x={row_l}, over a chip ending at {}",
-            r.x + r.w
+            track_right <= r.x,
+            "n={n}: the track reaches x={track_right}, over a chip starting at {}",
+            r.x
         );
     }
 }

@@ -181,6 +181,10 @@ type a hash, a size, a file list, a `DT_NEEDED` entry or a firmware verdict into
 Commit both in the same commit as the version bump. CI publishes the body from the first and
 completes the second.
 
+**Bring the translations up to date in the same pass.** `python3 ci/check-translations.py` lists
+every message whose English text changed since it was translated, and the release run refuses to tag
+while one is left. `docs/localization.md` has the steps.
+
 Grade either one while you are writing it, with no package staged and before any bump:
 
 ```sh

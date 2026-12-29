@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, VecDeque};
 struct Tape {
     active: bool,
     replay: bool,
-    credits: Option<u32>,
     admissions: VecDeque<Value>,
     supplied: VecDeque<Value>,
     requests: Vec<Value>,
@@ -19,13 +18,11 @@ struct Tape {
 }
 thread_local! { static TAPE: RefCell<Tape> = RefCell::new(Tape::default()); }
 
-pub(crate) fn init(initial: &super::Initial, replay: bool) {
-    TAPE.with(|t| *t.borrow_mut() = Tape { active: true, replay,
-        credits: initial.content.as_ref().map(|v| v.personcredits), ..Default::default() });
+pub(crate) fn init(replay: bool) {
+    TAPE.with(|t| *t.borrow_mut() = Tape { active: true, replay, ..Default::default() });
 }
 pub(crate) fn active() -> bool { TAPE.with(|t| t.borrow().active) }
 pub(crate) fn replaying() -> bool { TAPE.with(|t| t.borrow().active && t.borrow().replay) }
-pub(crate) fn credits() -> Option<u32> { TAPE.with(|t| t.borrow().credits) }
 pub(crate) fn begin(admissions: VecDeque<Value>, results: VecDeque<Value>) {
     TAPE.with(|t| {
         let mut t = t.borrow_mut();
@@ -56,7 +53,7 @@ pub(crate) fn admit(request: Value, launch: impl FnOnce() -> bool) -> bool {
             let key = request["slot"].as_u64().and_then(|v| u32::try_from(v).ok())
                 .zip(request["gen"].as_u64().and_then(|v| u32::try_from(v).ok()));
             if let Some(key) = key {
-                if t.person.values().copied().sum::<u32>() >= 4 * (crate::registry::MAX_SERVERS * 3 + 2) as u32 {
+                if t.person.values().copied().sum::<u32>() >= 4 * (crate::registry::MAX_SERVERS * 3 + 1) as u32 {
                     t.failure = Some("person admission evidence capacity exceeded");
                 } else { *t.person.entry(key).or_default() += 1; }
             } else { t.failure = Some("invalid person admission binding"); }
@@ -210,6 +207,10 @@ pub(crate) fn validate_result(value: &Value) -> Result<(crate::stores::StoreId, 
             crate::collection::validate_record(slot, &value["data"])?;
             crate::stores::StoreId::Collection
         }
+        Some("playlists") => {
+            crate::playlists::validate_record(slot, &value["data"])?;
+            crate::stores::StoreId::Playlists
+        }
         _ => return Err("unsupported content result"),
     };
     Ok((store, slot))
@@ -238,7 +239,7 @@ pub(crate) fn validate_admission(value: &Value, client: u32) -> Result<(), &'sta
             && r["sid"] == 0 && r["client"] == client && r["rk"].as_str().is_some_and(|s| !s.is_empty()) => {}
         Some("person") => {
             let slot = r["slot"].as_u64().ok_or("invalid person admission slot")?;
-            if slot >= (crate::registry::MAX_SERVERS * 3 + 2) as u64
+            if slot >= (crate::registry::MAX_SERVERS * 3 + 1) as u64
                 || !r["guid"].is_string() || r["arg"].as_array().is_none_or(|v|
                     v.is_empty() || v.iter().any(|v| !v.is_string())) {
                 return Err("invalid person admission");
@@ -252,6 +253,9 @@ pub(crate) fn validate_admission(value: &Value, client: u32) -> Result<(), &'sta
             }
         }
         Some("collection") if keys(r, &["store","slot","gen","sid","client","job"])
+            && r["slot"] == 0 && r["sid"].as_u64().is_some()
+            && r["client"].as_u64().is_some() && r["job"].is_object() => {}
+        Some("playlists") if keys(r, &["store","slot","gen","sid","client","job"])
             && r["slot"] == 0 && r["sid"].as_u64().is_some()
             && r["client"].as_u64().is_some() && r["job"].is_object() => {}
         _ => return Err("unsupported content admission"),
@@ -283,24 +287,22 @@ mod tests {
     fn p2_person_slot_kinds_are_exhaustive_and_duplicate_mail_is_rejected() {
         let _guard = crate::testlock::serial();
         let last_local = (crate::registry::MAX_SERVERS * 3) as u32;
-        for slot in 0..last_local + 2 {
+        for slot in 0..last_local + 1 {
             // The K_RESOLVE slots accept NOTHING: their fetch went with the retired read layer, and
             // the `Resolve` mail kind no longer deserializes at all.
             let expected = if slot == last_local { "Profile" }
-                else if slot == last_local + 1 { "Credits" }
                 else { ["", "Media", "Roles"][(slot % 3) as usize] };
-            for kind in ["Resolve", "Media", "Roles", "Profile", "Credits"] {
+            for kind in ["Resolve", "Media", "Roles", "Profile"] {
                 let data = json!({"gen":7,"what":{kind:null}});
                 assert_eq!(crate::person::validate_record(slot, &data).is_ok(), kind == expected,
                     "slot={slot}, kind={kind}");
             }
         }
-        let initial = super::super::Initial::synthetic_home(1, 32498, None).unwrap();
-        init(&initial, true);
-        let slot = last_local + 1;
+        init(true);
+        let slot = last_local;
         let request = json!({"store":"person","slot":slot,"gen":7,"arg":["person"],"guid":"guid"});
         let result = json!({"kind":"content","store":"person","slot":slot,
-            "data":{"gen":7,"what":{"Credits":null}}});
+            "data":{"gen":7,"what":{"Profile":null}}});
         begin([json!({"content_resource":true,"request":request,"admitted":true})].into(),
             [result.clone(), result].into());
         assert!(admit(request, || panic!("replay launched worker")));
@@ -314,15 +316,14 @@ mod tests {
     #[test]
     fn p2_person_null_variant_mutation_cannot_be_graded() {
         let _guard = crate::testlock::serial();
-        let initial = super::super::Initial::synthetic_home(1, 32498, None).unwrap();
-        let slot = (crate::registry::MAX_SERVERS * 3 + 1) as u32;
+        let slot = (crate::registry::MAX_SERVERS * 3) as u32;
         let request = json!({"store":"person","slot":slot,"gen":7,"arg":["person"],"guid":"guid"});
         let admission = json!({"content_resource":true,"request":request,"admitted":true});
         for (kind, gen, admitted, valid) in [
-            ("Credits", 7, true, true), ("Roles", 7, true, false),
-            ("Credits", 8, true, false), ("Credits", 7, false, false),
+            ("Profile", 7, true, true), ("Roles", 7, true, false),
+            ("Profile", 8, true, false), ("Profile", 7, false, false),
         ] {
-            init(&initial, true);
+            init(true);
             let mut answer = admission.clone();
             answer["admitted"] = json!(admitted);
             let data = json!({"gen":gen,"what":{kind:null}});

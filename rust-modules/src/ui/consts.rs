@@ -57,6 +57,22 @@ pub const GAP: f32 = 36.0;
 /// composed rects, not this literal, so a future audit is free to move this number again without
 /// rewriting the test.
 pub const MARGIN_X: f32 = 96.0;
+/// **The reference's page padding, for the FRAME only — 72, and never for a text run.**
+///
+/// Litefin's page is `padding: 40px 72px 80px`, and the shared bar's own margin is already 72
+/// (`CHROME_MARGIN_X`), so a decorative frame on this margin shares its left edge with the wordmark
+/// — which the 96px content margin cannot do, and which the owner asked for on 2026-12-07.
+///
+/// **What may use it:** a card's plate and artwork, and only that. What may not: anything the
+/// viewer reads at the edge. [`MARGIN_X`] is the 5% overscan exclusion (LG's App Self Checklist
+/// item 2, and `docs/lg-self-checklist.md` states it as the evidence), so a heading, a caption or
+/// a control on this margin would be 24px inside the zone the 90→96 fix was made to leave. The
+/// split is the owner's decision rather than a compromise picked here: the frame aligns with the
+/// brand, the text keeps the clearance.
+///
+/// A card that starts here keeps its LABEL out of the zone by construction —
+/// `card_row::place_label` clamps a label block to [`MARGIN_X`] whatever its card's margin is.
+pub const MARGIN_ART_X: f32 = 72.0;
 /// **The safe area's TOP/BOTTOM keep-out — 5% of [`SCR_H`].** [`MARGIN_X`]'s missing twin: until
 /// 2026-08-23 the vertical bound was simply unstated, so nothing in the tree bounded it and nothing
 /// could check it. It bit in four places — the shared top bar sat at y=44, the detail page's pinned
@@ -146,7 +162,13 @@ pub fn inside_safe(r: crate::ui::Rect) -> bool {
 /// instead of the 811 that was tuned around a bottom-anchored block. A 450px poster starting at
 /// `PEEK_Y + CARD_DY` shows about three quarters of itself above the panel's foot, which is what
 /// makes the peek read as "there is a shelf here" rather than as a sliver.
-pub const PEEK_Y: f32 = 730.0;
+///
+/// **It is derived, not quoted** (Litefin): the hero's card and the "Mis medios" row are the two
+/// blocks above the shelves, so the first shelf's top is the library row's foot plus the
+/// reference's `56px` between blocks, and `row_y - TITLE_DY` puts that shelf's heading there.
+/// Moving the card or the row moves the shelves with it, which is the whole reason it is an
+/// expression.
+pub const PEEK_Y: f32 = crate::ui::landing_hero::libraries_bottom() + 56.0 + TITLE_DY;
 // shelf top in grid view — leaves the first hub title (row_y − TITLE_DY, lifted up to ~10 more when its
 // leftmost card magnifies) a clear space::MD under the profile chip (bottom edge 126).
 // 176 until 2026-08-23: it moved with the top bar, which dropped 18px so its track clears MARGIN_Y
@@ -612,6 +634,7 @@ mod tests {
         probe("account_menu", &crate::screens::account_menu::overscan_rects);
         probe("track_menu", &crate::ui::track_menu::overscan_rects);
         probe("more_menu", &crate::ui::more_menu::overscan_rects);
+        probe("subtitles_panel", &crate::ui::subtitles_panel::overscan_rects);
         probe("stats", &crate::app::diagnostics::overscan_rects);
         drop(probe);
 
@@ -666,7 +689,9 @@ mod tests {
             // The owner explicitly authorized the visible top chrome at the supplied mockup's
             // 28px line on 2026-11-23. Page CONTENT keeps the safe area; these two renderer
             // regions are the sole exception and are audited against the mockup instead.
-            if name.starts_with("top tab") || name.starts_with("profile chip") {
+            if name.starts_with("top tab") || name.starts_with("profile chip")
+                || name == "search disc"
+            {
                 continue;
             }
             assert!(

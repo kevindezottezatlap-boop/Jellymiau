@@ -104,9 +104,9 @@ fn menu_side_actions_keep_source_sort_and_filter_row_identity() {
     ];
     sort.apply_draft(sort_draft(&sorts, 0, false));
     let sort_key = sort.rows[1].key;
-    let mut filter = LibraryMenu::new(EntryId(7), menu_arg(LibraryMenuKind::Filter, [0; 4]));
-    filter.apply_draft(filter_draft(false, None, true));
-    let filter_key = filter.rows[0].key;
+    let mut filter = LibraryMenu::new(EntryId(7), menu_arg(LibraryMenuKind::Genre, [0; 4]));
+    filter.apply_draft(genre_draft(&[crate::browse::GenreEntry { id: "g1".into(), title: "Drama".into() }], &[]));
+    let filter_key = filter.rows[1].key;
     let (groups, sections) = source_sections();
     let mut sources = LibraryMenu::new(EntryId(7), menu_arg(LibraryMenuKind::Sources, [0; 4]));
     sources.apply_draft(source_draft(11, 0, &groups, &sections));
@@ -114,7 +114,7 @@ fn menu_side_actions_keep_source_sort_and_filter_row_identity() {
 
     with_cx(|cx| {
         assert!(matches!(sort.rows.iter().find(|row| row.key == sort_key).map(|row| &row.action), Some(Action::Edit(QueryEdit::Sort { key, desc: true })) if key == "addedAt"));
-        assert!(matches!(filter.rows.iter().find(|row| row.key == filter_key).map(|row| &row.action), Some(Action::Edit(QueryEdit::Unwatched(true)))));
+        assert!(matches!(filter.rows.iter().find(|row| row.key == filter_key).map(|row| &row.action), Some(Action::Edit(QueryEdit::Genre(Some(id)))) if id == "g1"));
         assert!(matches!(sources.rows.iter().find(|row| row.key == source_key).map(|row| &row.action), Some(Action::Select(SectionAddress { sid, section: 7, .. })) if *sid == ServerId::from_raw(2)));
         assert!(<LibraryMenu as Focusable<HostFixture>>::place(&sort, &sort_key, cx, At::Drawn).is_some());
         assert!(<LibraryMenu as Focusable<HostFixture>>::place(&filter, &filter_key, cx, At::Drawn).is_some());
@@ -147,12 +147,10 @@ fn menu_side_actions_keep_source_sort_and_filter_row_identity() {
         assert!(output.iter().any(|effect| matches!(
             &effect.fx,
             Fx::Deliver(_, Delivery::Screen(ScreenEvent::App(AppMsg::LibraryEdit {
-                edit: QueryEdit::Unwatched(true), ..
-            })))
+                edit: QueryEdit::Genre(Some(id)), ..
+            }))) if id == "g1"
         )));
-        assert!(!output
-            .iter()
-            .any(|effect| matches!(effect.fx, Fx::Nav(NavOp::Dismiss(_)))));
+        assert!(output.iter().any(|effect| matches!(effect.fx, Fx::Nav(NavOp::Dismiss(_)))));
 
         output.clear();
         sources.step(
@@ -249,6 +247,12 @@ fn open_sources_refreshes_metadata_once_then_settles() {
     assert_eq!(menu.rows[0].key, first_key, "an unchanged open source menu settles");
     let first_selection = menu.table.sel;
     assert_eq!(menu.draft_rebuilds, 1);
+    // What settling used to mean here was only that the draft was not APPLIED twice: the stamp
+    // is compared after the fact, so the second Tick still materialised every Section and Row,
+    // and for this kind a clone of the whole source table, before being thrown away. A Tick
+    // arrives every frame while the popover is open, so that was per-frame allocation on the
+    // frame thread. Now the publications are asked first and no draft is built at all (#585).
+    assert_eq!(menu.drafts_built, 1, "a Tick that moved nothing builds no draft");
 
     {
         let mut browse = stores.browse.borrow_mut();
@@ -262,10 +266,84 @@ fn open_sources_refreshes_metadata_once_then_settles() {
     assert_ne!(menu.stamp, first_stamp, "source metadata refresh rebuilds the open menu");
     assert_eq!(menu.rows[0].key, first_key, "refresh preserves the row identity");
     assert_eq!(menu.draft_rebuilds, 2);
+    assert_eq!(menu.drafts_built, 2, "a publication that moved does build one");
     let changed_stamp = menu.stamp.clone();
     effects(&mut menu, &cx_changed);
     assert_eq!(menu.stamp, changed_stamp, "the changed source menu settles after one rebuild");
     assert_eq!(menu.rows[0].key, first_key);
     assert_eq!(menu.table.sel, first_selection);
     assert_eq!(menu.draft_rebuilds, 2);
+    assert_eq!(menu.drafts_built, 2, "and settles without building another");
+}
+
+/// The Géneros panel is the expensive one: its draft allocates a `String` per genre, so the
+/// cost of drafting per Tick was proportional to the library's genre count.
+#[test]
+fn an_open_genre_menu_drafts_once_per_change_not_once_per_tick() {
+    let _guard = crate::testlock::serial();
+    let session = crate::server::session::TempSession::new("menu-genre-draft-contract");
+    session.watching("u-menu-genre-draft-contract");
+    let stores = crate::stores::Stores::default();
+    stores.browse.borrow_mut().seed_two_source_table_for_test();
+    stores.browse_run(crate::stores::browse::BrowseCmd::SetCur(0));
+    let measure = FixtureMeasure;
+    let mut directory = crate::stores::browse::DirectorySnapshot::default();
+    let publication = stores.capture_browse(&mut directory);
+    let hubs = publication.section_hubs;
+    let genres = |titles: &[&str]| {
+        titles.iter().map(|title| crate::browse::GenreEntry {
+            id: title.to_lowercase(),
+            title: (*title).to_string(),
+        }).collect::<Vec<_>>()
+    };
+    let base = publication.listing;
+    let listing = base.clone().with_genres(genres(&["Acción", "Comedia", "Drama"]));
+
+    let mut menu = LibraryMenu::new(EntryId(7), menu_arg(LibraryMenuKind::Genre, [0; 4]));
+    let mut output = Vec::new();
+    let mut present = crate::ui::present::Present::new();
+    let mut tick = |menu: &mut LibraryMenu, cx: &Cx<'_, HostFixture>| {
+        menu.step(
+            &ScreenEvent::Tick(Tick { ms: 1, dt_us: 16_000 }),
+            cx,
+            &mut Effects::new(&mut output, MachineId::Instance(crate::ui::machine::InstanceId(7)), &mut present),
+        );
+    };
+
+    let cx = source_cx(&listing, &directory, &hubs, &measure, Tick { ms: 1, dt_us: 16_000 });
+    tick(&mut menu, &cx);
+    let settled = menu.stamp.clone();
+    assert_eq!(menu.drafts_built, 1);
+    for _ in 0..30 {
+        tick(&mut menu, &cx);
+    }
+    assert_eq!(menu.stamp, settled);
+    assert_eq!(
+        menu.drafts_built, 1,
+        "thirty frames of an untouched panel build no further drafts"
+    );
+
+    // A genre arriving is a new list, so the handle changes and the draft is built again.
+    let grown = base.clone()
+        .with_genres(genres(&["Acción", "Comedia", "Drama", "Terror"]));
+    let cx_grown = source_cx(&grown, &directory, &hubs, &measure, Tick { ms: 2, dt_us: 16_000 });
+    tick(&mut menu, &cx_grown);
+    assert_eq!(menu.drafts_built, 2, "a new genre list does build one");
+    assert_ne!(menu.stamp, settled, "and the rows change with it");
+    tick(&mut menu, &cx_grown);
+    assert_eq!(menu.drafts_built, 2, "then settles again");
+
+    // The honest limit of comparing handles: an identical list published afresh is a different
+    // handle, so one draft is built and the stamp then says the rows did not move. That costs a
+    // frame, not a frame each, which is the whole point.
+    let republished = base.clone()
+        .with_genres(genres(&["Acción", "Comedia", "Drama", "Terror"]));
+    let cx_republished =
+        source_cx(&republished, &directory, &hubs, &measure, Tick { ms: 3, dt_us: 16_000 });
+    let grown_stamp = menu.stamp.clone();
+    let grown_rebuilds = menu.draft_rebuilds;
+    tick(&mut menu, &cx_republished);
+    assert_eq!(menu.drafts_built, 3, "a fresh handle with equal content builds one draft");
+    assert_eq!(menu.stamp, grown_stamp, "whose stamp then says nothing moved");
+    assert_eq!(menu.draft_rebuilds, grown_rebuilds, "so no rows are rebuilt");
 }

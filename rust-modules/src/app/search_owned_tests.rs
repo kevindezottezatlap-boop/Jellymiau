@@ -289,15 +289,28 @@ fn owned_search_wheel_scrolls_without_moving_focus_and_dpad_reveals_again() {
         let cx = parts.cx::<AppHost>(rig.views_with(crate::route::idle_session_for_test()), &rig.measure);
         d.top_screen().unwrap().place(&field.elem, &cx, At::Drawn).unwrap().rest_rect.y
     };
+    let shelf_y = |d: &Dispatcher<AppHost>, rig: &Bridge| {
+        let parts = CxParts { tick: tick(0), press: Default::default(),
+            focus: d.input.engine.read(InputOwner::Entry(field.entry)), owner: InputOwner::Entry(field.entry) };
+        let cx = parts.cx::<AppHost>(rig.views_with(crate::route::idle_session_for_test()), &rig.measure);
+        let mut out = Vec::new();
+        d.top_screen().unwrap().groups(&cx, &mut out);
+        out.iter().map(|g| g.extent.y).fold(f32::NEG_INFINITY, f32::max)
+    };
     // The wheel's premise is the panel DOWN (the fork mounts it up, PR #29): dismiss it
     // first, exactly as the user would.
     frame(&mut d, &mut rig, AppArg::Search, tick(1), script_key(Key::Back, tick(1)));
     let before = field_y(&d, &rig);
+    let shelves_before = shelf_y(&d, &rig);
     frame(&mut d, &mut rig, AppArg::Search, tick(1), vec![InputEvent { at: tick(1), source: Source::Sdl,
         kind: InputKind::Wheel { dy: -1.0 } }]);
     for i in 2..80 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
     assert_eq!(d.focus(), Some(field));
-    assert!(field_y(&d, &rig) < before - 10.0, "wheel motion persists after the next Tick");
+    // **The results travel and the ASIDE does not.** The wheel moves the shelves (the reference's
+    // scrolling column), and since the field became a fixed member of the aside it no longer rides
+    // that scroll — the old assertion here was that the field itself moved up.
+    assert_eq!(field_y(&d, &rig), before, "the aside stands still under the wheel");
+    assert!(shelf_y(&d, &rig) < shelves_before - 10.0, "wheel motion persists after the next Tick");
     {
         let parts = CxParts { tick: tick(79), press: Default::default(), focus: Default::default(),
             owner: InputOwner::Entry(field.entry) };
@@ -311,12 +324,12 @@ fn owned_search_wheel_scrolls_without_moving_focus_and_dpad_reveals_again() {
     frame(&mut d, &mut rig, AppArg::Search, tick(81), script_key(Key::Up, tick(81)));
     for i in 82..160 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
     assert_eq!(d.focus(), Some(field));
-    assert!((field_y(&d, &rig) - before).abs() < 0.5, "D-pad focus reveals the field again");
+    assert_eq!(field_y(&d, &rig), before, "D-pad focus leaves the aside where it is");
     frame(&mut d, &mut rig, AppArg::Search, tick(160), script_key(Key::Ok, tick(160)));
     frame(&mut d, &mut rig, AppArg::Search, tick(161), vec![InputEvent { at: tick(161), source: Source::Sdl,
         kind: InputKind::Wheel { dy: -1.0 } }]);
     for i in 162..200 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
-    assert!((field_y(&d, &rig) - before).abs() < 0.5, "the keyboard's editing flow stays parked");
+    assert_eq!(field_y(&d, &rig), before, "the keyboard's editing flow stays parked");
 }
 
 #[test]
@@ -716,11 +729,11 @@ fn owned_search_return_memory_reconstructs_positions_with_a_query_guard() {
 }
 
 /// Legacy `ui/search/mod.rs`'s `the_strip_is_a_zone_with_its_own_cursor` and
-/// `the_profile_chip_is_the_bars_leftmost_stop`, on the shared container: Search no longer keeps
+/// the profile chip's stop at the end of the bar, on the shared container: Search no longer keeps
 /// a strip cursor of its own — `TabContainer` publishes the members and the focus engine walks
 /// them — so what is left to grade is the seam. ▲ from the field lands under OUR pill (the one the
-/// screen is drawn as selected on), ◀ walks to the profile chip at the left end and cannot
-/// underflow it, ▶ comes back onto the first pill, and ▼ off the bar is the field again.
+/// screen is drawn as selected on), ▶ walks to the profile chip beside it and stops there,
+/// ◀ walks back to Home at the left end and stops there, and ▼ off the bar is the field again.
 #[test]
 fn owned_search_walks_the_shared_strip_to_the_chip_and_back_to_the_field() {
     let _serial = crate::testlock::serial();
@@ -737,15 +750,16 @@ fn owned_search_walks_the_shared_strip_to_the_chip_and_back_to_the_field() {
     assert_eq!(d.focus().map(|key| key.elem), Some(base + 3),
         "▲ lands under the pill the screen is drawn as selected on");
 
-    for i in 2..10 {
+    for i in 2..4 {
+        frame(&mut d, &mut rig, AppArg::Search, tick(i), script_key(Key::Right, tick(i)));
+        assert_eq!(d.focus().map(|key| key.elem), Some(base + 4),
+            "▶ reaches the profile chip drawn beside Search and stops there rather than wrapping");
+    }
+    for i in 4..11 {
         frame(&mut d, &mut rig, AppArg::Search, tick(i), script_key(Key::Left, tick(i)));
     }
-    assert_eq!(d.focus().map(|key| key.elem), Some(base + 4),
-        "◀ walks the pills to the profile chip at the left end and stops there rather than wrapping");
-
-    frame(&mut d, &mut rig, AppArg::Search, tick(10), script_key(Key::Right, tick(10)));
     assert_eq!(d.focus().map(|key| key.elem), Some(base),
-        "▶ walks from the chip onto the first pill, Home");
+        "◀ walks the whole bar to Home at the left end and stops there");
 
     frame(&mut d, &mut rig, AppArg::Search, tick(11), script_key(Key::Down, tick(11)));
     assert_eq!(d.focus(), Some(field), "▼ off the bar lands on the field, whatever pill it was on");
@@ -1058,6 +1072,6 @@ fn owned_search_content_probe_reports_zone_row_col_pill_and_card_as_focus_moves(
     for i in 21..30 { frame(&mut d, &mut rig, AppArg::Search, tick(i), vec![]); }
     let on_strip = content_probe(&d, &rig);
     assert!(on_strip.contains("zone=Strip"), "Up from the field must reach the shared strip: {on_strip}");
-    assert!(on_strip.contains(" row=-1 col=-1 recent=-1 pill=2 card=0 "),
-        "the Search pill (Home, Favorites, Search — no library tabs seeded here) sits at index 2, off this screen's own groups: {on_strip}");
+    assert!(on_strip.contains(" row=-1 col=-1 recent=-1 pill=-1 card=0 "),
+        "the bar's own Search/Settings disc is a strip stop, not a pill, and off this screen's own groups: {on_strip}");
 }

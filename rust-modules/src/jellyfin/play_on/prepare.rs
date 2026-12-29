@@ -50,13 +50,13 @@ pub(super) fn from_dto(
     )?;
     let audio_sid = match request.audio_stream_index {
         None => 0,
-        Some(index) if index > 0 => i64::from(index),
+        Some(index) if index >= 0 => crate::metadata::stream_id_of(index),
         Some(_) => return None,
     };
     let sub_sid = match request.subtitle_stream_index {
         None => -1,
         Some(-1) => 0,
-        Some(index) if index >= 0 => i64::from(index),
+        Some(index) if index >= 0 => crate::metadata::stream_id_of(index),
         Some(_) => return None,
     };
     Some(PreparedPlay {

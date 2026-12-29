@@ -230,15 +230,12 @@ impl SearchScreen {
     }
 
     fn activate<H: SearchLike>(&mut self, elem: u32, held: bool, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
-        if elem == crate::ui::dispatch::STRIP_BASE + 7 {
-            fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::AccountSettings)));
-            return Handled::Yes;
-        }
-        if elem == crate::ui::dispatch::STRIP_BASE + 8 {
-            fx.push(Fx::App(AppFx::Loop(super::registry::LoopReq::AccountSettings)));
-            return Handled::Yes;
-        }
         if let Some(tab) = elem.checked_sub(crate::ui::dispatch::STRIP_BASE) {
+            if tab == 8 {
+                self.keyboard(false, true, fx);
+                fx.push(Fx::App(AppFx::Loop(crate::screens::registry::LoopReq::AccountSettings)));
+                return Handled::Yes;
+            }
             let request = match tab {
                 0 => SearchReq::Tab(HomeTab::Home), 1 => SearchReq::Tab(HomeTab::Movies),
                 2 => SearchReq::Tab(HomeTab::Shows), 3 => return Handled::Yes,
@@ -590,13 +587,13 @@ fn group(id: GroupId, kind: GroupKind, len: usize, extent: Rect, elem: ElemKind,
 
 impl<H: SearchLike> Focusable<H> for SearchScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        let field = Rect::new(layout::FIELD.x, layout::FIELD.y - self.scroll_target, layout::FIELD.w, layout::FIELD.h);
+        let field = layout::FIELD;
         out.push(group(FIELD_GROUP, GroupKind::Row { wrap: false }, 1, field, ElemKind::Bare, Seat::First));
         if !self.recents.is_empty() {
             out.push(group(RECENTS_GROUP, GroupKind::Column, self.recents.len(),
-                layout::recent(0, self.scroll_target), ElemKind::Bare, Seat::Remembered));
+                layout::recent(0), ElemKind::Bare, Seat::Remembered));
             let mut clear = group(CLEAR_GROUP, GroupKind::Row { wrap: false }, 1,
-                layout::clear(self.recents.len(), self.scroll_target, cx.measure), ElemKind::Control, Seat::First);
+                layout::clear(self.recents.len(), cx.measure), ElemKind::Control, Seat::First);
             clear.edge[1] = EdgeRule::Stop;
             out.push(clear);
         }
@@ -617,10 +614,11 @@ impl<H: SearchLike> Focusable<H> for SearchScreen {
     }
     fn place(&self, elem: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let (group, index) = self.index(*elem)?;
-        let scroll = if at == At::Drawn { self.scroll.pos } else { self.scroll_target };
-        let rect = if group == FIELD_GROUP { Rect::new(layout::FIELD.x, layout::FIELD.y - scroll, layout::FIELD.w, layout::FIELD.h) }
-        else if group == CLEAR_GROUP { layout::clear(self.recents.len(), scroll, cx.measure) }
-        else if group == RECENTS_GROUP { layout::recent(index, scroll) }
+        // Only the shelves scroll: the field, the recents and the clear button live in the fixed
+        // aside, so none of them reads the offset.
+        let rect = if group == FIELD_GROUP { layout::FIELD }
+        else if group == CLEAR_GROUP { layout::clear(self.recents.len(), cx.measure) }
+        else if group == RECENTS_GROUP { layout::recent(index) }
         else { self.row_rect(self.rows.iter().position(|row| row.group == group)?, index, at) };
         let painted = if at == At::Drawn {
             self.rows.iter().find(|row| row.group == group).map_or(rect, |row| rect.scaled(row.motion.scale(index)))

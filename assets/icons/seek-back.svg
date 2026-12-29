@@ -1,0 +1,17 @@
+<!-- A circular arrow turning COUNTER-clockwise, arrowhead at the top pointing left —
+     SEEK BACK 10 SECONDS, the player transport's rewind disc.
+
+     It replaces the design system's old rule that these marks exist only as the state READ-OUT
+     beside the elapsed clock and that "there is no rewind BUTTON in this app". The Litefin
+     reference draws the transport with a seek-back disc at each side of Play, so the rule is
+     reversed here with its reason, the way the rail's "no marks" call was: the reference is the
+     single source of truth for the player screen. What does NOT change is that `Rewind` stays the
+     read-out's mark; this is a different glyph for a different job (a discrete 10-second hop), and
+     the difference is the point — a double triangle reads as "hold to keep going", a circular arrow
+     with a closed end reads as "one step, of this size".
+
+     Geometry: ring centre (12,12), outer radius 8.6, inner 6.0 (2.6 thick, the same weight as
+     `restart.svg`), 300 degrees of arc leaving a 60-degree gap in the upper left where the
+     arrowhead sits. Both the sector and the head are subpaths of ONE path, so the rasterizer
+     winding-unions them and the join carries no seam. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M7.96 4.41A8.6 8.6 0 1 1 3.41 11.7L6 11.79A6 6 0 1 0 9.18 6.7zM10.88 1.36L11.57 7.92L8.02 5.88z"/></svg>

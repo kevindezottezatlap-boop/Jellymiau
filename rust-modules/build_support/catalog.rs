@@ -5,6 +5,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+/// Every shipped language: its `Language` variant, its catalog directory (a BCP-47 tag) and the CLDR
+/// cardinal categories a plural message must spell out. English, the source, comes first.
+pub const LANGUAGES: &[(&str, &str, &[&str])] = &[
+    ("En", "en", &["one", "other"]),
+    ("Es", "es", &["one", "many", "other"]),
+    ("Be", "be", &["one", "few", "many", "other"]),
+    ("Fr", "fr", &["one", "many", "other"]),
+    ("De", "de", &["one", "other"]),
+    ("It", "it", &["one", "many", "other"]),
+    ("PtBr", "pt-BR", &["one", "many", "other"]),
+    ("Nl", "nl", &["one", "other"]),
+    ("Pl", "pl", &["one", "few", "many", "other"]),
+    ("Ru", "ru", &["one", "few", "many", "other"]),
+    ("Tr", "tr", &["one", "other"]),
+    ("Id", "id", &["other"]),
+    ("Vi", "vi", &["other"]),
+    ("ZhHans", "zh-Hans", &["other"]),
+    ("Ja", "ja", &["other"]),
+    ("Ko", "ko", &["other"]),
+];
+
 struct Unique(Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -203,11 +224,16 @@ fn read_locale(root: &Path, locale: &str) -> Result<BTreeMap<String, Value>, Str
     }
     Ok(all)
 }
-pub fn compile(catalogs: &[BTreeMap<String, Value>; 3]) -> Result<String, String> {
+/// The `Language` variants of the first `n` languages, then the generated pseudo-locale.
+fn variants(n: usize) -> impl Iterator<Item = &'static str> {
+    LANGUAGES[..n].iter().map(|l| l.0).chain(["Pseudo"])
+}
+/// `catalogs` follow [`LANGUAGES`]' order, English first.
+pub fn compile(catalogs: &[BTreeMap<String, Value>]) -> Result<String, String> {
     let keys: BTreeSet<_> = catalogs[0].keys().collect();
     for (i, c) in catalogs.iter().enumerate() {
         if c.keys().collect::<BTreeSet<_>>() != keys {
-            return Err(format!("catalog {i} keys differ from English"));
+            return Err(format!("{} keys differ from English", LANGUAGES[i].1));
         }
     }
     let mut out =
@@ -257,15 +283,14 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 3]) -> Result<String, String
         {
             return Err(format!("{key}: missing translator context"));
         }
-        let values = [
-            forms(
-                source
-                    .get("value")
-                    .ok_or_else(|| format!("{key}: missing value"))?,
-            )?,
-            forms(&catalogs[1][key])?,
-            forms(&catalogs[2][key])?,
-        ];
+        let mut values = vec![forms(
+            source
+                .get("value")
+                .ok_or_else(|| format!("{key}: missing value"))?,
+        )?];
+        for catalog in &catalogs[1..] {
+            values.push(forms(&catalog[key])?);
+        }
         let plural = !values[0].contains_key("");
         if plural && args.get("count").map(String::as_str) != Some("i64") {
             return Err(format!("{key}: plurals require count:i64"));
@@ -276,15 +301,9 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 3]) -> Result<String, String
                 return Err(format!("{key}: message kind differs"));
             }
             if plural {
-                for required in [
-                    vec!["one", "other"],
-                    vec!["one", "many", "other"],
-                    vec!["one", "few", "many", "other"],
-                ][i]
-                    .iter()
-                {
+                for required in LANGUAGES[i].2 {
                     if !fs.contains_key(*required) {
-                        return Err(format!("{key}: locale {i} missing {required}"));
+                        return Err(format!("{key}: {} missing {required}", LANGUAGES[i].1));
                     }
                 }
             }
@@ -323,8 +342,8 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 3]) -> Result<String, String
             params.trim_start_matches(", ")
         ));
         out.push_str(&format!("pub(crate) fn {name}_in(cx: &LocaleContext{params}) -> {result} {{ match cx.language() {{\n"));
-        for (i, lang) in ["En", "Es", "Be", "Pseudo"].iter().enumerate() {
-            let vals = if i == 3 {
+        for (i, lang) in variants(values.len()).enumerate() {
+            let vals = if i == values.len() {
                 values[0]
                     .iter()
                     .map(|(k, v)| (k.clone(), pseudo(v)))
@@ -373,8 +392,8 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 3]) -> Result<String, String
         out.push_str("} }\n");
         if args.is_empty() {
             out.push_str(&format!("pub(crate) fn {name}_c() -> &'static std::ffi::CStr {{ {name}_c_in(super::current()) }}\npub(crate) fn {name}_c_in(cx: &LocaleContext) -> &'static std::ffi::CStr {{ match cx.language() {{\n"));
-            for (i, lang) in ["En", "Es", "Be", "Pseudo"].iter().enumerate() {
-                let v = if i == 3 {
+            for (i, lang) in variants(values.len()).enumerate() {
+                let v = if i == values.len() {
                     pseudo(&values[0][""])
                 } else {
                     values[i][""].clone()
@@ -399,11 +418,10 @@ pub fn compile(catalogs: &[BTreeMap<String, Value>; 3]) -> Result<String, String
     Ok(out)
 }
 pub fn build(root: &Path, out: &Path) -> Result<(), String> {
-    let catalogs = [
-        read_locale(root, "en")?,
-        read_locale(root, "es")?,
-        read_locale(root, "be")?,
-    ];
+    let catalogs = LANGUAGES
+        .iter()
+        .map(|(_, tag, _)| read_locale(root, tag).map_err(|e| format!("{tag}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
     std::fs::write(out.join("messages.rs"), compile(&catalogs)?).map_err(|e| e.to_string())
 }
 #[cfg(test)]

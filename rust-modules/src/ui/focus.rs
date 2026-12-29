@@ -343,7 +343,10 @@ impl<K: Copy + Eq + Hash> FocusEngine<K> {
         };
         // (2) inside the group
         if let Step::Move(k) = f.neighbour(cur, dir, cx) {
-            return self.set(owner, k, Some(cur_group), By::Dir);
+            // A screen may answer with an element of ANOTHER group (Detail's UP onto its linked
+            // facts): the group recorded is the one landed in, never the one left.
+            let group = f.group_of(&k.elem, cx).unwrap_or(cur_group);
+            return self.set(owner, k, Some(group), By::Dir);
         }
         // (3) a declared Link wins…
         if let Some(l) = links.iter().find(|l| l.from == cur_group && l.dir == dir) {

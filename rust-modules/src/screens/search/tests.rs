@@ -409,7 +409,7 @@ fn the_recents_cursor_stops_on_the_clear_control() {
     let clear = <SearchScreen as Focusable<HostFixture>>::place(&screen, &CLEAR, &cx, At::Drawn).unwrap();
     let last = <SearchScreen as Focusable<HostFixture>>::place(&screen, &screen.recents[2], &cx, At::Drawn).unwrap();
     assert!(clear.rect.y >= last.rect.y + last.rect.h, "Clear sits below the last DRAWN term");
-    assert_eq!(clear.rect.y, layout::clear(3, 0.0, &fixture.measure).y);
+    assert_eq!(clear.rect.y, layout::clear(3, &fixture.measure).y);
     assert!(step_dir(&mut screen, &fixture, &mut engine, Dir::Up).is_some_and(|k| k.elem == screen.recents[2]),
         "…and ▲ returns to the list rather than to the field");
 
@@ -463,38 +463,35 @@ fn a_tile_scrolled_under_the_chrome_is_not_a_pointer_target() {
     assert_eq!(hit(&screen, &fixture, &[elem], rest.cx(), floor + 1.0), None);
 }
 
-/// Legacy `the_fields_hit_rect_rides_the_scroll_and_stops_at_the_track`: the query field is a
-/// document element, so its hit rect scrolls with it — at rest it is `layout::FIELD` itself, half
-/// under the track it is pressable on the half you can see, and fully under it is not a target.
+/// Legacy `the_fields_hit_rect_rides_the_scroll_and_stops_at_the_track`. **The premise is gone**:
+/// the field is a member of the fixed aside, not a document element, so no scroll can carry it
+/// under the track. What is still worth pinning is the new truth — it never moves.
 #[test]
-fn the_fields_hit_rect_rides_the_scroll_and_stops_at_the_track() {
+fn the_fields_hit_rect_stands_still_while_the_results_scroll() {
     let _serial = crate::testlock::serial();
     let fixture = Fixture::new();
     let mut screen = fixture.screen();
-    let floor = crate::ui::widgets::TOP_BAR_BOTTOM;
     let at_rest = stop_of(&screen, &fixture, None, FIELD).unwrap();
     assert_eq!((at_rest.rect.y, at_rest.rect.h), (layout::FIELD.y, layout::FIELD.h),
         "an unscrolled screen must cost nothing: this is FIELD itself");
     assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), layout::FIELD.cy()), Some(FIELD));
 
-    screen.scroll.jump(layout::FIELD.y - floor + 20.0);
-    let part = stop_of(&screen, &fixture, None, FIELD).unwrap();
-    let visible = part.rect.intersect(part.clip);
-    assert_eq!(visible.y, floor, "floored at the track, not dropped");
-    assert!((visible.h - (layout::FIELD.h - 20.0)).abs() < 0.001,
-        "only the part under the track is taken: y={} h={}", visible.y, visible.h);
-    assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), floor + 10.0), Some(FIELD));
-
-    screen.scroll.jump(layout::FIELD.y + layout::FIELD.h - floor + 0.5);
-    assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), floor), None,
-        "once the whole box is behind the track it is not a target at all");
+    // Scroll the RESULTS far past where the box used to sit and the box must not move a pixel.
+    screen.scroll.jump(400.0);
+    let moved = stop_of(&screen, &fixture, None, FIELD).unwrap();
+    assert_eq!(
+        (moved.rect.x, moved.rect.y, moved.rect.w, moved.rect.h),
+        (at_rest.rect.x, at_rest.rect.y, at_rest.rect.w, at_rest.rect.h),
+        "the aside does not travel with the shelves"
+    );
+    assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), layout::FIELD.cy()), Some(FIELD));
 }
 
-/// Legacy `results.rs`'s `revealing_the_second_shelf_carries_the_query_field_under_the_track`:
-/// the whole document travels, head included. Revealing shelf 0 scrolls nothing; revealing shelf 1
-/// takes the field entirely under the tab track, where it is no longer a pointer target.
+/// **The query box does not ride the results.** Since the reference's aside landed, the field is a
+/// fixed member of the left column and only the shelves travel: revealing the second shelf scrolls
+/// the results and leaves the box exactly where it was, still a pointer target.
 #[test]
-fn revealing_the_second_shelf_carries_the_query_field_under_the_track() {
+fn revealing_the_second_shelf_scrolls_the_results_and_leaves_the_field_alone() {
     let _serial = crate::testlock::serial();
     let mut fixture = Fixture::new();
     fixture.query("reveal").shelves(vec![shelf(Kind::Movie, "r0", 6), shelf(Kind::Show, "r1", 6)]);
@@ -503,18 +500,18 @@ fn revealing_the_second_shelf_carries_the_query_field_under_the_track() {
 
     step_dir(&mut screen, &fixture, &mut engine, Dir::Down);
     assert_eq!(screen.scroll_target, 0.0, "the first shelf is already on screen");
-    assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), layout::FIELD.cy()), Some(FIELD));
 
     step_dir(&mut screen, &fixture, &mut engine, Dir::Down);
     assert!(screen.scroll_target > 0.0, "the second shelf is below the fold and must be revealed");
     for i in 0..120 { frame(&mut screen, &fixture, &engine, i); }
-    let floor = crate::ui::widgets::TOP_BAR_BOTTOM;
-    assert!(screen.scroll.pos > layout::FIELD.y + layout::FIELD.h - floor,
-        "the field must end up wholly under the track (scroll {})", screen.scroll.pos);
-    assert!(stop_of(&screen, &fixture, None, FIELD)
-        .is_some_and(|stop| stop.rect.intersect(stop.clip).h <= 0.0));
-    assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), floor), None,
-        "a query box carried into the chrome is not something a click can raise the keyboard on");
+    assert!(screen.scroll.pos > 0.0, "the results document travels");
+
+    let stop = stop_of(&screen, &fixture, None, FIELD).expect("the box keeps its stop");
+    assert_eq!((stop.rect.x, stop.rect.y, stop.rect.w, stop.rect.h),
+        (layout::FIELD.x, layout::FIELD.y, layout::FIELD.w, layout::FIELD.h),
+        "the field is not part of the scrolling document any more");
+    assert_eq!(hit(&screen, &fixture, &[FIELD], layout::FIELD.cx(), layout::FIELD.cy()), Some(FIELD),
+        "and it is still what a click raises the keyboard on");
 }
 
 // ---- motion: every spring this instance owns owes the gate both halves ------------------------

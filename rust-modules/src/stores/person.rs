@@ -22,7 +22,7 @@ pub(crate) enum PersonCmd {
     /// The profile/account switch.
     Reset,
     /// The optimistic half of a view-state write, on the person's shelves.
-    SetWatchedLocal { sid: ServerId, rk: String, on: bool },
+    EditLocal { sid: ServerId, rk: String, edit: crate::catalog::LocalEdit },
 }
 
 /// One Person owner: logical state, the worker adapter all current requests capture, and notice.
@@ -102,12 +102,6 @@ impl PersonStore {
         shows: Vec<crate::catalog::CatalogMovie>,
     ) {
         self.state.install_source_for_test(sid, movies, shows);
-        self.bump();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn install_credits_for_test(&mut self, groups: &[(&str, usize)]) {
-        self.state.install_credits_for_test(groups);
         self.bump();
     }
 

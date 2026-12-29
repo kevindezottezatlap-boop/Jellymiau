@@ -394,7 +394,12 @@ pub(crate) fn shipped(name: &str) -> &'static Result<Coverage, String> {
     static MANROPE_MEDIUM: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static BRAND: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static CLOCK: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static POPPINS: OnceLock<Result<Coverage, String>> = OnceLock::new();
     static AVATAR: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static ARABIC: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static HEBREW: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static THAI: OnceLock<Result<Coverage, String>> = OnceLock::new();
+    static DEVANAGARI: OnceLock<Result<Coverage, String>> = OnceLock::new();
     let slot = match name {
         "appfont.ttf" => &REG,
         "appfont-bold.ttf" => &BOLD,
@@ -406,7 +411,12 @@ pub(crate) fn shipped(name: &str) -> &'static Result<Coverage, String> {
         "appfont-manrope-600.ttf" => &MANROPE_MEDIUM,
         "appfont-brand-700.ttf" => &BRAND,
         "appfont-clock-700.ttf" => &CLOCK,
+        "appfont-poppins-400.ttf" => &POPPINS,
         "appfont-manrope-800.ttf" => &AVATAR,
+        "appfont-arabic.ttf" => &ARABIC,
+        "appfont-hebrew.ttf" => &HEBREW,
+        "appfont-thai.ttf" => &THAI,
+        "appfont-devanagari.ttf" => &DEVANAGARI,
         other => panic!("no shipped-font slot for {other:?} — add one beside the others"),
     };
     slot.get_or_init(|| {
@@ -508,7 +518,18 @@ pub(crate) mod advances {
         pub(crate) fn width(&self, s: &str, size: i32) -> f32 {
             s.chars()
                 .map(|ch| {
-                    let g = self.glyph.get(&(ch as u32)).copied().unwrap_or(0) as usize;
+                    let Some(&g) = self.glyph.get(&(ch as u32)) else {
+                        // the chain behind each face: Poppins, Inter, the shared CJK face
+                        let next = if std::ptr::eq(self, cjk()) {
+                            return size as f32;
+                        } else if std::ptr::eq(self, shipped(false)) || std::ptr::eq(self, shipped(true)) {
+                            cjk()
+                        } else {
+                            shipped(false)
+                        };
+                        return next.width(ch.encode_utf8(&mut [0; 4]), size);
+                    };
+                    let g = g as usize;
                     // Glyphs past `numberOfHMetrics` share the last advance (the `hmtx` rule).
                     let units = self.advance.get(g).or(self.advance.last()).copied().unwrap_or(0);
                     (units as f32 * size as f32 / self.upem).round()
@@ -517,17 +538,38 @@ pub(crate) mod advances {
         }
     }
 
-    /// One of the two shipped text faces, parsed once for the test binary.
+    /// The bundled Chinese/Japanese/Korean fallback face.
+    fn cjk() -> &'static Face {
+        static CJK: std::sync::OnceLock<Face> = std::sync::OnceLock::new();
+        CJK.get_or_init(|| read("appfont-cjk.ttf"))
+    }
+
+    fn read(name: &str) -> Face {
+        let p = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../pkg")).join(name);
+        let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        Face::parse(&bytes).unwrap_or_else(|| panic!("{}: unreadable metrics tables", p.display()))
+    }
+
+    /// The face the interface sets `s` in: Poppins, or Inter throughout when a letter of `s` is
+    /// not in Poppins (`text::split_runs_with`'s rule).
+    fn interface(bold: bool, s: &str) -> &'static Face {
+        use std::sync::OnceLock;
+        static REG: OnceLock<Face> = OnceLock::new();
+        static BOLD: OnceLock<Face> = OnceLock::new();
+        let (slot, name) = if bold { (&BOLD, "appfont-poppins-700.ttf") } else { (&REG, "appfont-poppins-400.ttf") };
+        let poppins = slot.get_or_init(|| read(name));
+        let inter = shipped(bold);
+        let has = |f: &Face, c: char| f.glyph.contains_key(&(c as u32));
+        if s.chars().any(|c| c.is_alphabetic() && !has(poppins, c) && has(inter, c)) { inter } else { poppins }
+    }
+
+    /// One of the two retained Inter faces, parsed once for the test binary.
     pub(crate) fn shipped(bold: bool) -> &'static Face {
         use std::sync::OnceLock;
         static REG: OnceLock<Face> = OnceLock::new();
         static BOLD: OnceLock<Face> = OnceLock::new();
         let (slot, name) = if bold { (&BOLD, "appfont-bold.ttf") } else { (&REG, "appfont.ttf") };
-        slot.get_or_init(|| {
-            let p = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../pkg")).join(name);
-            let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            Face::parse(&bytes).unwrap_or_else(|| panic!("{}: unreadable metrics tables", p.display()))
-        })
+        slot.get_or_init(|| read(name))
     }
 
     /// The share of a column a line may fill under [`ShippedMeasure`]. The measure models the
@@ -541,7 +583,7 @@ pub(crate) mod advances {
 
     impl crate::ui::machine::Measure for ShippedMeasure {
         fn width(&self, s: &std::ffi::CStr, sz: i32, bold: bool) -> f32 {
-            shipped(bold).width(&s.to_string_lossy(), sz)
+            interface(bold, &s.to_string_lossy()).width(&s.to_string_lossy(), sz)
         }
         fn cap_h(&self, sz: i32) -> f32 {
             sz as f32 * 0.73
@@ -750,6 +792,90 @@ mod tests {
              If the pin moved on purpose, move this number and tools/cut-noto-cjk.py's together.",
             c.len()
         );
+    }
+
+    // LINK 3 - the four subtitle fallback faces, one per non-Latin, non-CJK script
+    // (`pkg/appfont-{arabic,hebrew,thai,devanagari}.ttf`, Noto Sans faces cut by
+    // tools/cut-noto-script.py). These feed the bundled libass subtitle worker, NOT the
+    // interface chain above, so `the_shipped_chain_can_draw_every_sample_string` does not list
+    // them: a library TITLE in these scripts is still tofu (text.rs does no shaping or bidi),
+    // but a SUBTITLE is drawn by libass, which shapes through GSUB/GPOS/GDEF. Coverage here is
+    // a property of the file on disk; the shaping itself is graded by `player::ass`'s pixel tests.
+    //
+    // Each row is (face, whole blocks, floor blocks, pinned codepoint count). Arabic and
+    // Devanagari whole blocks are fully assigned; Hebrew and Thai leave unassigned holes, so
+    // those are floors, exactly the split LINK2 makes between Hangul and Han.
+    const SCRIPT_FACES: &[(&str, &[(&str, u32, u32)], &[(&str, u32, u32, u32)], u32)] = &[
+        (
+            "appfont-arabic.ttf",
+            &[("Arabic", 0x0600, 0x06FF)],
+            &[
+                ("Arabic Supplement", 0x0750, 0x077F, 48),
+                ("Arabic Extended-A", 0x08A0, 0x08FF, 96),
+            ],
+            1250,
+        ),
+        (
+            "appfont-hebrew.ttf",
+            &[],
+            &[("Hebrew", 0x0590, 0x05FF, 88)],
+            147,
+        ),
+        (
+            "appfont-thai.ttf",
+            &[],
+            &[("Thai", 0x0E00, 0x0E7F, 87)],
+            101,
+        ),
+        (
+            "appfont-devanagari.ttf",
+            &[("Devanagari", 0x0900, 0x097F)],
+            &[("Devanagari Extended", 0xA8E0, 0xA8FF, 32)],
+            281,
+        ),
+    ];
+
+    /// Report EVERY gap across all four faces in one run, so a re-cut of one script does not
+    /// become a four-iteration guessing game. The same fail-fast argument as LINK2's `report`.
+    #[test]
+    fn subtitle_script_faces_cover_their_declared_blocks() {
+        for &(face, blocks, floors, _) in SCRIPT_FACES {
+            let c = cov(face);
+            let mut gaps = Vec::new();
+            for &(name, lo, hi) in blocks {
+                let m = missing(&c, lo, hi);
+                if !m.is_empty() {
+                    gaps.push(format!(
+                        "{name} (U+{lo:04X}..U+{hi:04X}) is missing {m:04X?}"
+                    ));
+                }
+            }
+            for &(name, lo, hi, floor) in floors {
+                let n = count(&c, lo, hi);
+                if n < floor {
+                    gaps.push(format!("{name}: {n} codepoints, expected at least {floor}"));
+                }
+            }
+            report(face, gaps);
+        }
+    }
+
+    /// Pins each cut's OUTPUT, the mirror of `tools/cut-noto-script.py` pinning its INPUT by
+    /// sha256. A re-cut that silently subsets a script fails here rather than on a viewer's
+    /// television, where the missing glyphs would show as boxes.
+    #[test]
+    fn subtitle_script_faces_are_the_pinned_cuts() {
+        for &(face, _, _, pinned) in SCRIPT_FACES {
+            let c = cov(face);
+            assert_eq!(
+                c.len(),
+                pinned,
+                "pkg/{face} covers {} codepoints, not the {pinned} of its pinned Noto cut \
+                 (tools/cut-noto-script.py). If the pin moved on purpose, move this number and \
+                 the script's together.",
+                c.len()
+            );
+        }
     }
 
     /// The whole point: the chain, not any one link. This is the assertion that would have

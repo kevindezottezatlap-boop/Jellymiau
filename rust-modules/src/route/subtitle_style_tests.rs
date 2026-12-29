@@ -13,10 +13,36 @@ fn steps(scale: u8, position: u8, background: u8) {
 #[test]
 fn the_factory_look_asks_for_no_overrides() {
     let _serial = crate::testlock::serial();
-    steps(0, 0, 0);
+    steps(SUBTITLE_SCALE_FACTORY, 0, 0);
     // An untouched preference must draw exactly what shipped, and an EMPTY list is how libass is
     // told there is nothing to override.
     assert_eq!(subtitle_style_overrides(), "");
+}
+
+/// The `FontSize` a size step draws. The factory step asks for no override at all, so the number
+/// there is the composed header's own (`Style: Default,Inter,24` in `player/ass/tests.rs`).
+fn font_size_at(step: u8) -> u32 {
+    steps(step, 0, 0);
+    let list = subtitle_style_overrides();
+    match list.lines().find_map(|line| line.strip_prefix("FontSize=")) {
+        Some(n) => n.parse().expect("the override carries a number"),
+        None => 24,
+    }
+}
+
+#[test]
+fn the_size_ladder_climbs_with_the_pickers_labels() {
+    let _serial = crate::testlock::serial();
+    let sizes: Vec<u32> = (0..SUBTITLE_SCALE_STEPS).map(font_size_at).collect();
+    assert!(
+        sizes.windows(2).all(|pair| pair[1] > pair[0]),
+        "the steps must climb in the labels' order (smaller, small, normal, large, larger): {sizes:?}"
+    );
+    assert_eq!(
+        sizes[usize::from(SUBTITLE_SCALE_FACTORY)],
+        24,
+        "the factory step is the composed header's Inter 24, and the picker calls it Normal"
+    );
 }
 
 #[test]
@@ -41,11 +67,12 @@ fn a_background_step_boxes_the_line() {
     let _serial = crate::testlock::serial();
     steps(0, 0, 1);
     let half = subtitle_style_overrides();
-    assert!(half.contains("BorderStyle=3"), "{half}");
+    assert!(half.contains("BorderStyle=4"), "{half}");
     assert!(half.contains("BackColour=&H80000000"), "{half}");
     steps(0, 0, 2);
     let solid = subtitle_style_overrides();
-    assert!(solid.contains("BackColour=&HC0000000"), "{solid}");
+    assert!(solid.contains("BorderStyle=4"), "{solid}");
+    assert!(solid.contains("BackColour=&H00000000"), "{solid}");
 }
 
 #[test]

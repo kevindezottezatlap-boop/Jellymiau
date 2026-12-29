@@ -68,6 +68,11 @@ pub(crate) struct ViewDto {
     /// the browse layer must therefore tolerate rather than assume.
     #[serde(rename = "CollectionType")]
     pub(crate) collection_type: Option<String>,
+    /// The library's own image tags. Jellyfin generates a cover for every library (a collage of
+    /// its items) and the library cards in Home show that image (owner, #545: "imagen destacada
+    /// con el criterio del cliente oficial").
+    #[serde(rename = "ImageTags", default)]
+    pub(crate) image_tags: std::collections::BTreeMap<String, String>,
 }
 
 /// `GET /System/Info/Public` — the server naming ITSELF, for the Sources list's group header
@@ -165,12 +170,17 @@ pub(crate) struct BaseItemDto {
     pub(crate) taglines: Vec<String>,
     #[serde(rename = "Genres", default)]
     pub(crate) genres: Vec<String>,
+    /// The same genres with their ids, which is what a link to one needs.
+    #[serde(rename = "GenreItems", default)]
+    pub(crate) genre_items: Vec<NamedIdDto>,
+    #[serde(rename = "Tags", default)]
+    pub(crate) tags: Vec<String>,
     /// Cast AND crew in one array, told apart by `PersonDto::kind` ("Actor"/"Director"/"Writer").
     #[serde(rename = "People", default)]
     pub(crate) people: Vec<PersonDto>,
     /// Production companies / studios, in server order. The detail hero's "Studios" line.
     #[serde(rename = "Studios", default)]
-    pub(crate) studios: Vec<StudioDto>,
+    pub(crate) studios: Vec<NamedIdDto>,
     #[serde(rename = "Chapters", default)]
     pub(crate) chapters: Vec<ChapterDto>,
     /// Where it was made, the retired `Country[]` row on the About panel.
@@ -186,15 +196,25 @@ pub(crate) struct BaseItemDto {
     /// Season/folder only: how many leaves it holds (the retired `leafCount`).
     #[serde(rename = "ChildCount")]
     pub(crate) child_count: Option<i64>,
+    /// `MediaType` — "Video" / "Audio". Distinct from [`Self::kind`] (`Type`): a playlist's Type is
+    /// "Playlist" whether it holds films or songs, and only this says which, which is why the
+    /// playlists picker filters on it.
+    #[serde(rename = "MediaType")]
+    pub(crate) media_type: Option<String>,
+    /// The occurrence id a playlist row carries (`GET /Playlists/{id}/Items`): the same film can
+    /// appear twice and only this tells the two rows apart. Absent outside a playlist, and on a
+    /// server old enough not to send it, which is why it is an `Option`.
+    #[serde(rename = "PlaylistItemId")]
+    pub(crate) playlist_item_id: Option<String>,
     /// The trickplay manifest, present only when the server generated trickplay images AND the
-    /// query asked for them (`Fields=Trickplay`). Outer key is the tile width as a string ("320"),
-    /// inner key the sprite-sheet index; each value describes one sheet's grid and interval.
+    /// query asked for them (`Fields=Trickplay`). Outer key is the media source id, inner key the
+    /// thumbnail width as a string ("320"); a value describes that width's sheets as a whole.
     /// Empty/absent means the item has no trickplay.
     #[serde(rename = "Trickplay", default)]
     pub(crate) trickplay: std::collections::BTreeMap<String, std::collections::BTreeMap<String, TrickplayInfoDto>>,
 }
 
-/// One sprite sheet of the trickplay manifest (`BaseItemDto::trickplay`). Width/Height are a
+/// One width of the trickplay manifest (`BaseItemDto::trickplay`). Width/Height are a
 /// single thumbnail's pixels, TileWidth/TileHeight the grid (thumbnails per row/column),
 /// Interval the milliseconds between thumbnails, Bandwidth the sheet's peak bits/second. Mirrors
 /// Jellyfin's `TrickplayInfoDto` field-for-field; only what the seek-bar reader needs is declared.
@@ -214,6 +234,48 @@ pub(crate) struct TrickplayInfoDto {
     pub(crate) interval: i32,
     #[serde(rename = "Bandwidth")]
     pub(crate) bandwidth: i32,
+}
+
+/// One culture from `GET /Localization/Cultures`: the language picker's list. Jellyfin's subtitle
+/// API takes the THREE-letter code, which is the field this carries.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct CultureDto {
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) display_name: String,
+    #[serde(rename = "ThreeLetterISOLanguageName", default)]
+    pub(crate) three_letter: String,
+    #[serde(rename = "TwoLetterISOLanguageName", default)]
+    pub(crate) two_letter: String,
+    #[serde(default = "yes")]
+    pub(crate) is_supported: bool,
+}
+fn yes() -> bool { true }
+
+/// One provider result from `GET /Items/{id}/RemoteSearch/Subtitles/{language}`. Every field is
+/// optional because the providers disagree on what they send; `Id` is what the download POST takes
+/// and is the only one a candidate cannot work without.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct RemoteSubtitleDto {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) provider_name: String,
+    #[serde(rename = "ThreeLetterISOLanguageName", default)]
+    pub(crate) language: String,
+    #[serde(default)]
+    pub(crate) format: String,
+    #[serde(default)]
+    pub(crate) forced: bool,
+    #[serde(default)]
+    pub(crate) hearing_impaired: bool,
+    #[serde(default)]
+    pub(crate) is_hash_match: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,13 +364,19 @@ pub(crate) struct ChapterDto {    #[serde(rename = "Name")]
     /// 100-ns ticks — the module doc's units rule applies (`/ 10_000` for the seek target).
     #[serde(rename = "StartPositionTicks")]
     pub(crate) start_position_ticks: i64,
+    /// Set only when the server extracted a still for this chapter.
+    #[serde(rename = "ImageTag", default)]
+    pub(crate) image_tag: Option<String>,
 }
 
-/// One studio / production company on an item (`BaseItemDto::studios`). Only the name is drawn.
+/// A named thing an item points at: a genre or a studio. The id is what its link opens, and it
+/// defaults because a server that leaves it out still names the thing.
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct StudioDto {
-    #[serde(rename = "Name")]
+pub(crate) struct NamedIdDto {
+    #[serde(rename = "Name", default)]
     pub(crate) name: String,
+    #[serde(rename = "Id", default)]
+    pub(crate) id: String,
 }
 
 /// `GET /Items/{itemId}/RemoteImages`: the pictures the metadata providers have for one image
@@ -465,12 +533,23 @@ pub(crate) struct PlaybackMediaSource {
 pub(crate) struct MediaSourceDto {
     #[serde(rename = "Id")]
     pub(crate) id: String,
+    /// The server's own label for this version ("1080p", "4K HDR", "Director's cut"). Optional
+    /// and often empty; the version picker derives a label from the streams when it is.
+    #[serde(rename = "Name")]
+    pub(crate) name: Option<String>,
     /// Container short name ("mkv", "mp4", "mov,mp4,m4a,…") — informational; the direct-play
     /// decision is taken on STREAMS, matching how the retired path trusted `Stream` over `Part`.
     #[serde(rename = "Container")]
     pub(crate) container: Option<String>,
     #[serde(rename = "MediaStreams", default)]
     pub(crate) streams: Vec<MediaStreamDto>,
+    /// The tracks the SERVER would start with for this user: the profile's languages and subtitle
+    /// mode, or the selection it remembered. An index into `MediaStreams[].Index`; `-1` is a
+    /// remembered "off" and absent means none.
+    #[serde(rename = "DefaultAudioStreamIndex")]
+    pub(crate) default_audio: Option<i32>,
+    #[serde(rename = "DefaultSubtitleStreamIndex")]
+    pub(crate) default_subtitle: Option<i32>,
     /// The part's absolute path ON THE SERVER (the Track-information panel's header line, the
     /// retired `Part.file`). Not a URL, not reachable from the TV.
     #[serde(rename = "Path")]
@@ -498,10 +577,13 @@ pub(crate) struct MediaStreamDto {
     pub(crate) index: Option<i32>,
     #[serde(rename = "Language")]
     pub(crate) language: Option<String>,
-    /// The server's own display name for the track ("English - AAC - Stereo - Default") — used
-    /// as the track TITLE; the language column keeps the ISO code.
-    #[serde(rename = "DisplayTitle")]
-    pub(crate) display_title: Option<String>,
+    /// The track's own title, as the file spells it. Not `DisplayTitle`, which the server composes
+    /// from this one, the language, the codec and "Default".
+    #[serde(rename = "Title")]
+    pub(crate) title: Option<String>,
+    /// Is this the language the title was made in? Servers before 12 do not say.
+    #[serde(rename = "IsOriginal")]
+    pub(crate) is_original: Option<bool>,
     #[serde(rename = "Channels")]
     pub(crate) channels: Option<i32>,
     #[serde(rename = "ChannelLayout")]

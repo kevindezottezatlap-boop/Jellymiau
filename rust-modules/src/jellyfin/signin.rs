@@ -7,10 +7,10 @@
 //! shares with every other store in this crate: the worker never touches the screen's statics, the
 //! mailbox carries the outcome, and an epoch discards a slow attempt's answer after a retry.
 //!
-//! Success does THREE things, in this order, all on the worker: authenticate (token in RAM),
-//! install the client (stores can answer the moment the route flips), persist the config (the
-//! next boot signs in by itself — `boot::save_config`). The main thread then sees [`take_ready`]
-//! and routes Home, exactly as the retired flow's handoff did.
+//! The worker only authenticates. Installing the client (stores can answer the moment the route
+//! flips) and persisting the server (`boot::remember_server`, so the next boot signs in by itself)
+//! are [`take_ready`]'s, on the main thread, once the answer is known to belong to the attempt the
+//! user is still waiting for. A cancelled attempt therefore changes nothing.
 
 use super::client::{AuthError, JfClient};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -48,16 +48,33 @@ pub(crate) enum Phase {
 /// failure is one of [`Fail`]'s three words.
 struct Outcome {
     epoch: u32,
-    result: Result<(), Fail>,
+    result: Result<SignedIn, Fail>,
+}
+
+/// A sign-in that succeeded and has not landed: everything the main thread needs to make it the
+/// active session. Shared with the Quick Connect flow, whose success is the same event.
+pub(super) struct SignedIn {
+    pub(super) client: JfClient,
+    pub(super) url: String,
+    pub(super) user: String,
+    pub(super) token: String,
+    pub(super) device_id: String,
+}
+
+impl SignedIn {
+    /// Install the client and remember the server. Frame thread only.
+    pub(super) fn land(self) {
+        super::install(self.client);
+        super::boot::remember_server(&self.url, &self.user, &self.token, &self.device_id);
+    }
 }
 
 static MAIL: Mutex<Option<Outcome>> = Mutex::new(None);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
 static mut PHASE: Phase = Phase::Editing;
 /// **Add-server mode**: the Settings "Conexión rápida" arm sets this before routing to the form.
-/// A successful attempt then APPENDS the new server to the configured list (and activates it)
-/// instead of REPLACING the whole config with a single entry. Reset by the caller once the
-/// landing follower consumes the success.
+/// The form then has a page behind it, so BACK leaves. Reset by the caller once the landing
+/// follower consumes the success.
 static ADD_SERVER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn phase() -> Phase {
@@ -79,7 +96,7 @@ pub(crate) fn set_phase_for_test(p: Phase) {
     set_phase(p);
 }
 
-/// Arm or disarm add-server mode, the flag [`start`]'s worker reads once when it captures it.
+/// Arm or disarm add-server mode, the flag the form reads to know whether BACK has somewhere to go.
 pub(crate) fn set_add_mode(on: bool) {
     ADD_SERVER.store(on, Ordering::SeqCst);
 }
@@ -135,7 +152,6 @@ pub(crate) fn start(url_raw: &str, user: &str, password: &str) -> Result<(), Fai
     }
     let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     let (user, password) = (user.to_string(), password.to_string());
-    let add_server = ADD_SERVER.load(Ordering::SeqCst);
     set_phase(Phase::Working);
     let spawned = crate::task::spawn_small("jf-signin", move || {
         let outcome = std::panic::catch_unwind(move || {
@@ -148,13 +164,7 @@ pub(crate) fn start(url_raw: &str, user: &str, password: &str) -> Result<(), Fai
                         ok.user_name, ok.server_id
                     ));
                     client.learn_server_version(&url);
-                    super::install(client);
-                    if add_server {
-                        super::boot::append_server(&url, &ok.user_name, &ok.token, &device_id);
-                    } else {
-                        super::boot::save_config(&url, &ok.user_name, &ok.token, &device_id);
-                    }
-                    Ok(())
+                    Ok(SignedIn { client, url, user: ok.user_name, token: ok.token, device_id })
                 }
                 Err(AuthError::Unauthorized) => Err(Fail::Refused),
                 Err(AuthError::Unreachable) => Err(Fail::Unreachable),
@@ -162,7 +172,10 @@ pub(crate) fn start(url_raw: &str, user: &str, password: &str) -> Result<(), Fai
         })
         .unwrap_or(Err(Fail::Unreachable));
         if let Ok(mut slot) = MAIL.lock() {
-            *slot = Some(Outcome { epoch, result: outcome });
+            // A retired attempt must not overwrite the answer of the one that replaced it.
+            if epoch == EPOCH.load(Ordering::SeqCst) {
+                *slot = Some(Outcome { epoch, result: outcome });
+            }
         }
     });
     if !spawned {
@@ -175,7 +188,7 @@ pub(crate) fn start(url_raw: &str, user: &str, password: &str) -> Result<(), Fai
 
 /// The main thread's read of the mailbox: the LATEST attempt's outcome, once. A stale epoch (a
 /// slow attempt answered after a retry) is discarded without touching the phase.
-pub(crate) fn take_outcome() -> Option<Result<(), Fail>> {
+fn take_outcome() -> Option<Result<SignedIn, Fail>> {
     let out = MAIL.lock().ok()?.take()?;
     if out.epoch != EPOCH.load(Ordering::SeqCst) {
         crate::log("jellyfin: a superseded sign-in attempt answered — discarded");
@@ -184,12 +197,16 @@ pub(crate) fn take_outcome() -> Option<Result<(), Fail>> {
     Some(out.result)
 }
 
-/// The boot handoff: true exactly once per successful attempt, after which the phase is Ready
-/// and the route moves to Home. Failure outcomes move the phase to Failed and answer false —
+/// The landing: true exactly once per successful attempt, after which the phase is Ready
+/// and the route moves to Home. **The install and the save happen HERE, on the frame thread**, and
+/// only for the attempt [`take_outcome`] still recognises: an attempt BACK or a sign-out retired
+/// used to install its client and write its token from the worker, after the user had left.
+/// Failure outcomes move the phase to Failed and answer false,
 /// the form keeps the remote and shows the reason.
 pub(crate) fn take_ready() -> bool {
     match take_outcome() {
-        Some(Ok(())) => {
+        Some(Ok(signed_in)) => {
+            signed_in.land();
             set_phase(Phase::Ready);
             true
         }
@@ -329,6 +346,39 @@ mod tests {
             !crate::http::credential_transport_allowed_by_policy(&lan, path, &headers, store),
             "dropping the anchor closes the crossing again"
         );
+    }
+
+    fn signed_in() -> SignedIn {
+        let origin = crate::origin::Origin::parse("http://10.0.0.2:8096").unwrap();
+        SignedIn {
+            client: JfClient::synthetic(
+                origin,
+                "dev".to_string(),
+                "tok".to_string(),
+                "uid".to_string(),
+                "someone".to_string(),
+            ),
+            url: "http://10.0.0.2:8096".to_string(),
+            user: "someone".to_string(),
+            token: "tok".to_string(),
+            device_id: "dev".to_string(),
+        }
+    }
+
+    /// The user left the form while the POST was out, and the server then said yes. Nothing may be
+    /// installed: the worker used to do it by itself, before anybody read the epoch.
+    #[test]
+    fn a_success_that_arrives_after_back_installs_nothing() {
+        let _guard = crate::testlock::serial();
+        crate::jellyfin::uninstall();
+        let epoch = EPOCH.load(Ordering::SeqCst);
+        *MAIL.lock().unwrap() = Some(Outcome { epoch, result: Ok(signed_in()) });
+        // reset() empties the mailbox; put the answer back as a worker that lost the race would.
+        reset();
+        *MAIL.lock().unwrap() = Some(Outcome { epoch, result: Ok(signed_in()) });
+        assert!(!take_ready());
+        assert!(crate::jellyfin::client().is_none());
+        assert_eq!(phase(), Phase::Editing);
     }
 
     #[test]

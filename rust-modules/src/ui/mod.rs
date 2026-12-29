@@ -50,7 +50,6 @@ pub mod hero_logo; // the ONE clearLogo sizing rule + its fallback-to-title band
 pub mod landing_hero; // shared landing hero geometry and scrim curve, also read by route/legibility checks
 pub mod icons;
 pub mod idle; // whole-FRAME present gating: a screen with nothing moving on it stops repainting
-pub(crate) mod idle_screen; // OLED care: a true-black field + a dim clock that relocates each minute
 pub mod info_panel;
 #[cfg(test)]
 mod input_tests; // RESTRUCTURE (spec §15.1): the dispatcher's input path — engine, map, press, keyboard, legacy
@@ -71,11 +70,13 @@ pub(crate) mod master_detail; // RESTRUCTURE (spec §10): reusable two-region fo
 // ladders. Its deletion readout now borrows the Session owner's immutable publication;
 // no module-level deletion counter remains for a newly mounted screen to poll.
 pub(crate) mod motion; // RESTRUCTURE (spec §4.2): the spring integrators' own exp/sin_cos + the soft-float table
-pub mod more_menu; // the player's `…` overflow popover (holds the Stats for nerds toggle)
+pub mod more_menu; // the player's picture-quality popover (the quality ladder, behind the gauge disc)
 pub mod nav; // the page transition's PRESENTATION, published once a frame from the container
+pub(crate) mod page_header; // the mockup header shared by the Settings server and add-server pages
 pub mod overdraw; // dev-only DRAW-CLASS ledger + mask — the attribution instrument (docs/backdrop-blur-profiling.md Part 5)
 pub mod pill; // THE CAPSULE OUTLINE — three blended arcs per corner, solved; not a stadium
 pub mod player_hud;
+pub(crate) mod trickplay_preview;
 pub(crate) mod poster_grid; // uniform six-column portrait geometry for collection-like pages
 pub mod popover; // shared modal open/appear choreography (track menu / info / chapters / account)
 pub(crate) mod present; // RESTRUCTURE spike (spec §4.4): the present gate as a machine with an owner
@@ -86,6 +87,7 @@ pub(crate) mod rec; // RESTRUCTURE (spec §5.3): the recorder — format, bounde
 pub(crate) mod replay; // RESTRUCTURE (spec §5.5): `--targets` replay of a recording over the dispatcher
 pub(crate) mod screen; // RESTRUCTURE spike (spec §6.1, §7.1): Screen, Focusable, Composed/Part, DrawFrame
 pub mod source_list; // the Sources ROW MODEL, shared by the Library panel and that route
+pub mod subtitles_panel; // the player's online subtitle search (languages → provider results → download)
 pub mod table;
 pub mod table_screen; // Header / TableScreen / DocumentScreen — the route family's screens as components (phase 5a)
 pub(crate) mod tex; // RESTRUCTURE spike (spec §10): TexCache — the render-resource half of image caching
@@ -105,8 +107,10 @@ pub mod xfade; // content cross-fade: fade out → swap the data at the floor �
 /// The focus fill — a near-white with near-black ink/icons over it, and the only fill a control
 /// lights up with. The focused control (button, pill, menu row) fills ACCENT; its label/glyph
 /// draws in ACCENT_INK. Idle controls use a faint white fill + white ink.
-/// Canonical values now live in [`theme`]; re-exported so existing `crate::ui::ACCENT` sites hold.
-pub use theme::{ACCENT, ACCENT_INK};
+/// Canonical values now live in [`theme`]; re-exported so existing `theme::accent()` sites hold.
+pub use theme::ACCENT_INK;
+#[cfg(test)]
+pub use theme::ACCENT;
 
 // ---- The UI panic barrier -------------------------------------------------------------------
 
@@ -863,7 +867,7 @@ impl Painter {
         self.rect_rimmed_w(r, rad, top, bot, rim, rim_top, theme::CARD_SHEEN_W)
     }
     /// [`rect_rimmed`](Self::rect_rimmed) with the rim's WIDTH named too — for the one edge in the
-    /// app that is not the 1px card constant ([`theme::CONTROL_RIM_FOCUS_UNKEYED_W`], the focused
+    /// app that is not the 1px card constant ([`theme::CONTROL_RIM_IDLE_UNKEYED_W`], the idle
     /// control face over the video plane). Same single pass; `rect_rimmed` is this at
     /// [`theme::CARD_SHEEN_W`], so the two cannot drift.
     pub fn rect_rimmed_w(
@@ -1196,7 +1200,7 @@ impl Painter {
     }
     /// Bilinear 4-corner gradient. The written pixels stay OPAQUE — this primitive REPLACES what is
     /// under it (see [`AmbientWash`](crate::ui::widgets::AmbientWash)) — but it is no longer blind
-    /// to the cascade: an alpha below 1 mixes every corner toward [`theme::SURFACE_APP`] instead of
+    /// to the cascade: an alpha below 1 mixes every corner toward [`theme::surface_app()`] instead of
     /// being ignored. That is the only reading of "fade this out" an opaque full-screen field HAS,
     /// and it is the right one: the app's ground is what lies behind a page (`gfx::frame_clear` lays
     /// down `theme::CLEAR_RGB`, the same colour), so at alpha 0 the wash IS the ground and
@@ -1311,11 +1315,11 @@ impl Painter {
     }
     /// A wash's corners through the cascade — [`ambient`](Self::ambient)'s rule, which
     /// [`ambient_art`](Self::ambient_art) must apply identically: the wash stays OPAQUE, so an alpha
-    /// below 1 mixes it toward [`theme::SURFACE_APP`] rather than thinning it, and the rgb gain
+    /// below 1 mixes it toward [`theme::surface_app()`] rather than thinning it, and the rgb gain
     /// scales what is left.
     fn wash_corners(self, k: [[f32; 3]; 4]) -> [[f32; 3]; 4] {
         let a = self.a.clamp(0.0, 1.0);
-        let g = theme::SURFACE_APP; // `theme::mix` is rgba; a wash corner is rgb
+        let g = theme::surface_app(); // `theme::mix` is rgba; a wash corner is rgb
         let k = if a >= 1.0 {
             k
         } else {
@@ -1377,7 +1381,7 @@ impl Painter {
     }
     /// [`field`](Self::field) as an OPAQUE GROUND — the field counterpart of
     /// [`ambient`](Self::ambient), and it reads a fade the same way that one does: an alpha below 1
-    /// mixes the ground toward [`theme::SURFACE_APP`], never toward transparency, because the app's
+    /// mixes the ground toward [`theme::surface_app()`], never toward transparency, because the app's
     /// own ground is what lies behind a page and "fade this out" has no other reading for an opaque
     /// full-screen field.
     ///
@@ -1398,7 +1402,7 @@ impl Painter {
         // The cascade's alpha is spent HERE, on the mix, so neither draw may take it again.
         let full = Self { a: 1.0, ..self };
         if a < 1.0 {
-            let g = theme::SURFACE_APP;
+            let g = theme::surface_app();
             full.rect(r, 0.0, g, g, 0.0);
         }
         full.field(r, tex, theme::with_a(theme::TINT_WHITE, a));
@@ -1740,6 +1744,13 @@ impl ScrollColumn {
     /// Draw every present child, scrolled and band-culled — off-screen children are SKIPPED by
     /// culling (this flow culls rather than using the `Painter::clip` scissor). The focused child is never culled (the scroll keeps it at
     /// `margin`). The child `Painter` is pre-translated to the child origin, so children draw 0-based.
+    ///
+    /// **The near edge of the cull is `margin`, not 0.** A shelf draws its labels UNDER its cards,
+    /// so a child culled at the screen's own top edge survives as a band of orphan text once its
+    /// cards have left: walking down a detail page left five cast names and their roles floating in
+    /// the top chrome, over the Back control, with no headshots under them. `margin` is where a
+    /// lifted child's top sits, so a child that has passed above it is a row the viewer has already
+    /// left, and it leaves whole.
     pub fn draw(&self, c: &impl Column, env: &Env, p: Painter, measure: &dyn crate::ui::machine::Measure) {
         let ps = p.translate(0.0, -self.scroll.pos);
         let f = c.focus_child();
@@ -1749,7 +1760,8 @@ impl ScrollColumn {
                 y += c.gap_before(i);
             }
             let h = c.height(i);
-            if Some(i) == f || on_axis(y - self.scroll.pos, h, env.screen.h, 0.0) {
+            let top = y - self.scroll.pos - self.margin;
+            if Some(i) == f || on_axis(top, h, env.screen.h - self.margin, 0.0) {
                 c.draw_child(i, env, ps.translate(0.0, y), measure);
             }
             y += h;
@@ -1770,6 +1782,33 @@ mod tests {
         assert_eq!(c, [0.3, 0.2, 0.1, 0.1]);
         assert_eq!(p.rgb, 0.4);
         assert_eq!(p.a, 0.125);
+    }
+
+    /// A shelf child draws its labels UNDER its cards, so culling at the screen's own top edge
+    /// left a band of orphan text in the top chrome once the cards had gone. The near edge is
+    /// `margin`: a child whose bottom has passed it is not drawn at all.
+    #[test]
+    fn a_child_above_the_scroll_margin_is_not_drawn() {
+        struct Three {
+            drawn: std::cell::RefCell<Vec<usize>>,
+        }
+        impl Column for Three {
+            fn len(&self) -> usize { 3 }
+            fn height(&self, _i: usize) -> f32 { 300.0 }
+            fn gap_before(&self, _i: usize) -> f32 { 0.0 }
+            fn focus_child(&self) -> Option<usize> { Some(2) }
+            fn draw_child(&self, i: usize, _env: &Env, _p: Painter, _m: &dyn crate::ui::machine::Measure) {
+                self.drawn.borrow_mut().push(i);
+            }
+        }
+        let mut col = ScrollColumn::new(200.0, 140.0);
+        // Children at 200, 500 and 800. At this scroll child 0 ends 100px ABOVE the margin and
+        // child 1 still crosses it by 60.
+        col.scroll = Spring::at(600.0);
+        let c = Three { drawn: std::cell::RefCell::new(Vec::new()) };
+        let env = Env::inert();
+        col.draw(&c, &env, Painter::root(), &crate::ui::fixture::FixtureMeasure);
+        assert_eq!(*c.drawn.borrow(), vec![1, 2], "the row whose cards have left does not draw its labels");
     }
 
     /// Every field of `a` within `eps` of `b`'s.

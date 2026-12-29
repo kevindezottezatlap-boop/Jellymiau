@@ -1,0 +1,51 @@
+{
+  "adopted_inputs": [
+    {
+      "expected": "0x9ae3a273da32cd67",
+      "frame": 588,
+      "got": "0xf1e3308b05a61754",
+      "reason": "changed",
+      "resolution": "focus",
+      "resolution_index": 0
+    },
+    {
+      "expected": "0x589e3c3c1673cb38",
+      "frame": 601,
+      "got": "0xff8bec46de8c3129",
+      "reason": "changed",
+      "resolution": "focus",
+      "resolution_index": 0
+    },
+    {
+      "expected": "0x589e3c3c1673cb38",
+      "frame": 614,
+      "got": "0xff8bec46de8c3129",
+      "reason": "changed",
+      "resolution": "focus",
+      "resolution_index": 0
+    },
+    {
+      "expected": "0x589e3c3c1673cb38",
+      "frame": 626,
+      "got": "0xff8bec46de8c3129",
+      "reason": "changed",
+      "resolution": "focus",
+      "resolution_index": 0
+    },
+    {
+      "expected": "0x589e3c3c1673cb38",
+      "frame": 639,
+      "got": "0xff8bec46de8c3129",
+      "reason": "changed",
+      "resolution": "focus",
+      "resolution_index": 0
+    }
+  ],
+  "expected": "0x02e5a596d880641e",
+  "first_frame": 1,
+  "from_state_fp": 4681595154773872401,
+  "got": "0x455accf92e4d3ed3",
+  "preceding_event_kinds": [],
+  "reason": "The profile chip is published in the order it is drawn, last in the bar, so RIGHT from Search reaches it and LEFT stops at Home (#718). The flow walks RIGHT to the chip instead of LEFT.",
+  "to_state_fp": 4681595154773872401
+}

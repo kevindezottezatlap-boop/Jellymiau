@@ -30,13 +30,12 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
         AppArg::Onboard => "onboard",
         AppArg::Library => "library",
         AppArg::Content(ContentArg::Detail { .. }) => "detail",
-        // The filmography sheet answers `word::PERSON` too (`FilmographyScreen::name`): the test
-        // manifest intentionally records that opaque modal as `route=person`.
-        AppArg::Content(ContentArg::Person { .. } | ContentArg::Filmography { .. }) => "person",
+        AppArg::Content(ContentArg::Person { .. }) => "person",
         AppArg::Content(ContentArg::Collection(_)) => "collection",
         AppArg::Search => "search",
         AppArg::Player => "player",
         AppArg::Home => "home",
+        AppArg::Playlists(_) => "playlists",
         // Not pages: a surface's word is ` overlay=`, and none of these reaches the page stack's
         // top. The arm is written out rather than swept into a `_` so a new PAGE variant is a
         // compile error here — the failure this table exists to prevent is a word the app cannot
@@ -69,7 +68,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
 /// holds one and asks about it. Its two readers are this module's word derivation and
 /// `app::bridge`'s argument tests, which used to keep a second copy of the same list.
 #[cfg(test)]
-pub(crate) fn every_route() -> [AppArg; 9] {
+pub(crate) fn every_route() -> [AppArg; 10] {
     use crate::screens::registry::ContentArg;
     let sid = crate::registry::ServerId::UNSET;
     [
@@ -84,6 +83,7 @@ pub(crate) fn every_route() -> [AppArg; 9] {
         AppArg::Content(ContentArg::Collection(crate::collection::CollectionRef { sid, rk: String::new(), sec: 0, tag: 1, name: String::new() })),
         AppArg::Search,
         AppArg::Player,
+        AppArg::Playlists(crate::screens::registry::PlaylistsArg { playlist: None, add: None }),
     ]
 }
 

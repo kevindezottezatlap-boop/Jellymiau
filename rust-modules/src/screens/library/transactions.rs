@@ -26,6 +26,7 @@ impl GridTarget {
         Some(Self { epoch: id.epoch, sid: id.sid, section: id.section, query: id.query })
     }
 
+    #[cfg(test)]
     pub(super) fn matches(&self, view: ListingView<'_>) -> bool {
         Self::from_view(view).as_ref() == Some(self)
     }

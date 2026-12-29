@@ -123,3 +123,38 @@ fn adts_detection_accepts_a_real_header_but_not_arbitrary_ff_bytes() {
     assert_eq!(adts_duration_ns(&frame), Some(21_333_333));
     assert_eq!(adts_duration_ns(&[0xff, 0x00, 0, 0, 0, 0, 0]), None);
 }
+
+/// #549: **a 7.1 AAC track is framed with all eight channels, whatever its own configuration says.**
+///
+/// ADTS carries the channel configuration in three bits, and configuration 7 is the eight-channel
+/// one. The old rule treated anything outside 1..=7 as unknown and fell back to stereo, so the two
+/// ways a 7.1 track is actually written in the wild — FFmpeg's encoder states configuration 12, a
+/// PCE-described track states 0 — were handed to the set as two channels. A television that accepts
+/// eight (Forced Direct Play) then played stereo with no sign anything had been dropped.
+#[test]
+fn a_7_1_aac_track_is_framed_with_eight_channels() {
+    assert_eq!(adts_chan_cfg(7, 8), 7, "a track that states 7 itself");
+    assert_eq!(adts_chan_cfg(12, 8), 7, "FFmpeg's 7.1 AAC-LC states 12");
+    assert_eq!(adts_chan_cfg(0, 8), 7, "a PCE-described 7.1 states nothing");
+    // Unchanged for everything that already worked.
+    assert_eq!(adts_chan_cfg(2, 2), 2, "stereo");
+    assert_eq!(adts_chan_cfg(6, 6), 6, "5.1");
+    assert_eq!(adts_chan_cfg(0, 6), 6, "5.1 with no configuration falls back to its width");
+    assert_eq!(adts_chan_cfg(1, 1), 1, "mono");
+    // The configuration the stream states still wins over the layout width.
+    assert_eq!(adts_chan_cfg(6, 8), 6, "a stated 5.1 is framed as 5.1");
+    // Still stereo where nothing is knowable.
+    assert_eq!(adts_chan_cfg(0, 0), 2, "no configuration and no width");
+    assert_eq!(adts_chan_cfg(13, 12), 2, "a width ADTS cannot carry at all");
+    assert_eq!(adts_chan_cfg(0, 9), 2);
+}
+
+/// And the header writes that configuration across its two bytes: three bits split 1 + 2.
+#[test]
+fn the_adts_header_carries_an_eight_channel_configuration() {
+    let h = adts_header(3, adts_chan_cfg(12, 8), 11);
+    let written = ((h[2] & 0x01) << 2) | (h[3] >> 6);
+    assert_eq!(written, 7, "configuration 7 survives the split across bytes 2 and 3");
+    let stereo = adts_header(3, adts_chan_cfg(2, 2), 11);
+    assert_eq!(((stereo[2] & 0x01) << 2) | (stereo[3] >> 6), 2);
+}

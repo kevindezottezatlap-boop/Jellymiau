@@ -4,13 +4,13 @@ use super::*;
 use crate::registry::ServerId;
 use crate::ui::card_row::RowStyle;
 
-/// The cast row's circle, at rest and popped. The shape is what matters; the position is not.
+/// The cast row's card, at rest and popped. The shape is what matters; the position is not.
 fn cast_circle(scale: f32) -> Rect {
     Rect::new(96.0, 700.0, RowStyle::CAST.w, RowStyle::CAST.h).scaled(scale)
 }
 
 fn headshot(key: &str) -> Art<'_> {
-    Art::Person { sid: ServerId::UNSET, key, res: (300, 300) }
+    Art::Person { sid: ServerId::UNSET, key, res: (300, 450) }
 }
 
 /// A borrowed path's ADDRESS is not a placement identity. The player republishes its whole session
@@ -35,24 +35,28 @@ fn texel_scale(uv: [f32; 4], tw: f32, th: f32, r: Rect) -> (f32, f32) {
     (uv[2] * tw / r.w, uv[3] * th / r.h)
 }
 
-/// **The reported bug.** A cast headshot is requested at 300×300 with `minSize=1`, which COVERS the
-/// box, so a portrait photo decodes at 300×450. The tile used to sample the whole texture into the
-/// 190×190 circle — a vertical squash to two-thirds. It must now sample an even-scaled window that
-/// keeps the full width and rides high on the photo, at rest and through the focus pop.
+/// **The reported bug, in its new shape (issue #500).** The cast card is now a 2:3 portrait and the
+/// headshot is requested at its aspect (300×450), so a portrait photo fills the card whole — no
+/// crop, no squash. A headshot TALLER than 2:3 still takes the headshot crop, and it must ride high
+/// on the photo (the face) rather than squash to the tile.
 #[test]
 fn a_portrait_headshot_on_the_cast_row_is_cropped_not_squashed() {
+    // A 2:3 headshot in a 2:3 card is the identity — the whole picture, at even scale.
     let (tw, th) = (300.0, 450.0);
     for scale in [1.0, RowStyle::CAST.focus_scale] {
         let r = cast_circle(scale);
         let uv = art_uv(&headshot("/library/metadata/1/thumb"), tw, th, r);
-        let (sx, sy) = texel_scale(uv, tw, th, r);
-        assert!((sx - sy).abs() < 1e-4, "cast headshot drawn with uneven scale {sx} x {sy} (uv {uv:?})");
-        assert_eq!(uv[2], 1.0, "the full width of a portrait survives");
-        assert!(
-            uv[1] < (1.0 - uv[3]) * 0.5,
-            "a headshot's crop must keep more of the top than the bottom: {uv:?}"
-        );
+        assert_eq!(uv, crate::gfx::UV_FULL, "a 2:3 headshot fills the 2:3 card whole: {uv:?}");
     }
+    // A taller headshot still crops — and it keeps the face, not the chest.
+    let r = cast_circle(1.0);
+    let uv = art_uv(&headshot("tall"), 300.0, 600.0, r);
+    let (sx, sy) = texel_scale(uv, 300.0, 600.0, r);
+    assert!((sx - sy).abs() < 1e-4, "tall headshot drawn with uneven scale {sx} x {sy}");
+    assert!(
+        uv[1] < (1.0 - uv[3]) * 0.5,
+        "a tall headshot must keep more of the top than the bottom: {uv:?}"
+    );
 }
 
 /// Every surface that draws a person's photo draws it through `Art::Person` — the cast row, the

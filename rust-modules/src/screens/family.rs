@@ -66,6 +66,8 @@ pub(crate) enum SettingsPage {
     Favourites,
     /// The Jellyfin flavor's server picker (list of configured servers, OK switches).
     Servers,
+    /// Add a server (password form or Quick Connect) inside the Settings surface.
+    AddServer,
 }
 
 impl ScreenArg for SettingsPage {
@@ -77,6 +79,7 @@ impl ScreenArg for SettingsPage {
             SettingsPage::Root => 100,
             SettingsPage::Favourites => 101,
             SettingsPage::Servers => 112,
+            SettingsPage::AddServer => 113,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -104,7 +107,10 @@ impl LogicalState for SettingsPage {
     fn write(&self, w: &mut Canon) {
         w.discriminant(ScreenArg::id(self).0);
         w.u8(match self {
-            SettingsPage::Root | SettingsPage::Favourites | SettingsPage::Servers => 0,
+            SettingsPage::Root
+            | SettingsPage::Favourites
+            | SettingsPage::Servers
+            | SettingsPage::AddServer => 0,
         });
     }
     fn probe(&self, out: &mut String) {
@@ -112,6 +118,7 @@ impl LogicalState for SettingsPage {
             SettingsPage::Root => "root",
             SettingsPage::Favourites => "favourites",
             SettingsPage::Servers => "servers",
+            SettingsPage::AddServer => "add_server",
         });
     }
 }
@@ -264,6 +271,7 @@ mod tests {
             SettingsPage::Root,
             SettingsPage::Favourites,
             SettingsPage::Servers,
+            SettingsPage::AddServer,
         ];
         let mut ids: Vec<u32> = pages.iter().map(|p| crate::ui::screen::ScreenArg::id(p).0).collect();
         ids.sort_unstable();

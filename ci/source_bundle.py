@@ -24,8 +24,16 @@ PKG_FILES = {'OFL.txt', 'appfont.ttf', 'appfont-bold.ttf', 'appfont-cjk.ttf',
              'appfont-manrope-400.ttf', 'appfont-manrope-600.ttf', 'appfont-manrope-700.ttf',
              'appfont-brand-700.ttf', 'appfont-clock-700.ttf', 'appfont-manrope-800.ttf', 'appfont-manrope-500.ttf', 'appfont-manrope-500-sub.ttf',
              'appfont-fraunces-600.ttf', 'appfont-fraunces-700.ttf',
+             'appfont-arabic.ttf', 'appfont-hebrew.ttf', 'appfont-thai.ttf', 'appfont-devanagari.ttf',
+             # The Poppins faces the Litefin redesign draws with, cut by `tools/cut-poppins.py` and
+             # TRACKED under `pkg/`. They are build inputs the same way the Manrope cuts are: the
+             # `ipk` recipe stages them from `pkg/`, so a bundle that leaves them out cannot
+             # reconstruct the package at all (`cp: cannot stat 'pkg/appfont-poppins-300.ttf'`),
+             # which is exactly how the 0.10.0 release run died in the isolated rebuild.
+             'appfont-poppins-300.ttf', 'appfont-poppins-400.ttf', 'appfont-poppins-500.ttf',
+             'appfont-poppins-600.ttf', 'appfont-poppins-700.ttf', 'appfont-poppins-500-sub.ttf',
              'appinfo.json', 'icon.png', 'icon160.png', 'icon320.png', 'icon400.png',
-             'largeIcon.png', 'splash.png'}
+             'largeIcon.png', 'splash.png', 'butaca-name.png'}
 PRIVATE_NAMES = {'.tv-host', '.tv-mac', '.tv-dpad-pass', '.tv-remote-url',
                  'config.local.h', 'manifest.local.json', 'auth.json', 'lab.json',
                  'telemetry.local.json', 'local.env', '.env', 'id_rsa', 'id_ed25519'}

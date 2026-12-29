@@ -23,12 +23,11 @@
 //! engine identities instead of exposing those positional slots as focus keys.
 use std::ffi::CStr;
 
+use crate::catalog::CatalogMovie;
 use crate::metadata::{Detail, Episode, Extra};
-use crate::ui::label::HAlign;
 use crate::ui::machine::{GroupId, Measure};
-use crate::ui::text_view::TextView;
 use crate::ui::widgets::PosterMark;
-use crate::ui::{theme, Painter, Rect};
+use crate::ui::{theme, Rect};
 
 /// The hero's whole `u32` elem namespace. A later Detail package's own range must start here.
 pub(crate) const HERO_ELEM_RANGE_END: u32 = 64;
@@ -52,6 +51,10 @@ pub(crate) const ELEM_SYNOPSIS_MORE: u32 = 9;
 /// pre-playback window's three-dot menu carried ("Cambiar imagen"), and the owner asked for it to
 /// survive that window's retirement.
 pub(crate) const ELEM_ARTWORK: u32 = 10;
+/// **The versions disc**: the same film held by more than one `MediaSource` on this server, so the
+/// viewer picks which file plays (a 4K copy the set would transcode, or the 1080p copy it can
+/// direct-play). Present only when there is a choice to make.
+pub(crate) const ELEM_VERSION: u32 = 11;
 
 /// The hero's one focus group. Local to this screen — nothing outside `screens::detail` ever names
 /// it — so, like `screens::profiles`'s `ROSTER_GROUP`/`FOOTER_GROUP`, any small integer would do;
@@ -74,9 +77,6 @@ pub(crate) const K_DISC_VERB: f32 = 240.0;
 /// (`ui::widgets::CTRL_GAP`/`StatusOverlay::CTRL_H`), not a second copy of them.
 const CGAP: f32 = crate::ui::widgets::CTRL_GAP;
 pub(crate) const CD: f32 = crate::ui::widgets::StatusOverlay::CTRL_H;
-const PEOPLE_MAX_LINES: usize = 2;
-const PEOPLE_CAST: usize = 3;
-const PEOPLE_LABEL_INK: [f32; 4] = theme::TEXT_TERTIARY;
 /// The facts row runs to the safe edge: the people band is BELOW it, not beside it, so the row no
 /// longer has a column to stop short of (issue #323). The owner's 2026-11-10 pass justifies the
 /// whole action row to the RIGHT safe edge, so the two tests that hold the widest control set now
@@ -130,6 +130,8 @@ pub(crate) enum HeroCtl {
     Subtitles,
     /// the artwork disc: the provider pictures this item may wear instead of the one it has.
     Artwork,
+    /// the versions disc: which file of a multi-version item plays.
+    Version,
 }
 
 impl HeroCtl {
@@ -146,6 +148,7 @@ impl HeroCtl {
             HeroCtl::Audio => ELEM_AUDIO,
             HeroCtl::Subtitles => ELEM_SUBTITLES,
             HeroCtl::Artwork => ELEM_ARTWORK,
+            HeroCtl::Version => ELEM_VERSION,
         }
     }
     /// The inverse of [`elem`](Self::elem) — `None` for any `u32` outside the six identities
@@ -163,6 +166,7 @@ impl HeroCtl {
             ELEM_AUDIO => Some(HeroCtl::Audio),
             ELEM_SUBTITLES => Some(HeroCtl::Subtitles),
             ELEM_ARTWORK => Some(HeroCtl::Artwork),
+            ELEM_VERSION => Some(HeroCtl::Version),
             _ => None,
         }
     }
@@ -190,13 +194,15 @@ pub(crate) struct HeroSet {
     pub(crate) subs: bool,
     /// The server can offer other pictures for this item, so there is artwork to change.
     pub(crate) artwork: bool,
+    /// The item has more than one `MediaSource`, so there is a version to choose.
+    pub(crate) version: bool,
 }
 
 /// The row's controls, in drawn order, for a given set. A fixed 9-slot array (Play + Restart +
 /// Trailer + Alt + one watch face + the heart + the two language discs + the artwork disc is the
 /// widest the row ever gets) plus a live count, so no per-frame allocation.
-pub(crate) fn hero_ctls(set: HeroSet) -> ([HeroCtl; 9], usize) {
-    let mut v = [HeroCtl::Play; 9];
+pub(crate) fn hero_ctls(set: HeroSet) -> ([HeroCtl; 10], usize) {
+    let mut v = [HeroCtl::Play; 10];
     let mut n = 1;
     // The owner's 2026-11-10 order: play, trailer, language, subtitles, mark-watched, favourite,
     // image. The discs are reordered where the row is BUILT, so focus, hit-testing and drawing all
@@ -211,6 +217,10 @@ pub(crate) fn hero_ctls(set: HeroSet) -> ([HeroCtl; 9], usize) {
     }
     if set.alt {
         v[n] = HeroCtl::Alt;
+        n += 1;
+    }
+    if set.version {
+        v[n] = HeroCtl::Version;
         n += 1;
     }
     v[n] = if set.mark == PosterMark::Watched {
@@ -267,12 +277,12 @@ pub(crate) fn focusable(ctl: HeroCtl, full_trailer: bool) -> bool {
 /// presentation mode. Every call site that enumerates the row for focus/hit-testing extent must go
 /// through this rather than `hero_ctls` directly, or the two can disagree about which controls
 /// exist right now.
-pub(crate) fn visible_ctls(set: HeroSet, full_trailer: bool) -> ([HeroCtl; 9], usize) {
+pub(crate) fn visible_ctls(set: HeroSet, full_trailer: bool) -> ([HeroCtl; 10], usize) {
     let (all, n) = hero_ctls(set);
     if !full_trailer {
         return (all, n);
     }
-    let mut v = [HeroCtl::Play; 9];
+    let mut v = [HeroCtl::Play; 10];
     let mut count = 0;
     for &c in &all[..n] {
         if focusable(c, full_trailer) {
@@ -380,6 +390,7 @@ pub(crate) fn disc_verb(ctl: HeroCtl, name_show: bool, favorited: bool) -> Optio
         (HeroCtl::Audio, _) => Some((4, audio_label())),
         (HeroCtl::Subtitles, _) => Some((5, subtitles_label())),
         (HeroCtl::Artwork, _) => Some((6, artwork_label())),
+        (HeroCtl::Version, _) => Some((7, version_label())),
         _ => None,
     }
 }
@@ -390,6 +401,7 @@ fn unfavorite_label() -> &'static CStr { crate::i18n::msg::browse_detail_unfavor
 fn audio_label() -> &'static CStr { crate::i18n::msg::browse_detail_audio_c() }
 fn subtitles_label() -> &'static CStr { crate::i18n::msg::settings_audio_subtitles_c() }
 fn artwork_label() -> &'static CStr { crate::i18n::msg::widgets_preplay_menu_edit_images_c() }
+fn version_label() -> &'static CStr { crate::i18n::msg::browse_detail_version_c() }
 
 /// The Trailer disc's play fields — extra identity and HUD title, always from start.
 /// `None` when the loaded item has no playable trailer (no button, no-op activate).
@@ -417,16 +429,187 @@ fn pill_w(measure: &dyn Measure, label: &CStr, sz: i32, icon: bool, trailing: bo
     isz + gap + measure.width(label, sz, true) + tgap + tsz + crate::ui::widgets::BTN_PILL_AIR
 }
 
-/// The PLAY control's width. With nothing watched it is a plain disc, the same diameter as the rest
-/// of the row ("el botón de play al mismo tamaño que el resto"). With a resume point it WIDENS into
-/// a capsule that carries the elapsed minutes INSIDE it ("46m"), so the primary control answers
-/// "how far in am I" without a second label anywhere (the owner's 2026-11-10 pass).
-pub(crate) fn hero_pill_w_for(measure: &dyn Measure, resume_ms: i64) -> f32 {
+/// **What the PLAY control carries inside it**, which is the one string both its width and its
+/// drawing must agree on.
+///
+/// A film states how far in it is ("46m"), the owner's 2026-11-10 pass. A STARTED show states the
+/// episode instead ("T2:E3"), because on a series the question the primary control answers is not
+/// "how far in am I" but "which one is next" - and it states it whether or not that episode has
+/// progress of its own, which is the case the capsule used to leave blank: finish an episode and the
+/// next one has no resume point, so there was nothing to say.
+///
+/// The reference writes the verb too ("Continuar T2:E3"). It is not drawn: measured with the
+/// fixture's own metric that label leaves 5.8px of the row's 1824 and overruns by 18.2 as soon as
+/// the episode reaches two digits, which is the ordinary case. Jellyfin's own client draws no text
+/// in that control at all.
+///
+/// Empty means a plain disc: a film with no resume point, a show never opened, and a show whose run
+/// the viewer has finished (no on-deck episode).
+pub(crate) fn play_label(d: &Detail) -> String {
+    if let Some(ep) = hero_episode(d) {
+        // NOTE the argument order: the generated signature is (episode, season), alphabetical,
+        // NOT the order the template writes them in.
+        return crate::i18n::msg::browse_detail_season_episode_short(ep.index, ep.season);
+    }
+    film_label(hero_resume_ns(d))
+}
+
+fn film_label(resume_ns: i64) -> String {
+    let resume_ms = resume_ns / 1_000_000;
     if resume_ms < 60_000 {
+        return String::new();
+    }
+    play_elapsed(resume_ms)
+}
+
+/// **What the row says while the item's own record is not in the store**: the answer of the card
+/// that was pressed, and after a landing the last one the record gave, so a page uncovered by Back
+/// keeps its row while it reads the item again.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Opening {
+    pub(crate) set: HeroSet,
+    pub(crate) label: String,
+    pub(crate) names_show: bool,
+    /// Whether anything told us the watched state and the heart. A disc whose state nobody knows
+    /// holds its slot without a face: drawing the "not watched" one would be a claim.
+    pub(crate) mark_known: bool,
+    pub(crate) favorite_known: bool,
+    is_show: bool,
+    resume_ns: i64,
+}
+
+impl Default for Opening {
+    /// Nothing known. The discs nearly every item ends up with hold their slots.
+    fn default() -> Self {
+        Opening {
+            set: HeroSet { favorite: Some(false), audio: true, subs: true, artwork: true, ..HeroSet::default() },
+            label: String::new(),
+            names_show: false,
+            mark_known: false,
+            favorite_known: false,
+            is_show: false,
+            resume_ns: 0,
+        }
+    }
+}
+
+impl Opening {
+    /// From the item's card and, for a show, the episode it would continue with.
+    pub(crate) fn of_card(card: Option<&CatalogMovie>, next: Option<&CatalogMovie>) -> Self {
+        let mut o = Opening::default();
+        o.is_show = next.is_some() || card.is_some_and(|m| m.kind == 1);
+        // The deck offers S1E1 of a show nobody has touched (`show_started`).
+        let next = next.filter(|e| e.resume_ms > 0 || (e.season_index, e.ep_index) != (1, 1));
+        let file = if o.is_show { next } else { card };
+        if let Some(m) = file {
+            o.resume_ns = crate::metadata::resume_ns(m.resume_ms, m.dur_ns / 1_000_000);
+        }
+        o.names_show = next.is_some();
+        o.label = match next {
+            Some(e) => crate::i18n::msg::browse_detail_season_episode_short(e.ep_index.into(), e.season_index.into()),
+            None => film_label(o.resume_ns),
+        };
+        o.set.restart = has_restart(o.resume_ns);
+        if let Some(n) = file.and_then(|m| m.streams) {
+            (o.set.audio, o.set.subs, o.set.version) = (n.audio > 1, n.subtitles > 0, n.versions > 1);
+        } else if card.is_some_and(|m| m.kind == 2) {
+            // A season's record names no tracks at all.
+            (o.set.audio, o.set.subs) = (false, false);
+        }
+        if let Some(m) = card {
+            o.set.favorite = Some(m.favorite);
+            o.favorite_known = true;
+            o.set_watched(m.watched);
+        }
+        o
+    }
+
+    /// From a row of a show's page, which states its progress and nothing else.
+    pub(crate) fn of_episode(ep: &Episode) -> Self {
+        let mut o = Opening::default();
+        o.resume_ns = crate::metadata::resume_ns(ep.resume_ms, ep.dur_ms);
+        o.label = film_label(o.resume_ns);
+        o.set.restart = has_restart(o.resume_ns);
+        o.set.mark = hero_watch_state(false, false, ep.watched, o.resume_ns);
+        o.mark_known = true;
+        o
+    }
+
+    pub(crate) fn of_detail(d: &Detail) -> Self {
+        Opening {
+            set: hero_set(d),
+            label: play_label(d),
+            names_show: watch_names_show(d),
+            mark_known: true,
+            favorite_known: true,
+            is_show: d.is_show,
+            resume_ns: hero_resume_ns(d),
+        }
+    }
+
+    fn set_watched(&mut self, on: bool) {
+        self.set.mark = hero_watch_state(self.is_show, self.names_show, on, self.resume_ns);
+        self.mark_known = true;
+    }
+
+    /// The viewer's own press, by `metadata::set_watched_local`'s rule: a leaf settles at once, a
+    /// started show keeps its progress until the server answers.
+    pub(crate) fn press_watched(&mut self, on: bool) {
+        if !self.is_show {
+            self.resume_ns = 0;
+            self.set.restart = false;
+            self.label.clear();
+        }
+        self.set_watched(on);
+    }
+
+    /// Does `ctl` have a face to show and a verb to do?
+    pub(crate) fn knows(&self, ctl: HeroCtl) -> bool {
+        match ctl {
+            HeroCtl::Favorite => self.favorite_known,
+            ctl if ctl.is_watch() => self.mark_known,
+            _ => true,
+        }
+    }
+}
+
+/// The row a landed item offers. *Also available* is the store's answer and not the item's, so the
+/// screen adds it.
+pub(crate) fn hero_set(d: &Detail) -> HeroSet {
+    HeroSet {
+        restart: has_restart(hero_resume_ns(d)),
+        // The preview path replaced the disc. Play Trailer stays in the item menu. (Confirmed as
+        // the shipped decision by `screens::detail::tests` — see
+        // `a_movie_trailer_disc_plays_the_extra_from_the_start` et al., which explicitly assert
+        // `!hero_set().trailer` and then drive `ELEM_TRAILER` directly to prove `activate_hero`'s
+        // handling stays correct even though the disc itself is never shown.)
+        trailer: false,
+        alt: false,
+        mark: hero_mark(d),
+        favorite: Some(d.is_favorite),
+        audio: d.audio.len() > 1,
+        subs: !d.subs.is_empty(),
+        // **The artwork disc rides on the item's id.** The remote-image routes are addressed by
+        // it, so any item can be offered the pictures the providers already hold for it; the
+        // picker itself says so when the server refuses the write.
+        artwork: !d.rk.is_empty(),
+        // **The versions disc rides on the item's own MediaSources**: one version means no
+        // choice, and the row does not grow a control that would open a list of one.
+        version: d.versions.len() > 1,
+    }
+}
+
+/// The PLAY control's width. With nothing to say it is a plain disc, the same diameter as the rest
+/// of the row ("el botón de play al mismo tamaño que el resto"). Otherwise it WIDENS into a capsule
+/// around [`play_label`].
+///
+/// Takes the LABEL rather than a resume point on purpose: deriving the string twice, once to measure
+/// and once to draw, is how a capsule ends up a different width from its own contents.
+pub(crate) fn hero_pill_w_for(measure: &dyn Measure, label: &str) -> f32 {
+    if label.is_empty() {
         return CD;
     }
-    let label = play_elapsed(resume_ms);
-    let text = measure.width_str(&label, theme::size::CAPTION, true);
+    let text = measure.width_str(label, theme::size::CAPTION, true);
     // Icon box + gap + the run + the capsule's own air, never narrower than a plain disc.
     (CD * 0.55 + 10.0 + text + CD * 0.45).max(CD)
 }
@@ -449,7 +632,7 @@ pub(crate) struct HeroWidths {
     pub(crate) pill: f32,
     pub(crate) alt: f32,
     /// the discs, in [`disc_verb`]'s slot order, each already unfurled
-    pub(crate) disc: [f32; 7],
+    pub(crate) disc: [f32; 8],
 }
 
 /// The accumulation itself, PURE: the drawn frame of control `i` in `set`, given both pills'
@@ -469,12 +652,14 @@ pub(crate) fn hero_btn_rect_at(set: HeroSet, i: usize, y: f32, cw: HeroWidths) -
         HeroCtl::Audio => cw.disc[4],
         HeroCtl::Subtitles => cw.disc[5],
         HeroCtl::Artwork => cw.disc[6],
+        HeroCtl::Version => cw.disc[7],
     };
-    // Justified to the RIGHT margin (the owner's 2026-11-10 pass: "justificados a derecha"): the
-    // row's own total width decides its left edge, so the last control ends on the safe edge.
-    let total: f32 = v[..n].iter().map(|&c| width_of(c)).sum::<f32>()
-        + CGAP * (n.saturating_sub(1)) as f32;
-    let mut x = crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X - total;
+    // **Aligned to the copy column's left edge**, the reference's own row
+    // (`display: flex; gap: 22px` starting under the title). It used to be justified to the right
+    // margin, which on a 1224-wide column left the controls floating under the far end of the
+    // prose, disconnected from the title they act on.
+    let _ = v[..n].iter().map(|&c| width_of(c)).sum::<f32>();
+    let mut x = crate::ui::detail_layout::HERO_TEXT_X;
     let mut w = cw.pill;
     for (k, &c) in v[..n].iter().enumerate() {
         w = width_of(c);
@@ -495,114 +680,19 @@ pub(crate) fn hero_btn_rect_at(set: HeroSet, i: usize, y: f32, cw: HeroWidths) -
 /// [`CD`]-wide discs and the answer cannot depend on focus at all. The verb is still NAMED - the
 /// row's right end carries the focused disc's own word (see [`disc_verb`]) - it just is not part of
 /// the control.
-pub(crate) fn disc_caps() -> [f32; 7] {
-    [CD; 7]
+pub(crate) fn disc_caps() -> [f32; 8] {
+    [CD; 8]
 }
 
 /// The live widths, combining [`hero_pill_w`]/[`alt_pill_w`]/[`disc_caps`] — the one function
 /// `DetailScreen`'s `Focusable` queries and `draw` both call, so they can never drift (mirrors
 /// `ui/detail.rs::hero_widths`, over `Measure` instead of `crate::text` directly).
-pub(crate) fn hero_widths(measure: &dyn Measure, resume_ms: i64) -> HeroWidths {
+pub(crate) fn hero_widths(measure: &dyn Measure, label: &str) -> HeroWidths {
     HeroWidths {
-        pill: hero_pill_w_for(measure, resume_ms),
+        pill: hero_pill_w_for(measure, label),
         alt: alt_pill_w(measure),
         disc: disc_caps(),
     }
-}
-
-pub(crate) fn hero_credit(d: &Detail) -> Option<(&'static str, Vec<&str>)> {
-    if d.is_show {
-        let names: Vec<&str> = d
-            .crew
-            .iter()
-            .filter(|credit| credit.role.contains("Writer"))
-            .map(|credit| credit.tag.as_str())
-            .collect();
-        return (!names.is_empty()).then_some((crate::i18n::msg::browse_detail_created_by(), names));
-    }
-    let names: Vec<&str> = d.directors.iter().map(String::as_str).collect();
-    (!names.is_empty()).then_some((crate::i18n::msg::browse_detail_directed_by(), names))
-}
-
-pub(crate) fn has_people(d: &Detail) -> bool {
-    !d.cast.is_empty() || hero_credit(d).is_some()
-}
-
-/// The height the cast and crew band will take, without painting it: the hero chain has to know it
-/// before the action row can be placed (issue #315/#323).
-pub(crate) fn people_h(d: &Detail, measure: &dyn Measure) -> f32 {
-    let mut h = 0.0;
-    if !d.cast.is_empty() {
-        let names: Vec<&str> = d
-            .cast
-            .iter()
-            .take(PEOPLE_CAST)
-            .map(|credit| credit.tag.as_str())
-            .collect();
-        h += people_line_h("", &names, measure);
-    }
-    if let Some((label, names)) = hero_credit(d) {
-        h += people_line_h(label, &names, measure);
-    }
-    h
-}
-
-pub(crate) fn draw_people(p: Painter, d: &Detail, top: f32, measure: &dyn Measure) {
-    let mut y = top;
-    if !d.cast.is_empty() {
-        let names: Vec<&str> = d
-            .cast
-            .iter()
-            .take(PEOPLE_CAST)
-            .map(|credit| credit.tag.as_str())
-            .collect();
-        y += people_line(p, "", &names, y, measure);
-    }
-    if let Some((label, names)) = hero_credit(d) {
-        people_line(p, label, &names, y, measure);
-    }
-}
-
-fn people_line(
-    p: Painter,
-    label: &str,
-    names: &[&str],
-    top: f32,
-    measure: &dyn Measure,
-) -> f32 {
-    use crate::ui::detail_layout::{HERO_TEXT_W, HERO_TEXT_X};
-    let joined = people_join(names);
-    let view = people_view(&joined, label, measure);
-    let h = view.measure_h(HERO_TEXT_W);
-    view.draw(p, Rect::new(HERO_TEXT_X, top, HERO_TEXT_W, 0.0));
-    h
-}
-
-fn people_join(names: &[&str]) -> String {
-    names
-        .iter()
-        .map(|name| name.replace(' ', "\u{a0}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn people_view<'a>(joined: &'a str, label: &'a str, measure: &'a dyn Measure) -> TextView<'a> {
-    use crate::ui::detail_layout::{PEOPLE_INK, PEOPLE_LEAD};
-    let view = TextView::new(joined, theme::size::CAPTION, PEOPLE_INK)
-        .with_measure(measure)
-        .leading(PEOPLE_LEAD)
-        .max_lines(PEOPLE_MAX_LINES)
-        .h(HAlign::Left);
-    if label.is_empty() {
-        view
-    } else {
-        view.lead_quiet(label, PEOPLE_LABEL_INK)
-    }
-}
-
-fn people_line_h(label: &str, names: &[&str], measure: &dyn Measure) -> f32 {
-    let joined = people_join(names);
-    people_view(&joined, label, measure).measure_h(crate::ui::detail_layout::HERO_TEXT_W)
 }
 
 /// **The item's own date, as the identity line says it**: the year alone for a film or a show, and
@@ -614,6 +704,13 @@ pub(crate) fn hero_year(d: &Detail) -> String {
         return crate::ui::fmt::pretty_date(&ep.aired, 0);
     }
     if d.year > 0 {
+        // A finished show states a RANGE, which is the fact the reference's meta row leads with
+        // (`2021-2024 . 3 temporadas . ...`). An ongoing one has no end year to state, and a show
+        // that ran inside one year would print `2019-2019`, which says less than `2019`: both keep
+        // the single year. An end year BEFORE the start is a server contradiction, not a range.
+        if d.is_show && d.end_year > d.year {
+            return format!("{}-{}", d.year, d.end_year);
+        }
         return d.year.to_string();
     }
     String::new()
@@ -653,9 +750,233 @@ pub(crate) fn community_score(d: &Detail) -> Option<f64> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
+/// **The identity line's technical tags, in the order they are drawn**: the resolution, the dynamic
+/// range, then what the item offers a viewer who needs it (`CC`, `SDH`, `AD`).
+///
+/// Pure and in one place, for the same reason [`play_label`] is: this used to be a resolution drawn
+/// by hand followed by a three-entry loop, so the tags' ORDER and the conditions that produce them
+/// could only be read off the drawing code, and their total width could not be measured at all
+/// without a GL context. `Cow`, because only the resolution is built per call; the rest are the
+/// catalog's own `&'static str`s and must not be copied once a frame.
+pub(crate) fn meta_badges(d: &Detail) -> Vec<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    let mut out: Vec<Cow<'static, str>> = Vec::new();
+    if let Some(res) = crate::ui::fmt::resolution(&d.video_resolution, d.width, d.height) {
+        out.push(Cow::Owned(res));
+    }
+    if let Some(range) = crate::ui::fmt::dynamic_range(&d.video_range, d.hdr) {
+        out.push(Cow::Borrowed(range));
+    }
+    for (present, label) in [
+        (!d.subs.is_empty(), crate::i18n::msg::widgets_badge_cc()),
+        (d.subs.iter().any(|s| s.sdh), crate::i18n::msg::widgets_badge_sdh()),
+        (d.audio.iter().any(|s| s.ad), crate::i18n::msg::widgets_badge_ad()),
+    ] {
+        if present {
+            out.push(Cow::Borrowed(label));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_meta_row_tags_name_which_hdr_it_is_in_the_order_they_are_drawn() {
+        let film = |range: &str, hdr: bool| Detail {
+            video_resolution: "4k".into(),
+            width: 3840,
+            height: 2160,
+            video_range: range.into(),
+            hdr,
+            ..Default::default()
+        };
+        let tags = |d: &Detail| {
+            meta_badges(d).iter().map(|c| c.to_string()).collect::<Vec<_>>()
+        };
+
+        // The resolution leads and the range follows it, which is the pair the reference's meta row
+        // opens its technical half with. A 4K HDR10 file used to look exactly like a 4K SDR one:
+        // `Detail::hdr` was parsed and read by nobody, and the range's NAME was thrown away.
+        assert_eq!(tags(&film("HDR10", true)), ["4K", "HDR10"]);
+        assert_eq!(tags(&film("SDR", false)), ["4K"]);
+        assert_eq!(tags(&film("DOVIWithHDR10", true)), ["4K", "DV"]);
+
+        // The accessibility tags come after both, and each states a fact about the tracks rather
+        // than about the picture.
+        let mut full = film("HDR10", true);
+        full.subs = vec![
+            crate::metadata::Stream::default(),
+            crate::metadata::Stream { sdh: true, ..Default::default() },
+        ];
+        full.audio = vec![crate::metadata::Stream { ad: true, ..Default::default() }];
+        assert_eq!(tags(&full), ["4K", "HDR10", "CC", "SDH", "AD"]);
+
+        // A show container has no video stream of its own, so it badges no picture at all - not a
+        // zero resolution and not an SDR range.
+        assert!(tags(&Detail { is_show: true, ..Default::default() }).is_empty());
+    }
+
+    #[test]
+    fn the_meta_row_tags_leave_room_for_the_identity_text_beside_them() {
+        // The copy column is the whole budget, and the tags are its right-hand end. The text half is
+        // unbounded in principle (an episode prints its show's title), so what this gates is the
+        // half that IS bounded: every tag present, each at its widest spelling, still has to leave
+        // room for the identity line a long-running show writes.
+        let measure = crate::ui::fixture::FixtureMeasure;
+        // The widest run the DRAWING can produce, asked of `meta_badges` itself rather than typed
+        // out here: a resolution class that spells out its scan lines, the longest range name, and
+        // every accessibility tag. A tag added to that function tomorrow is measured by this gate
+        // without anyone remembering to list it.
+        let widest = Detail {
+            video_resolution: "1440".into(),
+            video_range: "HDR10Plus".into(),
+            hdr: true,
+            subs: vec![crate::metadata::Stream { sdh: true, ..Default::default() }],
+            audio: vec![crate::metadata::Stream { ad: true, ..Default::default() }],
+            ..Default::default()
+        };
+        let drawn = meta_badges(&widest);
+        let tags: f32 = drawn
+            .iter()
+            .map(|t| crate::ui::widgets::badge_w(t, None, &measure) + theme::space::XS)
+            .sum();
+
+        // Measured the way `dotted_run` lays the line out: each part, with `SM . SM` between them.
+        let parts = ["2021-2024", "3 seasons, 24 episodes", "TV-MA"];
+        let text: f32 = parts
+            .iter()
+            .map(|p| measure.width_str(p, theme::size::BODY, false))
+            .sum::<f32>()
+            + (parts.len() - 1) as f32
+                * (2.0 * theme::space::SM + measure.width_str("\u{b7}", theme::size::BODY, false));
+        // And the audience score that sits between the text and the tags: a 24px star, its gap, the
+        // number, and the run's own trailing air.
+        let score = 24.0
+            + theme::space::XS
+            + measure.width_str("8.4", theme::size::LABEL, true)
+            + theme::space::SM;
+
+        assert!(
+            text + score + tags <= crate::ui::detail_layout::HERO_TEXT_W,
+            "text {text} + score {score} + tags {tags} overruns the {} copy column",
+            crate::ui::detail_layout::HERO_TEXT_W
+        );
+        // Last, so that a run which grew WIDER fails the budget above rather than this line.
+        assert_eq!(drawn, ["1440p", "HDR10+", "CC", "SDH", "AD"], "the widest run changed shape");
+    }
+
+    #[test]
+    fn the_capsule_names_the_episode_a_started_show_would_resume() {
+        let ep = |season: i64, index: i64, resume_ms: i64| crate::metadata::Episode {
+            rk: "e".into(),
+            index,
+            season,
+            resume_ms,
+            dur_ms: 3_600_000,
+            ..Default::default()
+        };
+        let show = |on_deck: Option<crate::metadata::Episode>| Detail {
+            is_show: true,
+            on_deck,
+            ..Default::default()
+        };
+
+        // Mid-episode: the episode, not the minutes - and season 2 episode 3, never the swap. The
+        // generated signature takes (episode, season) ALPHABETICALLY, not in template order, so
+        // getting it backwards would be silent. Asserted in all three shipped languages because the
+        // initials are a translation: Spanish abbreviates "Temporada", English "Season", and
+        // Belarusian keeps the Latin pair because Сезон and Серыя share an initial.
+        let mid = show(Some(ep(2, 3, 2_760_000)));
+        for (preference, want) in [
+            (crate::i18n::Preference::En, "S2:E3"),
+            (crate::i18n::Preference::Es, "T2:E3"),
+            (crate::i18n::Preference::Be, "S2:E3"),
+        ] {
+            let _guard = crate::i18n::language_on_this_thread_for_test(preference);
+            assert_eq!(play_label(&mid), want, "{preference:?}");
+        }
+
+        // Between episodes the show is still started (the server's on-deck moved on) and the next
+        // episode has no resume point of its own. This is the case that used to say NOTHING.
+        let mut started = show(Some(ep(2, 4, 0)));
+        started.seasons = vec![crate::metadata::Season {
+            rk: "s2".into(),
+            index: 2,
+            title: "Season 2".into(),
+            leaf_count: 10,
+            viewed_leaf_count: 3,
+        }];
+        assert_eq!(play_label(&started), "S2:E4");
+
+        // Never opened: no on-deck progress anywhere, so a plain disc.
+        assert_eq!(play_label(&show(Some(ep(1, 1, 0)))), "");
+        assert_eq!(play_label(&show(None)), "");
+
+        // A film keeps stating how far in it is, and a sub-minute position is not a position.
+        let film = |resume_ms: i64| Detail {
+            is_show: false,
+            resume_ms,
+            dur_ms: 3_600_000,
+            ..Default::default()
+        };
+        assert_eq!(play_label(&film(2_760_000)), "46m");
+        assert_eq!(play_label(&film(30_000)), "");
+    }
+
+    #[test]
+    fn the_capsule_is_measured_from_the_string_it_draws() {
+        // The defect this guards: a width derived from one string and contents drawn from another.
+        // Both paths go through `play_label` now, so the only way to drift is to measure something
+        // else entirely.
+        let measure = crate::ui::fixture::FixtureMeasure;
+        for label in ["", "46m", "T2:E3", "T12:E13"] {
+            let widths = hero_widths(&measure, label);
+            assert_eq!(widths.pill, hero_pill_w_for(&measure, label));
+            if label.is_empty() {
+                assert_eq!(widths.pill, CD, "nothing to say is a plain disc");
+            } else {
+                let text = measure.width_str(label, theme::size::CAPTION, true);
+                assert!(
+                    widths.pill >= text,
+                    "{label:?}: capsule {} is narrower than its own text {text}",
+                    widths.pill
+                );
+            }
+        }
+        // A longer label is a wider capsule, or the measurement is not reading the label at all.
+        assert!(hero_pill_w_for(&measure, "T12:E13") > hero_pill_w_for(&measure, "T2:E3"));
+    }
+
+    #[test]
+    fn a_finished_show_states_its_run_as_a_range() {
+        let show = |year: i64, end_year: i64| Detail {
+            is_show: true,
+            year,
+            end_year,
+            ..Default::default()
+        };
+        assert_eq!(hero_year(&show(2021, 2024)), "2021-2024");
+        // An ongoing show has no end year to state.
+        assert_eq!(hero_year(&show(2021, 0)), "2021");
+        // One year is not a range, and `2019-2019` says less than `2019`.
+        assert_eq!(hero_year(&show(2019, 2019)), "2019");
+        // A server contradiction is not a range either.
+        assert_eq!(hero_year(&show(2021, 2019)), "2021");
+        // A film carries the field too (zero), and must never grow a range.
+        assert_eq!(
+            hero_year(&Detail {
+                is_show: false,
+                year: 2008,
+                end_year: 2010,
+                ..Default::default()
+            }),
+            "2008"
+        );
+        assert_eq!(hero_year(&show(0, 2024)), "");
+    }
 
     // TEST ONLY: this module's few call sites still read/write metadata as free functions, a
     // shape written for the old crate-global statics. A thread-confined store (same pattern as
@@ -684,6 +1005,7 @@ mod tests {
             audio: false,
             subs: false,
             artwork: false,
+            version: false,
         }
     }
 
@@ -876,7 +1198,7 @@ mod tests {
         let cw = HeroWidths {
             pill: 200.0,
             alt: 260.0,
-            disc: [CD; 7],
+            disc: [CD; 8],
         };
         for restart in [false, true] {
             for alt in [false, true] {
@@ -935,23 +1257,15 @@ mod tests {
                 tag_key: String::new(),
             }
         }
-        let movie = Detail {
-            directors: vec!["Jane Doe".into()],
-            ..Default::default()
+        let keys = |d: &Detail| -> Vec<String> {
+            let links = super::super::table::Links::of(d, 0.0, 0.0, &crate::ui::fixture::FixtureMeasure);
+            links.facts.iter().flat_map(|l| &l.keys).map(|(k, _)| k.to_str().unwrap().to_owned()).collect()
         };
-        assert_eq!(hero_credit(&movie), Some(("Directed by", vec!["Jane Doe"])));
-        let show = Detail {
-            is_show: true,
-            crew: vec![
-                credit("Pilot Director", "Director"),
-                credit("Kerry Ehrin", "Writer"),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(
-            hero_credit(&show),
-            Some(("Created by", vec!["Kerry Ehrin"]))
-        );
+        let crew = vec![credit("Jane Doe", "Director"), credit("Kerry Ehrin", "Writer")];
+        let movie = Detail { crew: crew.clone(), ..Default::default() };
+        assert_eq!(keys(&movie), ["Directed by", "Written by"]);
+        let show = Detail { is_show: true, crew, ..Default::default() };
+        assert_eq!(keys(&show), ["Directed by", "Created by"], "a show's writers created it");
     }
 
     #[test]
@@ -965,11 +1279,27 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
         let (controls, n) = hero_ctls(set);
         assert_eq!(
             &controls[..n],
             &[HeroCtl::Play, HeroCtl::Restart, HeroCtl::MarkUnwatched]
+        );
+    }
+
+    #[test]
+    fn the_versions_disc_appears_only_when_the_item_has_a_choice() {
+        let without = set_full(false, false, PosterMark::None, false);
+        let with = HeroSet {
+            version: true,
+            ..without
+        };
+        assert!(index_of(without, HeroCtl::Version).is_none());
+        assert!(index_of(with, HeroCtl::Version).is_some());
+        assert!(
+            disc_verb(HeroCtl::Version, false, false).is_some(),
+            "the disc names its verb at the row's right end"
         );
     }
 
@@ -984,6 +1314,7 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
         let with = HeroSet {
             alt: true,
@@ -1006,6 +1337,7 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
                 let (controls, n) = hero_ctls(set);
                 assert!(controls[..n].iter().all(|ctl| matches!(
@@ -1130,6 +1462,7 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
         let wide = HeroSet {
             restart: true,
@@ -1140,6 +1473,7 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
         assert_eq!(ctl_at(compact, 1), Some(HeroCtl::MarkWatched));
         assert_eq!(ctl_at(wide, 1), Some(HeroCtl::Restart));
@@ -1157,11 +1491,12 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
         let widths = HeroWidths {
             pill: 210.0,
             alt: 300.0,
-            disc: [90.0, 120.0, 120.0, 120.0, CD, CD, CD],
+            disc: [90.0, 120.0, 120.0, 120.0, CD, CD, CD, CD],
         };
         let (controls, n) = hero_ctls(set);
         for i in 1..n {
@@ -1190,16 +1525,23 @@ mod tests {
                         for audio in [false, true] {
                             for subs in [false, true] {
                                 for artwork in [false, true] {
-                                    let set = HeroSet { restart, trailer, alt, mark, favorite: Some(false), audio, subs, artwork };
+                                    let set = HeroSet { restart, trailer, alt, mark, favorite: Some(false), audio, subs, artwork, version: true };
                                     let (_, n) = hero_ctls(set);
-                                    let widths = hero_widths(&measure, if restart { 2_760_000 } else { 0 });
-                                    let last = hero_btn_rect_at(set, n - 1, 0.0, widths);
-                                    assert!(
-                                        last.x + last.w <= crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X + 0.01,
-                                        "{set:?} ends at {}",
-                                        last.x + last.w
-                                    );
-                                    assert_eq!(widths.disc, [CD; 7], "a disc is its own diameter");
+                                    // Every label the capsule can carry, widest cases included: a
+                                    // long film's run, and an episode deep into a long-running
+                                    // show. The capsule is the only part of the row that is not a
+                                    // fixed disc, so it is the only way the row can reach the
+                                    // column.
+                                    for label in ["", "46m", "205m", "T2:E3", "T12:E13", "T25:E1000"] {
+                                        let widths = hero_widths(&measure, if restart { label } else { "" });
+                                        let last = hero_btn_rect_at(set, n - 1, 0.0, widths);
+                                        assert!(
+                                            last.x + last.w <= crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X + 0.01,
+                                            "{set:?} with {label:?} ends at {}",
+                                            last.x + last.w
+                                        );
+                                        assert_eq!(widths.disc, [CD; 8], "a disc is its own diameter");
+                                    }
                                 }
                             }
                         }
@@ -1242,6 +1584,7 @@ mod tests {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
         let (_, n) = hero_ctls(set);
         let last = hero_btn_rect_at(
@@ -1251,7 +1594,7 @@ mod tests {
             HeroWidths {
                 pill: PW + 62.0,
                 alt: 340.0,
-                disc: [CD; 7],
+                disc: [CD; 8],
             },
         );
         assert!(last.x + last.w <= crate::ui::consts::SCR_W - crate::ui::consts::MARGIN_X + 0.01);

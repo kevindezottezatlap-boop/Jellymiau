@@ -196,6 +196,10 @@
     "value": "Playback failed — the TV did not finish starting the stream",
     "description": "failure load_timeout"
   },
+  "widgets.failure.playback_info": {
+    "value": "Playback failed — the server did not answer the playback request",
+    "description": "failure playback_info: the Jellyfin server gave no usable answer when asked how to play the item"
+  },
   "widgets.failure.no_pass": {
     "value": "This server has no {subscription}",
     "description": "Player error caption or supporting subscription fact.",
@@ -318,9 +322,24 @@
     "value": "Quality",
     "description": "Option or section label in the player overflow menu."
   },
+  "widgets.menu.sleep_timer": {
+    "value": "Sleep timer",
+    "description": "Row in the player's quality menu, and the heading of the panel it opens. The panel picks when playback stops by itself."
+  },
+  "widgets.menu.sleep_timer.end": {
+    "value": "End of current video",
+    "description": "Sleep timer choice: playback stops when the video playing ends."
+  },
   "widgets.menu.stats": {
     "value": "Stats for nerds",
     "description": "Option or section label in the player overflow menu."
+  },
+  "widgets.next.still_watching": {
+    "value": "Still watching? · {episode}",
+    "description": "Up-next episode card over the player when the countdown waits because nobody has touched the remote for a while; keep the supplied episode title intact.",
+    "args": {
+      "episode": "str"
+    }
   },
   "widgets.next.caption": {
     "value": "Up Next · {episode}",
@@ -328,10 +347,6 @@
     "args": {
       "episode": "str"
     }
-  },
-  "widgets.next.credits": {
-    "value": "Watch Credits",
-    "description": "Up-next episode card over the player; keep the supplied episode title intact."
   },
   "widgets.next.episode": {
     "value": "Next Episode",
@@ -352,6 +367,10 @@
   "widgets.panel.load_timeout": {
     "value": "the television media pipeline did not finish starting the stream in time",
     "description": "panel load_timeout"
+  },
+  "widgets.panel.playback_info": {
+    "value": "the server gave no usable answer to the PlaybackInfo request",
+    "description": "Player diagnostic reason; preserve technical device paths and protocol endpoints."
   },
   "widgets.panel.no_video": {
     "value": "the stream carries no video track",
@@ -396,9 +415,24 @@
     "value": "Direct Stream",
     "description": "Human-readable description of the active playback delivery mode."
   },
+  "widgets.player.chapter_now": {
+    "value": "Chapter {number} · {title}",
+    "description": "Player transport: the chapter now playing, number and its own name.",
+    "args": {
+      "number": "i64",
+      "title": "str"
+    }
+  },
   "widgets.player.chapters": {
     "value": "Chapters",
     "description": "Bottom navigation tab in the player."
+  },
+  "widgets.player.ends_at": {
+    "value": "Ends at {time}",
+    "description": "Player transport, beside the discs: the wall-clock time the item will finish at.",
+    "args": {
+      "time": "str"
+    }
   },
   "widgets.player.info": {
     "value": "Info",
@@ -451,6 +485,10 @@
   "widgets.reason.load_timeout": {
     "value": "This TV did not finish starting the video stream in time",
     "description": "reason load_timeout"
+  },
+  "widgets.reason.playback_info": {
+    "value": "The server did not answer the playback request",
+    "description": "reason playback_info: the Jellyfin server gave no usable answer when asked how to play the item"
   },
   "widgets.reason.no_video": {
     "value": "This file has no video track",
@@ -708,6 +746,54 @@
   "widgets.subs.plain_text": {
     "description": "A subtitle track that is plain text (restylable) rather than an image.",
     "value": "Text"
+  },
+  "widgets.subs.provider.added": {
+    "description": "Read-out after a subtitle was downloaded from a provider and the server indexed it.",
+    "value": "Subtitle added"
+  },
+  "widgets.subs.provider.change_language": {
+    "description": "Row that returns to the language list of the subtitle provider search.",
+    "value": "Change language"
+  },
+  "widgets.subs.provider.downloading": {
+    "description": "Read-out while a chosen provider result is being downloaded.",
+    "value": "Downloading…"
+  },
+  "widgets.subs.provider.empty": {
+    "description": "Read-out when no provider offered a subtitle in the chosen language.",
+    "value": "No subtitle found in this language"
+  },
+  "widgets.subs.provider.failed": {
+    "description": "Read-out when the subtitle provider search or the download could not reach the server.",
+    "value": "The subtitle providers did not answer"
+  },
+  "widgets.subs.provider.language": {
+    "description": "Row that opens the language list of the subtitle provider search.",
+    "value": "Language"
+  },
+  "widgets.subs.provider.loading": {
+    "description": "Read-out while the languages a subtitle search supports are being loaded.",
+    "value": "Loading languages…"
+  },
+  "widgets.subs.provider.pending": {
+    "description": "Read-out when a download was accepted but the server has not indexed the subtitle yet.",
+    "value": "The server is still indexing it"
+  },
+  "widgets.subs.provider.download_failed": {
+    "description": "Read-out when a downloaded subtitle could not be saved by the server (a refusal, or the item could not be re-read).",
+    "value": "Couldn’t download the subtitle"
+  },
+  "widgets.subs.provider.refresh": {
+    "description": "Row that re-reads the item to see whether a pending subtitle download has landed.",
+    "value": "Check again"
+  },
+  "widgets.subs.provider.search": {
+    "description": "Row in the player's subtitle menu that opens the online subtitle search.",
+    "value": "Search subtitles online"
+  },
+  "widgets.subs.provider.searching": {
+    "description": "Read-out while the subtitle providers are being searched.",
+    "value": "Searching…"
   },
   "widgets.toggle.off": {
     "value": "Off",

@@ -12,8 +12,13 @@ fn an_empty_track_list_falls_back_to_the_codec_default() {
         Some((-1, "ac3".into()))
     );
     assert!(
-        pick_dp_audio(&[], "truehd").is_none(),
+        pick_dp_audio(&[], "dca").is_none(),
         "a non-direct-playable default must transcode"
+    );
+    assert_eq!(
+        pick_dp_audio(&[], "truehd").map(|(i, c, _)| (i, c)),
+        Some((-1, "truehd".into())),
+        "a format the app converts to AC-3 direct-plays"
     );
 }
 
@@ -64,17 +69,17 @@ fn the_flagged_default_wins_over_an_earlier_track() {
 
 #[test]
 fn smart_dp_takes_a_playable_sibling_over_a_non_playable_default() {
-    // A 4K HEVC item: TrueHD default + an AC3 sibling — direct-play beats the server's
-    // video-downscaling transcode.
-    let tracks = [trk(1, "truehd", "eng", true), trk(2, "ac3", "eng", false)];
-    assert_eq!(pick_dp_audio(&tracks, "truehd"), Some((1, "ac3".into(), 2)));
+    // A 4K HEVC item: a DTS default + an AC3 sibling — direct-play beats the server's
+    // video-downscaling transcode. TrueHD is not this case any more: the app converts it.
+    let tracks = [trk(1, "dca", "eng", true), trk(2, "ac3", "eng", false)];
+    assert_eq!(pick_dp_audio(&tracks, "dca"), Some((1, "ac3".into(), 2)));
 }
 
 
 #[test]
 fn no_direct_playable_track_means_transcode() {
-    let tracks = [trk(1, "truehd", "eng", true), trk(2, "dts", "eng", false)];
-    assert!(pick_dp_audio(&tracks, "truehd").is_none());
+    let tracks = [trk(1, "dca", "eng", true), trk(2, "dts", "eng", false)];
+    assert!(pick_dp_audio(&tracks, "dca").is_none());
 }
 
 
@@ -185,19 +190,19 @@ fn the_audio_ladder_walks_its_rungs_in_order() {
         (
             "rung 4: a selected non-DP track with only a foreign DP sibling — smart-DP",
             vec![
-                server_selected(trk(1, "truehd", "eng", false)),
+                server_selected(trk(1, "dca", "eng", false)),
                 trk(2, "ac3", "fra", false),
             ],
-            "truehd",
+            "dca",
             Some((1, "ac3".into(), 2)),
         ),
         (
             "nothing direct-playable, selected or not → transcode",
             vec![
-                server_selected(trk(1, "truehd", "eng", false)),
+                server_selected(trk(1, "dca", "eng", false)),
                 trk(2, "dts", "rus", true),
             ],
-            "truehd",
+            "dca",
             None,
         ),
     ];
@@ -348,8 +353,9 @@ fn an_empty_tag_only_matches_on_the_id() {
 
 #[test]
 fn a_remembered_audio_that_cannot_direct_play_is_not_offered() {
-    // TrueHD does not direct play: the plan must not carry it just because it was chosen once.
-    let tracks = [trk(101, "truehd", "spa", false), trk(102, "aac", "eng", true)];
+    // DTS does not direct play on this set: the plan must not carry it just because it was
+    // chosen once. TrueHD would be offered now: the app converts it to AC-3.
+    let tracks = [trk(101, "dca", "spa", false), trk(102, "aac", "eng", true)];
     assert_eq!(remembered_audio(&tracks, &remembered("series9", "spa", 101)), None);
 }
 
@@ -414,4 +420,59 @@ fn a_named_subtitle_resolves_to_the_renderers_ordinal_or_to_off() {
     assert_eq!(chosen_subtitle(&subs, 9), None, "a sidecar has no container ordinal");
     assert_eq!(chosen_subtitle(&subs, 77), None, "an id the file does not carry");
     assert_eq!(chosen_subtitle(&subs, 0), None, "Off");
+}
+
+/// **The server's answer for this user is what a direct play starts with** (#640): the profile's
+/// audio language, and the subtitle its mode asks for. Graded from the wire, because the flag the
+/// ladder reads was there all along and nothing set it.
+#[test]
+fn a_direct_play_starts_with_the_tracks_the_server_names() {
+    let source = |defaults: &str| {
+        let item = serde_json::from_str(&format!(
+            r#"{{"Id":"m1","Name":"M","Type":"Movie","MediaSources":[{{"Id":"m1",{defaults}
+                "MediaStreams":[
+                    {{"Type":"Video","Codec":"h264","Index":0}},
+                    {{"Type":"Audio","Codec":"ac3","Index":1,"Language":"eng","IsDefault":true}},
+                    {{"Type":"Audio","Codec":"ac3","Index":2,"Language":"spa"}},
+                    {{"Type":"Subtitle","Codec":"subrip","Index":3,"Language":"spa"}},
+                    {{"Type":"Subtitle","Codec":"subrip","Index":4,"Language":"spa","IsForced":true}},
+                    {{"Type":"Subtitle","Codec":"subrip","Index":5,"Language":"spa","IsExternal":true}}
+                ]}}]}}"#
+        ))
+        .unwrap();
+        crate::jellyfin::detail::versions_from_dto(&item).remove(0)
+    };
+    let start = |defaults: &str| {
+        let v = source(defaults);
+        (
+            pick_dp_audio(&v.audio, "ac3").map(|(_, _, id)| id),
+            pick_dp_subtitle(&v.subs).map(|(id, _)| id),
+            v.subs.iter().find(|s| s.selected && s.sidecar_renderable()).map(|s| s.id),
+        )
+    };
+    let named = |a: i32, s: i32| {
+        start(&format!(r#""DefaultAudioStreamIndex":{a},"DefaultSubtitleStreamIndex":{s},"#))
+    };
+    assert_eq!(named(2, 4), (Some(2), Some(4), None), "dubbed audio and its forced subtitle");
+    assert_eq!(named(1, 3), (Some(1), Some(3), None));
+    assert_eq!(named(1, 5), (Some(1), None, Some(5)), "a file beside the film goes to the sidecar");
+    assert_eq!(named(1, -1), (Some(1), None, None), "a remembered Off");
+    assert_eq!(start(""), (Some(1), None, None), "a server that names nothing");
+}
+
+/// Off beats the server's pick, embedded or beside the film. A track named in the window before
+/// playback beats a remembered Off.
+#[test]
+fn a_no_to_subtitles_is_kept_from_the_window_or_the_show() {
+    let show = |sub_index, sub_lang: &str| crate::server::session::SeriesTracks {
+        sub_index,
+        sub_lang: sub_lang.into(),
+        ..Default::default()
+    };
+    let window = |sub_sid| StartTracks { audio_sid: 0, sub_sid };
+    assert!(!starts_without_subtitles(StartTracks::NONE, None));
+    assert!(starts_without_subtitles(StartTracks::NONE, Some(&show(0, ""))));
+    assert!(!starts_without_subtitles(StartTracks::NONE, Some(&show(3, "spa"))));
+    assert!(starts_without_subtitles(window(0), Some(&show(3, "spa"))));
+    assert!(!starts_without_subtitles(window(3), Some(&show(0, ""))));
 }

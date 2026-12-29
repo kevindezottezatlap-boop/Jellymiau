@@ -1,7 +1,7 @@
 //! Fixed-band rail owned by MasterDetail. Only Input owns its focused/remembered letter.
 use std::ffi::CString;
 use super::identity::{KeyRegistry, KeyRegion, region_of_elem};
-use super::layout::{rail_geom, rail_scroll_target, MAX_LETTERS, RAIL_CAP_PAD, RAIL_PITCH, RAIL_TRACK_W};
+use super::layout::{rail_geom, rail_scroll_target, RAIL_ALPHABET, RAIL_CAP_PAD, RAIL_PITCH, RAIL_TRACK_W};
 use crate::screens::registry::{LibraryIdentity, LibraryLike, LibrarySectionIdentity};
 use crate::ui::consts::K_SCROLL;
 use crate::ui::frame::Budget;
@@ -54,10 +54,18 @@ impl RailPart {
         self.elems.clear(); self.labels.clear(); self.starts.clear();
         if view.total() <= 0 || !view.rail_available() { self.clear_projection(); return; }
         let section = LibrarySectionIdentity { sid: id.sid, key: id.section };
-        for (index, (label, _)) in view.letters().iter().take(MAX_LETTERS).enumerate() {
-            self.starts.push(view.letter_start(index));
-            self.elems.push(keys.register(LibraryIdentity::Rail { section: section.clone(), label: label.clone() }, self.group, index));
-            self.labels.push(CString::new(label.as_str()).unwrap_or_default());
+        // **The whole alphabet, every time** (owner, 2026-12-15): the server only reports the
+        // letters its listing carries, so the rail read as a partial list. Each fixed letter
+        // points at the first server run at or after it — an empty letter jumps to the next one
+        // that has titles, and letters past the last run point past the end (no jump).
+        let letters = view.letters();
+        let total = view.total().max(0) as usize;
+        let mut run = 0usize;
+        for (index, label) in RAIL_ALPHABET.iter().enumerate() {
+            while run < letters.len() && letters[run].0.as_str() < *label { run += 1; }
+            self.starts.push(if run < letters.len() { view.letter_start(run) } else { total });
+            self.elems.push(keys.register(LibraryIdentity::Rail { section: section.clone(), label: label.to_string() }, self.group, index));
+            self.labels.push(CString::new(*label).unwrap_or_default());
         }
         let (y, cx, height, max) = rail_geom(self.elems.len());
         self.rect = Rect::new(cx - RAIL_TRACK_W * 0.5, y, RAIL_TRACK_W, height);
@@ -67,7 +75,7 @@ impl RailPart {
     fn in_region<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> bool {
         cx.focus.current.filter(|key| key.entry == self.entry).is_some_and(|key|
             matches!(region_of_elem(key.elem), Some(KeyRegion::Grid | KeyRegion::Rail))
-                || matches!(key.elem, super::SORT | super::FILTER))
+                || matches!(key.elem, super::SORT | super::GENRES | super::VIEW_MODE))
     }
 
     pub(super) fn eligible<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> bool {
@@ -140,8 +148,12 @@ impl RailPart {
             let slot = self.slot(index, At::Drawn);
             let focused = f.focus.current == Some(FocusKey { entry: self.entry, elem: self.elems[index] });
             let ink = if focused {
-                let disc = Rect::new(slot.cx() - 19.0, slot.cy() - 19.0, 38.0, 38.0);
-                q.rect(disc, 19.0, theme::CHROME_LIT, theme::CHROME_LIT, 0.0);
+                // The focus disc follows the slot: at the rail's 30px pitch a 38px disc would
+                // spill over its neighbours.
+                let r = (RAIL_PITCH - 2.0) * 0.5;
+                let disc = Rect::new(slot.cx() - r, slot.cy() - r, r * 2.0, r * 2.0);
+                q.rect(disc, r, theme::FOCUS_PLATE, theme::FOCUS_PLATE, 0.0);
+                q.rring(disc, r, theme::FOCUS_RIM_W, theme::FOCUS_RIM);
                 theme::TEXT_PRIMARY
             } else if current == Some(index) { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
             crate::ui::label::Label::new(label.as_ptr(), theme::size::CAPTION, ink).bold()

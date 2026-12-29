@@ -41,15 +41,27 @@ struct Kern {
     adv: HashMap<u16, u16>,
 }
 
-/// A shipped face's bytes: from where the package actually got installed, and from the repository's
-/// own `pkg/` when there is no install root — which is every host test. `pkg/` is the same file that
-/// ships, so a test parses exactly what the television will.
+/// A shipped face's bytes: from where the package actually got installed, and — in a host test
+/// only — from the repository's own `pkg/`, which has no install root. `pkg/` is the same file
+/// that ships, so a test parses exactly what the television will.
+///
+/// **The repository fallback is `cfg(test)` on purpose.** `env!("CARGO_MANIFEST_DIR")` is expanded
+/// at compile time and `--remap-path-prefix` does not rewrite it, so leaving it in a shipping
+/// build puts the build host's checkout path in the public ELF (`ci/check-elf.sh`'s build-host
+/// gate). A television never has that directory, so the fallback could not answer there anyway.
 fn face_bytes(role: FontRole) -> Option<Vec<u8>> {
     let name = crate::text::role_file(role);
-    std::fs::read(crate::paths::in_app_dir(name)).ok().or_else(|| {
+    let installed = std::fs::read(crate::paths::in_app_dir(name)).ok();
+    if installed.is_some() {
+        return installed;
+    }
+    #[cfg(test)]
+    {
         let repo = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../pkg"));
-        std::fs::read(repo.join(name)).ok()
-    })
+        return std::fs::read(repo.join(name)).ok();
+    }
+    #[cfg(not(test))]
+    None
 }
 
 /// The kerning of one shipped face, parsed once on first use.
@@ -68,6 +80,7 @@ fn table(role: FontRole) -> Option<&'static Kern> {
         for role in [
             FontRole::Interface,
             FontRole::InterfaceMedium,
+            FontRole::InterfaceSub,
             FontRole::Brand,
             FontRole::Clock,
         ] {

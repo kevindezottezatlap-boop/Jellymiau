@@ -32,32 +32,6 @@ fn collections_fixture(total: usize) -> Fixture {
 }
 
 #[test]
-fn every_library_kind_offers_the_type_selector_and_it_opens_its_own_menu() {
-    let _guard = crate::testlock::serial();
-    let movies = Fixture::new();
-    let movie_page = movies.screen();
-    assert_eq!(movie_page.toolbar_elems(), [TYPE, SORT, FILTER], "Movies / Collections is a real choice");
-    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&movie_page, &TYPE, &movies.cx(None), At::Drawn).is_some());
-    assert_eq!(movie_page.toolbar_chip(TYPE, &movies.cx(None)).value.to_str().unwrap(), " · Movies");
-    let fixture = tv_fixture(LibraryType::Primary, 36);
-    let mut page = tv_page(&fixture);
-    assert_eq!(page.toolbar_elems(), [TYPE, SORT, FILTER]);
-    let mut right = MARGIN_X;
-    for &elem in page.toolbar_elems() {
-        let rect = page.toolbar_chip_rect(elem, &fixture.cx(None), At::Drawn);
-        assert!(rect.x >= right);
-        right = rect.x + rect.w;
-    }
-    assert!(right < layout::GRID_RIGHT);
-    let mut output = Vec::new();
-    let mut present = crate::ui::present::Present::new();
-    page.activate(TYPE, false, &fixture.cx(Some(page.key(TYPE))),
-        &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present));
-    assert!(output.iter().any(|effect| matches!(effect.fx,
-        Fx::App(AppFx::Library(LibraryReq::Menu { kind: crate::screens::registry::LibraryMenuKind::Type, .. })))));
-}
-
-#[test]
 fn episode_navigation_and_page_jumps_follow_four_columns() {
     let _guard = crate::testlock::serial();
     let fixture = tv_fixture(LibraryType::Episodes, 36);
@@ -83,7 +57,7 @@ fn episode_navigation_and_page_jumps_follow_four_columns() {
 }
 
 #[test]
-fn empty_episode_results_keep_type_selector_available() {
+fn empty_episode_results_keep_the_toolbar_available() {
     let _guard = crate::testlock::serial();
     let fixture = tv_fixture(LibraryType::Episodes, 0);
     let mut page = tv_page(&fixture);
@@ -92,24 +66,7 @@ fn empty_episode_results_keep_type_selector_available() {
     page.relayout(None);
     assert_eq!(page.readout, Readout::Empty);
     assert!(page.layout.grid_head);
-    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &TYPE, &fixture.cx(None), At::Drawn).is_some());
-    assert_eq!(page.toolbar_chip(TYPE, &fixture.cx(None)).value.to_str().unwrap(), " · Episodes");
-}
-
-#[test]
-fn type_menu_command_preserves_plaintext_alert_control_keys() {
-    let _guard = crate::testlock::serial();
-    assert_ne!(TYPE, PLAINTEXT_CANCEL);
-    assert_ne!(TYPE, PLAINTEXT_CONNECT);
-    let fixture = tv_fixture(LibraryType::Primary, 36);
-    let mut page = tv_page(&fixture);
-    let mut output = Vec::new();
-    let mut present = crate::ui::present::Present::new();
-    assert_eq!(page.command(LibraryCmd::OpenMenu(crate::screens::registry::LibraryMenuKind::Type),
-        &fixture.cx(None),
-        &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present)), Handled::Yes);
-    assert!(output.iter().any(|effect| matches!(effect.fx,
-        Fx::App(AppFx::Library(LibraryReq::Menu { kind: crate::screens::registry::LibraryMenuKind::Type, .. })))));
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &SORT, &fixture.cx(None), At::Drawn).is_some());
 }
 
 #[test]
@@ -131,23 +88,23 @@ fn empty_tv_library_names_the_selected_listing_type() {
 }
 
 /// **Collections take no filters.** The listing carries neither the Unwatched nor the Genre
-/// filter, so the heading row drops FILTER rather than offering a control that changes nothing,
-/// and the TYPE chip names what is listed.
+/// filter, so the heading row drops FILTER rather than offering a control that changes nothing.
 #[test]
 fn a_collections_listing_hides_the_filter_control() {
     let _guard = crate::testlock::serial();
     let fixture = collections_fixture(36);
     let page = fixture.screen();
     assert_eq!(page.listed(), LibraryType::Collections);
-    assert_eq!(page.toolbar_elems(), [TYPE, SORT]);
-    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &FILTER, &fixture.cx(None), At::Drawn).is_none());
-    assert_eq!(page.toolbar_chip(TYPE, &fixture.cx(None)).value.to_str().unwrap(), " · Collections");
+    assert_eq!(page.toolbar_elems(), [SORT, VIEW_MODE],
+        "a collections listing takes no filters");
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &GENRES, &fixture.cx(None), At::Drawn).is_none());
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &FAVORITES, &fixture.cx(None), At::Drawn).is_none());
 }
 
 /// An empty Collections answer is the ordinary empty read-out, worded for what was asked for, and
-/// it keeps the heading row so TYPE can leave it.
+/// it keeps the heading row so its controls can leave it.
 #[test]
-fn an_empty_collections_listing_says_so_and_keeps_the_type_selector() {
+fn an_empty_collections_listing_says_so_and_keeps_the_toolbar() {
     let _guard = crate::testlock::serial();
     let fixture = collections_fixture(0);
     let mut page = fixture.screen();
@@ -156,7 +113,7 @@ fn an_empty_collections_listing_says_so_and_keeps_the_type_selector() {
     page.relayout(None);
     assert_eq!(page.readout, Readout::Empty);
     assert!(page.layout.grid_head);
-    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &TYPE, &fixture.cx(None), At::Drawn).is_some());
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &SORT, &fixture.cx(None), At::Drawn).is_some());
     let (caption, reason) = page.status_text(&fixture.cx(None));
     assert_eq!(caption.to_str().unwrap(), "No collections in Cinema");
     assert!(reason.is_none());
@@ -180,8 +137,8 @@ fn ok_on_a_collection_card_requests_its_page() {
         "OK on a collection opens it, never plays it");
 }
 
-/// The dev/scenario path to a listing type: `SetType` is the menu row's own edit, addressed to the
-/// section on the page.
+/// The dev/scenario path to a listing type: `SetType` stages the same edit the retired type
+/// menu's row did, addressed to the section on the page.
 #[test]
 fn the_set_type_command_is_the_menu_rows_edit() {
     let _guard = crate::testlock::serial();
@@ -192,7 +149,7 @@ fn the_set_type_command_is_the_menu_rows_edit() {
     assert_eq!(page.command(LibraryCmd::SetType(LibraryType::Collections), &fixture.cx(None),
         &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present)), Handled::Yes);
     assert!(matches!(page.pending.grid(), Some((_, GridAction::LibraryType(LibraryType::Collections)))),
-        "the command stages the same grid transaction the TYPE menu's row does");
+        "the command stages the same grid transaction");
 }
 
 /// **An empty answer under shelves stands below its heading, not on a shelf.** The fixed status
@@ -216,4 +173,56 @@ fn an_empty_answer_under_shelves_stands_below_its_heading() {
     let frame = page.status_frame();
     let shelf_bottom = page.layout.shelf_y(0, page.scroll.pos) + page.layout.shelf_pitch(0);
     assert!(frame.y >= shelf_bottom, "the read-out ({}) must not overlap the shelf above ({shelf_bottom})", frame.y);
+}
+
+/// **Géneros is a section of its own now** (owner, 2026-12-16): the toolbar's Géneros chip is
+/// gone, so the control is not a stop and the active genre set still reads through the same state.
+#[test]
+fn the_genres_chip_is_gone_because_genres_has_its_own_section() {
+    let _guard = crate::testlock::serial();
+    let mut fixture = Fixture::new();
+    fixture.listing = fixture.listing.with_genres(vec![
+        crate::browse::GenreEntry { id: "g1".into(), title: "Accion".into() },
+    ]).with_genre(Some("g1"));
+    let page = fixture.screen();
+    let cx = fixture.cx(None);
+    assert_eq!(page.toolbar_elems(), [SORT, FAVORITES, VIEW_MODE]);
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &GENRES, &cx, At::Drawn).is_none());
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &SUGGESTIONS, &cx, At::Drawn).is_none());
+    let chip = page.toolbar_chip(GENRES, &cx);
+    assert!(chip.value.to_str().unwrap().contains("Accion"), "the state still names the active genre");
+}
+
+/// The Favoritos pill is a remote-reachable toggle that filters the listing in place, never
+/// navigating to another page.
+#[test]
+fn the_favorites_pill_filters_the_listing_in_place() {
+    let _guard = crate::testlock::serial();
+    let fixture = Fixture::new();
+    let mut page = fixture.screen();
+    let cx = fixture.cx(None);
+    assert_eq!(page.toolbar_elems(), [SORT, FAVORITES, VIEW_MODE]);
+    assert!(!page.favorites_on(&cx));
+    assert_eq!(page.control_icon(FAVORITES, &cx), crate::ui::icons::Icon::Heart);
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &FAVORITES, &cx, At::Drawn).is_some());
+    let mut output = Vec::new();
+    let mut present = crate::ui::present::Present::new();
+    page.activate(FAVORITES, false, &cx,
+        &mut Effects::new(&mut output, MachineId::Instance(InstanceId(19)), &mut present));
+    assert!(output.iter().any(|effect| matches!(&effect.fx,
+        Fx::App(AppFx::Store(StoreId::Browse, StoreCmd::Browse(BrowseCmd::Addressed {
+            work: LibraryWork::Commit { query: Some(crate::stores::browse::QueryEdit::Favorites(true)), .. }, ..
+        }))))), "the pill asks the store to filter by Favoritos");
+}
+
+/// **The paging chevrons are gone**: the grid pages itself with the vertical scroll, so neither
+/// chevron is a toolbar stop any more (owner, 2026-12-16).
+#[test]
+fn the_paging_chevrons_are_gone_with_the_vertical_scroll() {
+    let _guard = crate::testlock::serial();
+    let fixture = Fixture::new();
+    let page = fixture.screen();
+    let cx = fixture.cx(None);
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &PAGING_PREV, &cx, At::Drawn).is_none());
+    assert!(<LibraryScreen as Focusable<HostFixture>>::place(&page, &PAGING_NEXT, &cx, At::Drawn).is_none());
 }

@@ -178,6 +178,15 @@ impl<Attempt: Copy + PartialEq> ForegroundLifecycle<Attempt> {
         )
     }
 
+    /// Where a parked session stands; `None` when none is parked.
+    pub(crate) fn parked_at(&self) -> Option<i64> {
+        match self.state {
+            ForegroundState::Suspended { saved_ns, .. } => Some(saved_ns),
+            ForegroundState::Prepared { resume_ns, .. } => Some(resume_ns),
+            _ => None,
+        }
+    }
+
     /// `ClockPending` belongs to an already-loaded player. If a later real exit has removed that
     /// route, its retry must not intercept Play for the next item.
     pub(crate) fn discard_started_state(&mut self) {
@@ -852,6 +861,19 @@ mod foreground_resume_tests {
             lifecycle.claim(ForegroundInput::PlayKey),
             ForegroundClaimResult::Suppressed
         );
+    }
+
+    /// The sleep timer ends a parked session: its position is there to report, and once dropped
+    /// nothing is left to reload.
+    #[test]
+    fn a_parked_session_states_where_it_stands_until_it_is_dropped() {
+        let mut lifecycle = ForegroundLifecycle::<u64>::IDLE;
+        assert_eq!(lifecycle.parked_at(), None);
+        lifecycle.suspend(91_000_000_000, ForegroundClock::Paused);
+        assert_eq!(lifecycle.parked_at(), Some(91_000_000_000));
+        lifecycle.replace_with_new_playback();
+        assert_eq!(lifecycle.parked_at(), None);
+        assert!(matches!(lifecycle.claim(ForegroundInput::PlayKey), ForegroundClaimResult::Ordinary));
     }
 
     #[test]

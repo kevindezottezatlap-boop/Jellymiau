@@ -1,5 +1,9 @@
 # Butaca
 
+[![Release](https://img.shields.io/github/v/release/gnacho/butaca)](https://github.com/gnacho/butaca/releases)
+[![Downloads](https://img.shields.io/github/downloads/gnacho/butaca/total)](https://github.com/gnacho/butaca/releases)
+[![License](https://img.shields.io/github/license/gnacho/butaca)](LICENSE)
+
 A Jellyfin client for LG webOS televisions, and nothing else. It speaks Jellyfin, it runs natively on the set, and it is written in Rust: the interface is drawn straight on the GPU and video goes to the television's own decoder. No Chromium, no JavaScript, no web view.
 
 What it does not do is as deliberate as what it does: **no telemetry**, no account with its author, and **no Plex client code**. It is built on the playback engine of the earlier plx-native client, rewritten end to end for Jellyfin — everything above that engine is Jellyfin's, which is why Jellyfin-only work has no Plex design to fight.
@@ -111,6 +115,16 @@ rooted set with Homebrew Channel has no expiry.
 If something goes wrong, [Troubleshooting](docs/troubleshooting.md) first, then
 [tell me what happened](https://github.com/gnacho/butaca/issues). If you own one of the sets in
 that table, a report that it works is as useful as one that it fails.
+
+## Will it work with my server?
+
+**Jellyfin 10.11 or newer. Jellyfin 12 is recommended**, because it is what development and daily
+use run on.
+
+On 10.11.11 the main path was tested on the desktop simulator: signing in with a password and with
+a code, browsing, search, direct play and transcoding, subtitles, audio tracks, seeking with
+previews, resume, favourites and watched marks. It has not been tried on a television. Versions
+before 10.11 have not been tried at all.
 
 ## Installing
 

@@ -158,25 +158,21 @@ def check(flow, lines):
         if any(before[-1].get(k) != after[-1].get(k) for k in ("sid", "rk", "sec", "col")):
             return "dismissing the item menu lost the Related card's position"
     elif flow == 12:
-        film = lambda r: r.get("route") == "person" and r.get("filmography") == "1"
-        first = next((i for i, r in enumerate(records) if film(r)), None)
+        card = lambda r: r.get("route") == "person" and r.get("card") == "1"
+        first = next((i for i, r in enumerate(records) if card(r)), None)
         if first is None:
-            return "Filmography never owned input"
+            return "no Person tile ever took focus"
         detail = next((i for i in range(first + 1, len(records))
                        if records[i].get("route") == "detail"), None)
         if detail is None:
-            return "the library-matched Filmography credit never opened Detail"
-        before = [r for r in records[first:detail] if film(r)]
-        after = [r for r in records[detail + 1:] if film(r)]
+            return "the Person tile never opened Detail"
+        before = [r for r in records[first:detail] if card(r)]
+        after = [r for r in records[detail + 1:] if card(r)]
         if not after:
-            return "BACK discarded Filmography instead of restoring it"
-        for key in ("group", "elem"):
+            return "BACK never returned to a Person tile"
+        for key in ("group", "elem", "rk"):
             if before[-1].get(key) in (None, "-") or after[-1].get(key) != before[-1][key]:
-                return "BACK lost the Filmography credit's focus"
-        restored = max(i for i, r in enumerate(records) if film(r))
-        if not any(r.get("route") == "person" and r.get("filmography") == "0"
-                   for r in records[restored + 1:]):
-            return "the second BACK never dismissed Filmography to Person"
+                return "BACK lost the Person tile's focus"
     return None
 
 

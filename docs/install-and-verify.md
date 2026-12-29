@@ -15,7 +15,7 @@ The submission is [webosbrew/apps-repo#332](https://github.com/webosbrew/apps-re
 You will need:
 
 - an LG TV running **webOS 4.0 or newer**; check the [compatibility notes](../README.md#will-it-work-on-my-television), since playback support varies by model;
-- a **Jellyfin server** you can reach from the TV, and an account on it. The official server, or a compatible one, must answer on the address you will type; this client does not install or configure the server;
+- a **Jellyfin server** you can reach from the TV, version 10.11 or newer (12 recommended), and an account on it. The official server, or a compatible one, must answer on the address you will type; this client does not install or configure the server;
 - a Mac, Windows PC, or Linux computer for the setup described here;
 - the TV and computer on the **same local network**.
 

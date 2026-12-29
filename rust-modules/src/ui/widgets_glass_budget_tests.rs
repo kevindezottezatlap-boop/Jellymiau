@@ -38,7 +38,8 @@ fn the_whole_bands_glass_fits_one_region_budget() {
     // describe: `TAB_TRACK_PAD` is 0 and the row's items stand straight on the bar's slab. The
     // arithmetic stays (it is what a re-introduced track would have to satisfy) and is skipped
     // only while there is nothing to charge.
-    if TAB_TRACK_PAD == 0.0 {
+    // Litefin: the track draws no band surface, so there is nothing here to charge.
+    if !tab_glass_on(GLASS_TRACK_MAX) {
         return;
     }
     assert!(
@@ -206,33 +207,18 @@ fn the_profile_chip_has_a_round_surround_at_rest_and_only_widens_on_focus() {
     );
 }
 
-/// The width rule is the only refusal a SECTION TABLE can trip on its own, so it has to hold
-/// for the strip the product actually draws and give way for one the server could produce.
+/// **The track never wears the material again** (Litefin, 2026-12-06): the bar is a plate at 88%
+/// opacity with a flat fill on the pill track, so no width can buy glass and no section table can
+/// trip the budget. This pin is what stops a later "restore the glass" from arriving silently.
 #[test]
-fn a_normal_strip_keeps_the_material_and_a_long_one_loses_it() {
-    // Home + three libraries + the square Search mark, at the widths `with_tab_metrics`
-    // measures: label + 2 x TAB_PILL_PAD.
+fn the_pill_track_never_takes_the_material() {
     let normal = [126.0, 146.0, 176.0, TAB_ICON_PILL_W];
     assert!(
-        tab_track_w(&normal) <= GLASS_TRACK_MAX,
-        "the product's own strip is {} wide and must keep the material",
-        tab_track_w(&normal),
+        !tab_glass_on(tab_track_w(&normal)),
+        "a four-pill strip must not wear the material any more",
     );
-    let many = [
-        126.0,
-        146.0,
-        176.0,
-        150.0,
-        160.0,
-        140.0,
-        170.0,
-        TAB_ICON_PILL_W,
-    ];
-    assert!(
-        tab_track_w(&many) > GLASS_TRACK_MAX,
-        "eight pills is {} wide and must drop to flat",
-        tab_track_w(&many),
-    );
+    assert!(!tab_glass_on(200.0), "nor a narrow one");
+    assert!(!tab_glass_on(TAB_VIEW_MAX + 2.0 * TAB_TRACK_PAD), "nor the widest");
 }
 
 /// The shipped default, asserted in ONE place so moving it is a one-line decision with a

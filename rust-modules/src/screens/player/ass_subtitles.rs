@@ -20,8 +20,11 @@ pub(crate) struct AssSubtitles {
 
 impl AssSubtitles {
     pub(crate) fn update(&mut self, ps: &crate::route::PlaybackSession, now: u32) {
-        let source = if crate::route::is_transcoding(ps) || crate::player::loading(ps) {
+        let source = if crate::player::loading(ps) {
             None
+        } else if crate::route::is_transcoding(ps) {
+            // The HLS stream carries no subtitles, so a file is the only possible source.
+            sidecar::ass_source(true)
         } else {
             sidecar::ass_source(false)
                 .or_else(|| ass_source::selected(crate::player::desired_sub_idx()))

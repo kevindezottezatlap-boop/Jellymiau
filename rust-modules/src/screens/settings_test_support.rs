@@ -103,6 +103,7 @@ impl Screen<InnerHost> for DrawProbe {
             view_tab: f.view_tab,
             blur_amount: f.blur_amount,
             page_scroll: f.page_scroll(),
+            surface_open: f.navigation().surface_open,
         }));
     }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }

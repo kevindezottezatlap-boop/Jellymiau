@@ -449,7 +449,7 @@ is no generic `apply(cmd)` dispatcher any more. Browse retirement Wave 2 removed
 handoff and free read/mutation shims: screens read per-owner retained `DirectoryView`/`ListingView`/
 `HubsView` publications, and fixtures that seed Browse own a `BrowseStore` or `Stores` before
 capturing those publications. Synchronous app boundaries call that explicit owner directly.
-Person, Filmography and PersonBio read Person only through the owner-borrowed `AppViews` publication.
+Person and PersonBio read Person only through the owner-borrowed `AppViews` publication.
 `app/bridge.rs` drains every owned store's notice once per frame into `Dispatcher::store_changed`, so
 a migrated screen hears `StoreChanged` for its own effect and for a changed landing. Store state
 is NOT in the recorder's hash yet (the phase-2 anchor fixture pins `state_fp`).
@@ -492,12 +492,13 @@ old state/dispatch descriptions are not the runtime ownership model. The mounted
 hits and press dispatch. Person's biography sheet left in phase 10 (`screens/person_bio.rs`, a surface on the
 container tree), so the page has no embedded panel at all; it has
 no screen-owned cursor or `Scene`/`clamp_focus` flags, and its stable card identities plus
-`header_marked` survive eviction in `PageMemory::Person`. Filmography is a separate
+`header_marked` survive eviction in `PageMemory::Person`. Filmography was a separate
 `screens::filmography::FilmographyScreen`, presented as an opaque modal surface through
 `ContentReq::Present(ContentArg::Filmography { ... })`; its own engine groups handle tabs, rows,
 pointer hits and commits. The live instance keeps department, preview and focus while covered;
 `PageMemory::Filmography` preserves the stable department/credit identities and preview across an
-eviction/remount. Person neither stores nor forwards input to that surface. Likewise,
+eviction/remount. It was removed with issue #675: Jellyfin lists only the titles it holds, which the
+page's own shelves already show. Likewise,
 *Also available* still reports the destination rather than navigating to it, but it is a SURFACE
 since phase 10 (`screens/alt_sources.rs`): it delivers `AppMsg::AltSourceOpen` to the Detail
 instance named on its argument and the mounted `DetailScreen` turns that into

@@ -9,7 +9,7 @@ use crate::ui::machine::{Chrome, Host, InputEvent, PressRead, ScreenId};
 use crate::ui::screen::{At, Focusable, ScreenArg};
 
 #[derive(Clone, PartialEq, Eq)]
-struct TestArg;
+pub(super) struct TestArg;
 impl LogicalState for TestArg {
     fn write(&self, c: &mut Canon) { c.u32(0); }
     fn probe(&self, _: &mut String) {}
@@ -30,7 +30,7 @@ impl ScreenArg for TestArg {
     }
 }
 
-struct TestHost;
+pub(super) struct TestHost;
 
 impl Host for TestHost {
     type Arg = TestArg;
@@ -58,7 +58,7 @@ thread_local! {
         std::cell::UnsafeCell::new(crate::stores::metadata::MetadataStore::default());
 }
 
-fn test_store() -> &'static mut crate::stores::metadata::MetadataStore {
+pub(super) fn test_store() -> &'static mut crate::stores::metadata::MetadataStore {
     TEST_METADATA.with(|cell| unsafe { &mut *cell.get() })
 }
 
@@ -113,16 +113,19 @@ fn bare(_guard: &crate::testlock::Serial, sid: ServerId, rk: &str) -> DetailScre
         restore_intent: None,
         teardown_cleared: false,
             preplay_on_land: false,
+            opening: hero::Opening::default(),
+            press_on_land: None,
         scroll: Spring::at(0.0),
         scroll_target: 0.0,
         episode_scroll: Spring::at(0.0),
-        tab_scroll: Spring::at(0.0),
         episode_scale: [Spring::at(1.0); EP_SCALE_MAX],
         related: CardRow::new(),
+        collection: CardRow::new(),
         extras: CardRow::new(),
         cast: CardRow::new(),
-        tabs: TabStrip::new(),
-        season_pop: CtlPop::new(),
+        guest_stars: CardRow::new(),
+        season_rail: CardRow::new(),
+        rail_seated: false,
         ctl_pop: CtlPop::new(),
         disc_verb_a: Spring::at(0.0),
         season_metrics: season::Metrics::new(),
@@ -137,6 +140,7 @@ fn bare(_guard: &crate::testlock::Serial, sid: ServerId, rk: &str) -> DetailScre
         spin_phase: crate::ui::motion::Phase::default(),
         layout: std::cell::Cell::new(None),
         layout_pinned: std::cell::Cell::new(false),
+        links: Default::default(),
         spot_facts: SpotFacts::default(),
         synopsis_open: false,
         audio_sid: None,
@@ -185,7 +189,7 @@ fn install(d: Detail) -> crate::testlock::Serial {
     guard
 }
 
-fn clear() {
+pub(super) fn clear() {
     crate::metadata::set_current_for_test(test_store().state_mut(), None);
     // The *Also available* store outlives a page, so a test that seeded it hands the next one an
     // empty one — the addressed store cannot MIS-answer, but it can answer for an item a later
@@ -197,7 +201,7 @@ fn clear() {
     });
 }
 
-fn step(
+pub(super) fn step(
     screen: &mut DetailScreen,
     event: &ScreenEvent<TestHost>,
     focus: Option<u32>,
@@ -264,7 +268,7 @@ fn logical_hash_names_the_full_restore_target() {
         section: 2,
         col: 1,
         ep_text: true,
-        saved_col: [0, 1, 2, 3, 4, 5, 0],
+        saved_col: [0, 1, 2, 3, 4, 5, 0, 0],
         season: Some(2),
     };
     let right = left.clone();
@@ -918,6 +922,7 @@ fn hero_focus_survives_a_control_appearing_in_the_middle_of_the_row() {
         audio: false,
         subs: false,
         artwork: false,
+        version: false,
     };
     let after = hero::HeroSet {
         alt: true,
@@ -1138,7 +1143,7 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
                         // The Play capsule's width follows the STORE's own resume point, which is
                         // what `place` and `draw_buttons` both read — the fixture must agree with
                         // it rather than assume a restart implies a resume.
-                        let widths = hero::hero_widths(&measure, screen.resume_ms(test_store().view()));
+                        let widths = hero::hero_widths(&measure, &screen.play_label(test_store().view()));
                         let mut stops = Vec::new();
                         let mut drawn = Vec::new();
                         for (i, control) in controls[..n].iter().enumerate() {
@@ -1450,7 +1455,21 @@ fn a_shows_hero_still_outranks_every_other_art() {
 }
 
 #[test]
-fn a_long_synopsis_keeps_the_first_section_one_region_gap_below_the_buttons() {
+fn the_page_opens_on_the_hero_alone_with_no_slice_of_the_first_shelf() {
+    let sid = ServerId::UNSET;
+    let measure = crate::ui::fixture::FixtureMeasure;
+    for d in [linked_film(sid, "show"), detail(sid, "show")] {
+        let _guard = install(d);
+        let screen = bare(&_guard, sid, "show");
+        assert!(screen.hero_chain(&measure, test_store().view()).foot() + theme::space::XL < crate::ui::consts::SCR_H,
+            "a hero short enough to leave room under it");
+        assert!(screen.content_top(&measure, test_store().view()) >= crate::ui::consts::SCR_H);
+        clear();
+    }
+}
+
+#[test]
+fn a_long_synopsis_never_runs_into_the_first_section() {
     let sid = ServerId::UNSET;
     let mut d = detail(sid, "show");
     d.summary = "A long synopsis whose wrapped lines make the hero taller. ".repeat(20);
@@ -1465,14 +1484,11 @@ fn a_long_synopsis_keeps_the_first_section_one_region_gap_below_the_buttons() {
     let screen = bare(&_guard, sid, "show");
     let detail = screen.detail(test_store().view()).unwrap();
     let chain = screen.hero_chain(&crate::ui::fixture::FixtureMeasure, test_store().view());
-    // The flow starts at the hero's FOOT (the poster's bottom, or the row's, whichever is lower) —
-    // not at the action row, which would put the shelves inside the hero now that the poster is
-    // 75% of the screen.
+    // The flow starts at the hero's FOOT — the poster, the prose or the cast line, whichever is
+    // lowest, never at the action row, and never above the fold.
     assert_eq!(
         screen.section_top(1, detail, &crate::ui::fixture::FixtureMeasure),
-        (crate::ui::detail_layout::POSTER_Y + crate::ui::detail_layout::POSTER_H)
-            .max(chain.btn_y + hero::CD)
-            + theme::space::XL
+        (chain.foot() + theme::space::XL).max(crate::ui::consts::SCR_H)
     );
     assert_eq!(screen.content_top(&crate::ui::fixture::FixtureMeasure, test_store().view()), screen.section_top(1, detail, &crate::ui::fixture::FixtureMeasure));
     clear();
@@ -1905,20 +1921,17 @@ fn back_falls_through_to_navigation_when_no_background_preview_is_up() {
 fn the_visible_back_control_registers_and_navigates() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
-    let mut screen = bare(&_guard, sid, "show");
+    let screen = bare(&_guard, sid, "show");
     let context = cx(&crate::ui::fixture::FixtureMeasure, None);
     let mut frame = crate::ui::screen::DrawFrame::new(&context, crate::ui::Painter::root());
     screen.record_stops(&mut frame);
-    // The detail page draws its Back at the top of the safe area, not in the shared chip box.
-    let frame_origin = crate::ui::widgets::detail_back_frame();
-    let stop = frame.stops().iter().find(|stop| stop.key.elem == crate::screens::registry::HEADER_CRUMB)
-        .expect("Detail publishes its visible Back control");
-    assert_eq!([stop.rect.x, stop.rect.y, stop.rect.w, stop.rect.h],
-        [frame_origin.x, frame_origin.y, frame_origin.w, frame_origin.h]);
-
-    let (handled, effects) = step(&mut screen, &ScreenEvent::Activate(crate::screens::registry::HEADER_CRUMB), None);
-    assert_eq!(handled, Handled::Yes);
-    assert!(effects.iter().any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::Back)))));
+    // The disc the page draws at the top-left is a pointer stop at its own box (owner,
+    // 2026-12-16: the back disc answered no click because only the full trailer published it).
+    let back = frame.stops().iter()
+        .find(|stop| stop.key.elem == crate::screens::registry::HEADER_CRUMB)
+        .expect("the drawn back disc is a pointer stop");
+    let disc = crate::ui::detail_layout::BACK_DISC;
+    assert_eq!((back.rect.x, back.rect.y, back.rect.w, back.rect.h), (disc.x, disc.y, disc.w, disc.h));
     clear();
 }
 
@@ -1930,6 +1943,116 @@ fn the_visible_back_control_registers_and_navigates() {
 /// active (`promoted=true`) even though `hero_active` is irrelevant there, AND when the viewer is
 /// simply sitting still (`hero_active=true`, `promoted=false`) — and must NOT fire on abandonment
 /// (`hero_active=false`, `promoted=false`) or when there was no picture to lose.
+/// **The scroll ends with the document** (owner, #545): focusing the last episode cannot push
+/// the scroll past the settled foot (the page would scroll into empty ground with the last row
+/// parked at the top). The target clamps to `end - SCR_H`, so the last row stays in view with the
+/// trailing gap under it.
+#[test]
+fn the_scroll_stops_at_the_document_foot_on_the_last_episode() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let mut screen = bare(&_guard, sid, "show");
+    screen.sync_keys(test_store().view());
+    let meta = test_store().view();
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let detail = screen.detail(meta).expect("fixture detail").clone();
+    let end = screen.ensure_layout(&detail, &measure).end;
+    let max = (end - crate::ui::consts::SCR_H).max(0.0);
+    assert!(max > 0.0, "premise: the fixture show scrolls");
+    let last = episodes::elem(detail.episodes.len() - 1, episodes::Row::Still)
+        .and_then(|local| screen.engine_key(local))
+        .expect("the last episode has an engine key");
+    screen.reveal_focus(
+        Some(FocusKey { entry: screen.entry, elem: last }),
+        &measure,
+        meta,
+    );
+    assert_eq!(screen.scroll_target, max, "the target stops at the document foot, not past it");
+    let first = episodes::elem(0, episodes::Row::Still)
+        .and_then(|local| screen.engine_key(local))
+        .expect("the first episode has an engine key");
+    screen.reveal_focus(
+        Some(FocusKey { entry: screen.entry, elem: first }),
+        &measure,
+        meta,
+    );
+    assert!(screen.scroll_target <= max, "no focus target passes the foot");
+    clear();
+}
+
+/// **The page's own header discs** (owner, #545): Home beside Back, and Search and Settings ahead
+/// of the clock. Each one is a pointer stop at its own box in ordinary mode, and a full trailer,
+/// which takes the page's chrome off screen, publishes none of them.
+#[test]
+fn the_header_discs_are_pointer_stops_at_their_boxes() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let mut screen = bare(&_guard, sid, "show");
+    let context = cx(&crate::ui::fixture::FixtureMeasure, None);
+    let mut frame = crate::ui::screen::DrawFrame::new(&context, crate::ui::Painter::root());
+    screen.record_stops(&mut frame);
+    for (ctl, disc) in [
+        (HeaderCtl::Home, crate::ui::detail_layout::HOME_DISC),
+        (HeaderCtl::Search, crate::ui::detail_layout::SEARCH_DISC),
+        (HeaderCtl::Settings, crate::ui::detail_layout::SETTINGS_DISC),
+    ] {
+        let elem = ctl.elem();
+        let stop = frame
+            .stops()
+            .iter()
+            .find(|s| s.key.elem == elem)
+            .unwrap_or_else(|| panic!("{ctl:?} is a pointer stop"));
+        assert_eq!(
+            (stop.rect.x, stop.rect.y, stop.rect.w, stop.rect.h),
+            (disc.x, disc.y, disc.w, disc.h),
+            "{ctl:?} stop box"
+        );
+    }
+    // The row reads left to right: Back, Home, then Search, Settings, and the clock beyond.
+    let dl = crate::ui::detail_layout::BACK_DISC;
+    assert!(crate::ui::detail_layout::HOME_DISC.x >= dl.x + dl.w, "Home sits beside Back");
+    assert!(
+        crate::ui::detail_layout::SETTINGS_DISC.x + crate::ui::detail_layout::SETTINGS_DISC.w
+            <= crate::ui::detail_layout::HEADER_CLOCK_X,
+        "Settings leaves the barless clock its box"
+    );
+    screen.preview_promoted = true;
+    crate::player::preview::force_playing_for_test();
+    assert!(screen.full_trailer(), "premise: full-trailer mode");
+    let mut frame = crate::ui::screen::DrawFrame::new(&context, crate::ui::Painter::root());
+    screen.record_stops(&mut frame);
+    assert!(
+        frame.stops().iter().all(|s| HeaderCtl::of_elem(s.key.elem).is_none()),
+        "a full trailer keeps no header discs"
+    );
+    clear();
+}
+
+/// Activating each header disc asks the loop for its destination: Home, Search, Settings. The
+/// page may not name an `AppArg`, so the press is a `LoopReq` exactly as the shared bar's are.
+#[test]
+fn the_header_discs_emit_home_search_and_settings() {
+    use crate::screens::registry::{HomeTab, LoopReq};
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let mut screen = bare(&_guard, sid, "show");
+    for (ctl, want) in [
+        (HeaderCtl::Home, LoopReq::GoHome),
+        (HeaderCtl::Search, LoopReq::ChromeTab(HomeTab::Search)),
+        (HeaderCtl::Settings, LoopReq::AccountSettings),
+    ] {
+        let (handled, effects) = step(&mut screen, &ScreenEvent::Activate(ctl.elem()), None);
+        assert_eq!(handled, Handled::Yes, "{ctl:?} is the page's press");
+        assert!(
+            effects
+                .iter()
+                .any(|s| matches!(&s.fx, Fx::App(AppFx::Loop(req)) if *req == want)),
+            "{ctl:?} asks the loop for {want:?}"
+        );
+    }
+    clear();
+}
+
 #[test]
 fn preview_completed_naturally_covers_both_full_trailer_and_sitting_still() {
     // (had_picture, has_picture, promoted, hero_active) -> expected
@@ -2499,23 +2622,26 @@ fn cached_section_tops_match_the_stacking_walk() {
     // carries its own label band, so what follows it is `UNDER_LABEL_AIR` and not a second full
     // region gap stacked on top of it. Hard-coding `SECTION_GAP` here is what made this test read
     // the layout as 42px out when the shelves stopped double-spacing.
-    let gap = |above: i32, below: i32| DetailScreen::section_gap(above, Some(below));
-    assert_eq!(gap(4, 3), crate::ui::consts::UNDER_LABEL_AIR, "a shelf brings its own band");
-    assert_eq!(gap(2, 4), super::SECTION_GAP, "a bare list does not");
+    let gap = |above: i32| DetailScreen::section_gap(above);
+    assert_eq!(gap(4), crate::ui::consts::UNDER_LABEL_AIR, "a shelf brings its own band");
+    assert_eq!(gap(2), super::SECTION_GAP, "a bare list does not");
 
     assert_eq!(seasons, screen.content_top(&measure, test_store().view()));
-    assert_eq!(episodes, seasons + season::ROW_H + super::TAB_EP_GAP);
+    // Issue #449: the season column and the episode list share ONE top, side by side.
+    assert_eq!(episodes, seasons);
     assert_eq!(
         cast_first,
-        episodes + screen.block_h(2, detail, &measure) + gap(2, 4)
+        episodes
+            + screen.block_h(1, detail, &measure).max(screen.block_h(2, detail, &measure))
+            + gap(2)
     );
     assert_eq!(
         related,
-        cast_first + screen.block_h(4, detail, &measure) + gap(4, 3)
+        cast_first + screen.block_h(4, detail, &measure) + gap(4)
     );
     assert_eq!(
         about,
-        related + screen.block_h(3, detail, &measure) + gap(3, 5)
+        related + screen.block_h(3, detail, &measure) + gap(3)
     );
     clear();
 }
@@ -2686,6 +2812,10 @@ fn extras_sit_after_cast_and_crew_and_do_not_move_the_compact_title() {
     let hide_at = first_top - crate::ui::detail_layout::TOP_MARGIN;
     assert_eq!(super::compact_title_alpha(hide_at, first_top, 0.0), 1.0);
     assert_eq!(super::compact_title_alpha(hide_at + 400.0, first_top, 0.0), 0.0);
+    // The veil under the header (#652): nothing while the first block rests, whole once it travels.
+    assert_eq!(super::header_veil_alpha(hide_at, first_top), 0.0);
+    assert_eq!(super::header_veil_alpha(hide_at + 30.0, first_top), 1.0);
+    assert_eq!(super::header_veil_alpha(400.0, f32::MAX), 0.0, "a page with no blocks has no veil");
 
     let mut spot = crate::metadata::Spot::default();
     spot.section = 6;
@@ -3254,15 +3384,360 @@ fn pressing_more_opens_the_synopsis_in_place() {
     assert_eq!(handled, Handled::Yes);
     assert!(screen.synopsis_open, "the press opened the accordion");
     let open = screen.compute_hero_chain(screen.detail(meta), &measure);
+    // **The action row does NOT move**: it sits above the prose, so opening the blurb grows only
+    // what is under it. That is the order the reference draws (controls, then prose).
+    assert_eq!(
+        open.btn_y, closed.btn_y,
+        "the action row holds its line while the blurb opens"
+    );
     assert!(
-        open.btn_y > closed.btn_y,
-        "the action row moves down to make room ({} -> {})",
-        closed.btn_y,
-        open.btn_y
+        open.facts_y > closed.facts_y && open.foot() >= closed.foot(),
+        "the rows under the blurb make room ({} -> {}, foot {} -> {})",
+        closed.facts_y,
+        open.facts_y,
+        closed.foot(),
+        open.foot()
     );
     assert!(
         screen.synopsis_more_rect(&measure, meta).is_none(),
         "the whole blurb is on the page, so the mark is gone"
     );
+    clear();
+}
+
+/// **This page has no shared bar, and BACK is its way out.** The reference strips the bar from the
+/// Detail and puts a disc in the corner; the disc is the dispatcher's Back group (`back_control`),
+/// so it is both drawn and walkable, and there is no strip behind it to reach with an arrow.
+#[test]
+fn the_detail_page_has_no_bar_and_its_own_back_disc() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let mut screen = bare(&_guard, sid, "show");
+    let strip = crate::ui::containers::tabs::STRIP;
+
+    let mut links = Vec::new();
+    crate::ui::screen::Screen::<TestHost>::links(&screen, &mut links);
+    assert!(
+        links.iter().all(|l| l.from != hero::HERO_GROUP
+            || l.dir != crate::ui::screen::Dir::Up
+            || l.to == HEADER_GROUP),
+        "UP from the hero reaches the page's own header discs, never a bar this page does not draw",
+    );
+    assert!(
+        links.iter().any(|l| l.from == hero::HERO_GROUP
+            && l.dir == crate::ui::screen::Dir::Up
+            && l.to == HEADER_GROUP),
+        "UP from the hero lands on the header discs",
+    );
+    assert!(
+        links.iter().any(|l| l.from == HEADER_GROUP
+            && l.dir == crate::ui::screen::Dir::Down
+            && l.to == hero::HERO_GROUP),
+        "DOWN from the header discs comes back to the hero",
+    );
+    assert!(
+        !crate::ui::screen::Screen::<TestHost>::strip_reachable(&screen),
+        "the bar is not part of this page's input model at all",
+    );
+    // The back disc, on the other hand, IS: a rectangle the dispatcher turns into a Back group.
+    let back = crate::ui::screen::Screen::<TestHost>::back_control(
+        &screen, &cx(&crate::ui::fixture::FixtureMeasure, None));
+    let disc = crate::ui::detail_layout::BACK_DISC;
+    assert_eq!(
+        back.map(|r| (r.x, r.y, r.w, r.h)),
+        Some((disc.x, disc.y, disc.w, disc.h)),
+        "the page's disc is its back control",
+    );
+    let _ = strip;
+
+    // A full trailer owns the frame and carries its own icon, so the page stops offering one.
+    screen.preview_promoted = true;
+    crate::player::preview::force_playing_for_test();
+    assert!(screen.full_trailer(), "premise: full-trailer mode");
+    assert!(
+        crate::ui::screen::Screen::<TestHost>::back_control(
+            &screen, &cx(&crate::ui::fixture::FixtureMeasure, None)).is_none(),
+        "a full trailer keeps no page disc",
+    );
+    clear();
+}
+
+/// A film with every kind of linked fact: two directors' worth of crew, genres and studios with
+/// their ids, and tags (one of them holding the character the listing id splits on).
+pub(super) fn linked_film(sid: ServerId, rk: &str) -> Detail {
+    let credit = |tag: &str, role: &str| crate::metadata::Cast {
+        tag: tag.into(), role: role.into(), tag_key: format!("id-{tag}"), id: 0, thumb: String::new(),
+    };
+    Detail {
+        sid,
+        rk: rk.into(),
+        kind: "movie".into(),
+        tagline: "Watch out.".into(),
+        summary: "A film.".into(),
+        crew: vec![credit("Ana", "Director, Writer"), credit("Luis", "Writer")],
+        genres: vec!["Animated".into(), "Short".into(), "Family".into()],
+        genre_ids: vec!["g1".into(), "g2".into(), "g3".into()],
+        studios: vec!["Studio One".into(), "No Id".into()],
+        studio_ids: vec!["s1".into(), String::new()],
+        tags: vec!["heist".into(), "50/50".into()],
+        ..Default::default()
+    }
+}
+
+/// **Every linked fact is a stop, and every stop opens what it names** (issue #620): the director
+/// the writers, the genres and the studios on a row each (issue #694), tags across the page. A value
+/// with no id is drawn and takes no stop.
+#[test]
+fn every_linked_fact_places_and_opens_what_it_names() {
+    use crate::screens::registry::ContentArg;
+    let sid = ServerId::UNSET;
+    let _guard = install(linked_film(sid, "links"));
+    let mut screen = bare(&_guard, sid, "links");
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let links = screen.links(test_store().view(), &measure);
+    let words = |line: &super::table::Line| -> Vec<String> {
+        line.chips.iter().map(|c| c.label.to_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(links.facts.len(), 4, "one row per fact");
+    assert_eq!(words(&links.facts[0]), ["Ana"], "the director");
+    assert_eq!(words(&links.facts[1]), ["Ana", "Luis"], "both writers");
+    assert_eq!(links.facts[2].chips.len(), 3, "the genres");
+    assert_eq!(words(&links.facts[3]), ["Studio One", "No Id"]);
+    assert!(links.facts[3].chips[1].elem.is_none(), "a studio without an id goes nowhere");
+    for pair in links.facts.windows(2) {
+        assert_eq!(pair[0].keys[0].1.x, pair[1].keys[0].1.x, "the keys share a column");
+        assert_eq!(pair[0].chips[0].rect.x, pair[1].chips[0].rect.x, "and so do the values");
+    }
+    let tags = links.tags.as_ref().expect("the tags row");
+    assert_eq!(words(tags), ["heist", "50/50"]);
+    let poster_foot = crate::ui::detail_layout::POSTER_Y + crate::ui::detail_layout::POSTER_H;
+    assert!(tags.chips[0].rect.y >= poster_foot, "the tags span the page under the poster");
+
+    let mut opened = Vec::new();
+    for elem in links.stops() {
+        assert!(<DetailScreen as Focusable<TestHost>>::place(&screen, &elem,
+            &cx(&measure, None), At::Drawn).is_some(), "chip {elem} places");
+        let (_, out) = step(&mut screen, &ScreenEvent::Activate(elem), None);
+        opened.push(out.iter().find_map(|stamped| match &stamped.fx {
+            Fx::App(AppFx::Content(crate::screens::registry::ContentReq::Push(arg))) => Some(match arg {
+                ContentArg::Person { key, .. } => key.clone(),
+                ContentArg::Collection(id) => {
+                    assert!(id.listing().is_some(), "{} is a listing the page can fetch", id.rk);
+                    id.rk.clone()
+                }
+                _ => String::new(),
+            }),
+            _ => None,
+        }).unwrap_or_default());
+    }
+    assert_eq!(opened, ["id-Ana", "id-Ana", "id-Luis", "@genre/g1/movie", "@genre/g2/movie",
+        "@genre/g3/movie", "@studio/s1/movie", "@tag/heist/movie", "@tag/50%2F50/movie"]);
+    clear();
+}
+
+/// A fact the item does not state leaves no row and no gap, on a film and on a show.
+#[test]
+fn a_missing_fact_leaves_no_row() {
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let full = linked_film(ServerId::UNSET, "rows");
+    for is_show in [false, true] {
+        let d = Detail { is_show, crew: Vec::new(), ..full.clone() };
+        let links = super::table::Links::of(&d, 500.0, 1000.0, &measure);
+        assert_eq!(links.facts.len(), 2, "genres and studios");
+        assert_eq!(links.facts[0].chips[0].rect.y, 500.0, "the first row takes the band's top");
+    }
+}
+
+/// A long list of facts wraps inside the copy column, under its own first value.
+#[test]
+fn a_long_facts_row_wraps_inside_the_copy_column() {
+    use crate::ui::detail_layout::{HERO_TEXT_W, HERO_TEXT_X};
+    let sid = ServerId::UNSET;
+    let mut d = linked_film(sid, "wrap");
+    let writer = d.crew[1].clone();
+    d.crew.extend((0..3).map(|i| crate::metadata::Cast {
+        tag: format!("A Writer With A Remarkably Long Name {i}"), tag_key: format!("w{i}"), ..writer.clone() }));
+    let links = super::table::Links::of(&d, 500.0, 1000.0, &crate::ui::fixture::FixtureMeasure);
+    assert!(links.facts.len() > 4, "premise: the writers do not fit on one row");
+    let values_x = links.facts[0].chips[0].rect.x;
+    assert!(links.facts.iter().all(|l| l.chips[0].rect.x == values_x), "a wrapped row keeps the column");
+    for line in &links.facts {
+        let mut x = HERO_TEXT_X;
+        for (_, key) in &line.keys {
+            assert!(key.x >= HERO_TEXT_X, "a key inside the column");
+            assert!(line.chips.iter().any(|c| c.rect.x > key.x && c.rect.y == key.y), "a key keeps its value");
+        }
+        for chip in &line.chips {
+            assert!(chip.rect.x >= x && chip.rect.x + chip.rect.w <= HERO_TEXT_X + HERO_TEXT_W + 0.01);
+            x = chip.rect.x + chip.rect.w;
+        }
+    }
+}
+
+/// The motto opens the prose and the synopsis moves down by exactly its block, facts included.
+#[test]
+fn the_motto_sits_over_the_synopsis_and_pushes_it_down() {
+    let sid = ServerId::UNSET;
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let with = linked_film(sid, "motto");
+    let without = Detail { tagline: String::new(), ..linked_film(sid, "motto") };
+    let h = super::motto_block_h(&with, &measure);
+    assert!(h > 0.0);
+    assert_eq!(super::motto_block_h(&without, &measure), 0.0, "no motto, no gap");
+    let _guard = install(with.clone());
+    let screen = bare(&_guard, sid, "motto");
+    let (a, b) = (screen.compute_hero_chain(Some(&with), &measure), screen.compute_hero_chain(Some(&without), &measure));
+    assert_eq!(a.syn_y, b.syn_y, "the prose starts in one place");
+    assert!((a.facts_y - b.facts_y - h).abs() < 0.01, "and what follows moves by the motto's block");
+    clear();
+}
+
+/// **An item with neither genres nor studios takes no table and no height**: the rows are only
+/// drawn when there is a fact to state, so the flow under the hero does not open a gap for one.
+#[test]
+fn an_item_without_genres_or_studios_earns_no_table() {
+    let sid = ServerId::UNSET;
+    let _guard = install(Detail { sid, rk: "bare".into(), kind: "movie".into(), ..Default::default() });
+    let screen = bare(&_guard, sid, "bare");
+    let d = screen.detail(test_store().view()).unwrap();
+    let chain = screen.compute_hero_chain(Some(d), &crate::ui::fixture::FixtureMeasure);
+    assert_eq!((chain.table_y, chain.table_h), (0.0, 0.0));
+    assert!(screen.section_top(1, d, &crate::ui::fixture::FixtureMeasure) > 0.0);
+    clear();
+}
+
+/// **The episode strip is headed by the season it shows.** The reference puts the season's own
+/// title and its counts over the list, and the strip below used to say nothing about which season
+/// was on screen. The heading is a band of its own: the list moves down by exactly its height, and
+/// every placement (hit rects included) reads the same offset.
+#[test]
+fn the_episode_strip_sits_under_a_heading_that_names_its_season() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let screen = bare(&_guard, sid, "show");
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let d = screen.detail(test_store().view()).unwrap();
+    assert!(episodes::HEAD_H > 0.0, "the band exists");
+    // The still and the text block start one band below the section's top.
+    let still = episodes::still_rect(0, 0.0, 0.0);
+    assert!(still.y > episodes::HEAD_H, "the still sits under the heading");
+    // The text block sits BESIDE the still, not under it (issue #498).
+    let text = episodes::meta_rect(&d.episodes[0], 0, 0.0, 0.0, &measure);
+    assert!(text.x >= still.x + episodes::W, "the text sits right of its still");
+    assert!((text.y - still.y).abs() < episodes::ROW_H, "the text shares the still's row");
+    // …and the block the layout reserves is the heading plus the stacked rows.
+    assert!(episodes::block_h(d, &measure) >= episodes::HEAD_H + episodes::ROW_H);
+    clear();
+}
+
+/// Related draws landscape cards, so it scrolls by their pitch and not by a poster's (#656).
+#[test]
+fn walking_the_related_shelf_keeps_the_focused_card_on_screen() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.related = (0..12)
+        .map(|i| crate::catalog::CatalogMovie { sid, rk: format!("r{i}"), ..Default::default() })
+        .collect();
+    let _guard = install(d);
+    let mut screen = bare(&_guard, sid, "show");
+    let tick = ScreenEvent::Tick(crate::ui::machine::Tick { ms: 16, dt_us: 16_667 });
+    for i in 0..12 {
+        for _ in 0..180 {
+            step(&mut screen, &tick, Some(related::elem(i).unwrap()));
+        }
+        let r = related::rect(&screen.related, i, 0.0, true);
+        assert!(r.x >= 0.0 && r.x + r.w <= crate::ui::consts::SCR_W, "card {i} at {}..{}", r.x, r.x + r.w);
+    }
+    clear();
+}
+
+/// Back onto a page whose item another title replaced in the store: until the refetch it queued is
+/// admitted, the store says nothing about this page, and the focus must still wait for it (#658).
+#[test]
+fn coming_back_waits_for_the_refetch_it_has_just_queued() {
+    let sid = ServerId::UNSET;
+    let _guard = crate::testlock::serial();
+    test_store().run(MetadataCmd::Clear);
+    let mut d = detail(sid, "show");
+    d.related = vec![crate::catalog::CatalogMovie { sid, rk: "r0".into(), ..Default::default() }];
+    crate::metadata::set_current_for_test(test_store().state_mut(), Some(d));
+    let mut left = bare(&_guard, sid, "show");
+    left.sync_keys(test_store().view());
+    let card = FocusKey { entry: EntryId(7), elem: left.engine_key(related::elem(0).unwrap()).unwrap() };
+    let crate::screens::registry::PageMemory::Detail(memory) = Screen::<TestHost>::memory_at(&left, Some(card)) else { unreachable!() };
+
+    crate::metadata::set_current_for_test(test_store().state_mut(), Some(detail(sid, "other")));
+    assert_eq!(test_store().view().detail_request_status(sid, "show"), None);
+    let mut screen = bare(&_guard, sid, "show");
+    screen.restore_memory(&memory, test_store().view());
+    let measure = crate::ui::fixture::FixtureMeasure;
+    assert_eq!(Focusable::<TestHost>::reconcile(&screen, card, &cx(&measure, None)), card);
+    clear();
+}
+
+fn detail_in_a_collection(sid: ServerId) -> Detail {
+    let row = |rk: String| crate::catalog::CatalogMovie { sid, rk, title: "Title".into(), ..Default::default() };
+    Detail {
+        sid,
+        rk: "movie".into(),
+        kind: "movie".into(),
+        related: (0..3).map(|i| row(format!("r{i}"))).collect(),
+        collection: Some(crate::metadata::CollectionShelf {
+            rk: "box".into(),
+            title: "Saga".into(),
+            members: (0..12).map(|i| row(format!("m{i}"))).collect(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// #645: the collection sits right above Related, its heading opens the collection and its cards
+/// open the titles.
+#[test]
+fn the_collection_shelf_opens_its_page_and_its_titles() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail_in_a_collection(sid));
+    let mut screen = bare(&_guard, sid, "movie");
+    let (sections, n) = screen.sections(screen.detail(test_store().view()));
+    assert_eq!(sections[..n], [0, section::SectionId::Collection.raw(), section::SectionId::Related.raw()]);
+
+    let d = detail_in_a_collection(sid);
+    assert_eq!(
+        collection::action(&d, collection::elem(2).unwrap()),
+        related::Action::OpenDetail(sid, "m2".into())
+    );
+    let Some(ContentArg::Collection(to)) = collection::target(&d) else { panic!("no page") };
+    assert_eq!((to.rk.as_str(), to.name.as_str(), to.is_listing()), ("box", "Saga", false));
+
+    // Every stop has an engine key of its own, and it comes back as the stop it was.
+    screen.sync_keys(test_store().view());
+    let all = (0..12).map(Located::Collection).chain([Located::CollectionHeading]).chain((0..3).map(Located::Related));
+    let mut seen = std::collections::HashSet::new();
+    for located in all {
+        let key = screen.key_of(located).expect("a key");
+        assert!(seen.insert(key), "two stops share a key");
+        assert!(screen.locate(key, test_store().view()) == Some(located));
+        let spot = screen.spot(Some(FocusKey { entry: EntryId(7), elem: key }), SpotFacts::of(&screen, test_store().view()));
+        screen.restore(&spot, test_store().view());
+        let back = screen.restore_focus(test_store().view());
+        assert_eq!(back, Some(key), "coming back lands where it left");
+        screen.restore_intent = None;
+    }
+    clear();
+}
+
+#[test]
+fn walking_the_collection_shelf_keeps_the_focused_card_on_screen() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail_in_a_collection(sid));
+    let mut screen = bare(&_guard, sid, "movie");
+    let tick = ScreenEvent::Tick(crate::ui::machine::Tick { ms: 16, dt_us: 16_667 });
+    for i in 0..12 {
+        for _ in 0..180 {
+            step(&mut screen, &tick, Some(collection::elem(i).unwrap()));
+        }
+        let r = related::rect(&screen.collection, i, 0.0, true);
+        assert!(r.x >= 0.0 && r.x + r.w <= crate::ui::consts::SCR_W, "card {i} at {}..{}", r.x, r.x + r.w);
+    }
     clear();
 }

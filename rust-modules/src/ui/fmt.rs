@@ -82,8 +82,7 @@ pub(crate) fn wall_minutes() -> Option<i32> {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `localtime_r` fills the caller-owned `tm` from `now`.
     if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
-        // No zone data: the epoch's own UTC hour and minute are the honest fallback, the same one
-        // `ui::idle_screen` takes.
+        // No zone data: the epoch's own UTC hour and minute are the honest fallback.
         return Some((now.rem_euclid(86_400) / 60) as i32);
     }
     Some(tm.tm_hour as i32 * 60 + tm.tm_min as i32)
@@ -261,9 +260,69 @@ pub(crate) fn resolution(res: &str, width: i64, height: i64) -> Option<String> {
     })
 }
 
+/// **The dynamic-range badge beside the resolution** — `HDR10`, `HDR10+`, `HLG`, `DV` — or `None`
+/// for an ordinary SDR picture, which badges nothing rather than saying `SDR`.
+///
+/// `range` is the server's `VideoRangeType` verbatim ([`crate::metadata::Detail::video_range`]) and
+/// is PREFERRED over `hdr`, because the bool only answers "is it HDR at all" and the badge has to
+/// say WHICH — `HDR10` is what the reference's meta row writes, not a generic `HDR`. `hdr` is the
+/// fallback for a reply recorded before the string was stored: it still knows the picture is HDR,
+/// just not what kind, so the badge degrades to `HDR` rather than vanishing.
+///
+/// Dolby Vision reads as `DV` whatever its base layer is (`DOVIWithHDR10`, `DOVIWithSDR`,
+/// `DOVIWithHLG`): the base layer is a fallback for players that cannot do DV, and this one can,
+/// so what gets drawn is what gets played. Not translated, for the reason `4K` is not: these are
+/// the formats' own names, identical in every language, and the same is true in Jellyfin's clients.
+pub(crate) fn dynamic_range(range: &str, hdr: bool) -> Option<&'static str> {
+    let r = range.trim().to_ascii_uppercase();
+    if r.starts_with("DOVI") {
+        return Some("DV");
+    }
+    Some(match r.as_str() {
+        "SDR" => return None,
+        "HDR10" => "HDR10",
+        "HDR10PLUS" => "HDR10+",
+        "HLG" => "HLG",
+        // No string at all: an older record, or a server that named no range. The bool is all that
+        // is left, and a false one is an SDR picture with nothing to say.
+        "" => return hdr.then_some("HDR"),
+        // A range the server named and we do not know yet. It is not SDR (that arm returned), so the
+        // picture IS HDR: say the part that is certain instead of inventing the spelling.
+        _ => "HDR",
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{episode_address, resolution};
+    use super::{dynamic_range, episode_address, resolution};
+
+    /// The badge has to name WHICH HDR, because that is what the meta row says (`4K . HDR10`). The
+    /// bool is only the fallback for a reply recorded before the range string was stored.
+    #[test]
+    fn dynamic_range_names_the_kind_of_hdr_and_stays_quiet_on_sdr() {
+        // verified against `dovi_from_range`'s own list of server spellings
+        assert_eq!(dynamic_range("HDR10", true), Some("HDR10"));
+        assert_eq!(dynamic_range("HDR10Plus", true), Some("HDR10+"));
+        assert_eq!(dynamic_range("HLG", true), Some("HLG"));
+        assert_eq!(dynamic_range("hdr10", true), Some("HDR10")); // case-insensitive, like the class
+        // An SDR picture badges NOTHING. Saying `SDR` would put a tag on every ordinary film, which
+        // is a tag that distinguishes nothing.
+        assert_eq!(dynamic_range("SDR", false), None);
+        assert_eq!(dynamic_range("", false), None);
+        // Dolby Vision reads as DV whatever its base layer is: the base is the fallback for players
+        // that cannot do DV, and the badge states what this one will actually show.
+        for dv in ["DOVI", "DOVIWithHDR10", "DOVIWithSDR", "DOVIWithHLG", "doviwithhdr10"] {
+            assert_eq!(dynamic_range(dv, true), Some("DV"), "{dv}");
+        }
+        // A reply recorded before `video_range` existed still knows the picture is HDR, just not
+        // which. It degrades to `HDR` rather than losing the badge.
+        assert_eq!(dynamic_range("", true), Some("HDR"));
+        // A range the server names and we have never seen. It already failed the SDR arm, so the
+        // picture IS HDR; the certain half is said and the spelling is not invented.
+        assert_eq!(dynamic_range("HDR12Ultra", true), Some("HDR"));
+        // `hdr` NEVER overrides a named range: a server that says SDR with a stale bool is still SDR.
+        assert_eq!(dynamic_range("SDR", true), None);
+    }
 
     /// The mapping is fed the server's own values, and it string-encodes them, including the ones
     /// that look like integers ("1080"), which is the case that must come out as "1080p" and not
@@ -353,6 +412,35 @@ pub(crate) fn year_of(iso: &str) -> Option<i64> {
     let head = iso.split(['-', 'T']).next()?.trim();
     let year = head.parse::<i64>().ok()?;
     (1000..=9999).contains(&year).then_some(year)
+}
+
+/// The calendar day of a Jellyfin timestamp, `YYYY-MM-DD`.
+///
+/// A premiere is a DAY, but the server sends it as an instant: its own midnight converted to UTC.
+/// A server in Madrid therefore says `2008-05-29T22:00:00Z` for 30 May and one in New York
+/// `2008-05-30T04:00:00Z`. The nearest UTC midnight is the day meant in both, whatever the
+/// television's own zone is, so the afternoon belongs to the next day.
+pub(crate) fn day_of(iso: &str) -> String {
+    let (day, time) = iso.split_once('T').unwrap_or((iso, ""));
+    let afternoon = time.get(..2).and_then(|h| h.parse::<u32>().ok()).is_some_and(|h| h >= 12);
+    if afternoon { next_day(day) } else { None }.unwrap_or_else(|| day.to_string())
+}
+
+fn next_day(day: &str) -> Option<String> {
+    let mut parts = day.split('-').map(|p| p.parse::<u32>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let last = match m {
+        2 => 28 + u32::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let (y, m, d) = match (m, d) {
+        (12, d) if d >= last => (y + 1, 1, 1),
+        (m, d) if d >= last => (y, m + 1, 1),
+        (m, d) => (y, m, d + 1),
+    };
+    Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
 /// The current calendar year, from the system clock. Display arithmetic only: a biography's age is
@@ -461,6 +549,19 @@ fn the_wall_clock_wraps_and_pads_where_a_duration_would_not() {
 #[cfg(test)]
 mod year_tests {
     use super::*;
+
+    #[test]
+    fn a_premiere_is_the_day_the_server_meant_in_any_zone() {
+        assert_eq!(day_of("2008-05-30T00:00:00.0000000Z"), "2008-05-30");
+        assert_eq!(day_of("2008-05-29T22:00:00.0000000Z"), "2008-05-30", "Madrid, summer");
+        assert_eq!(day_of("2008-05-30T04:00:00.0000000Z"), "2008-05-30", "New York");
+        assert_eq!(day_of("2023-12-31T23:00:00Z"), "2024-01-01");
+        assert_eq!(day_of("2024-02-28T23:00:00Z"), "2024-02-29");
+        assert_eq!(day_of("2023-02-28T23:00:00Z"), "2023-03-01");
+        assert_eq!(day_of("1976-11-12"), "1976-11-12");
+        assert_eq!(day_of(""), "");
+        assert_eq!(day_of("unknownT23"), "unknown");
+    }
 
     #[test]
     fn year_of_reads_the_leading_year_of_both_server_shapes() {

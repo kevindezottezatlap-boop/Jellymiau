@@ -253,6 +253,28 @@ fn with_query_pair(path: &str, pair: &str) -> String {
     }
 }
 
+/// The origin of an ABSOLUTE http(s) URL, graded by the same authority parser a redirect hop uses.
+///
+/// `None` when the scheme is not http(s), the authority is malformed, or the text carries a
+/// whitespace/control byte. For a caller that must judge a `Location` with no base target in hand:
+/// `curlio`'s header callback, which refuses a hop off the permitted origin while libcurl is still
+/// reading the 3xx block.
+pub(crate) fn absolute_origin(url: &str) -> Option<Origin> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("https://") {
+        (Scheme::Https, &url[8..])
+    } else if lower.starts_with("http://") {
+        (Scheme::Http, &url[7..])
+    } else {
+        return None;
+    };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    parse_authority(scheme, &rest[..end])
+}
+
 /// Resolve a `Location` against the target that answered it (RFC 3986 §5.2, restricted to what
 /// an HTTP client needs). `None` for anything this client cannot request: a scheme other than
 /// http/https, a malformed authority, or any whitespace/control byte (which would otherwise be

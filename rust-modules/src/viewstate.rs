@@ -228,6 +228,23 @@ impl ViewStateState {
     }
 }
 
+/// The stores beyond Home and the loaded detail that hold their own copy of a card.
+fn edit_cards(
+    sid: ServerId,
+    rk: &str,
+    edit: crate::catalog::LocalEdit,
+    browse: &mut dyn FnMut(crate::stores::browse::BrowseCmd) -> bool,
+    person: &mut dyn FnMut(crate::stores::person::PersonCmd) -> bool,
+    collection: &mut dyn FnMut(crate::stores::collection::CollectionCmd) -> bool,
+    search: &mut dyn FnMut(crate::stores::search::SearchCmd) -> bool,
+) {
+    let rk = || rk.to_string();
+    browse(crate::stores::browse::BrowseCmd::EditLocal { sid, rk: rk(), edit });
+    search(crate::stores::search::SearchCmd::EditLocal { sid, rk: rk(), edit });
+    person(crate::stores::person::PersonCmd::EditLocal { sid, rk: rk(), edit });
+    collection(crate::stores::collection::CollectionCmd::EditLocal { sid, rk: rk(), edit });
+}
+
 /// Flip every LOCAL surface that describes `(sid, rk)` to what `w` is about to make true, and ask
 /// for a repaint. Both edits are no-ops where the item does not appear, so a Home press with no
 /// detail page mounted costs one catalog walk and nothing else — and those two ARE every surface
@@ -278,35 +295,20 @@ fn edit_local_with_owners(
                 rk: rk.to_string(),
                 on,
             });
-            browse(crate::stores::browse::BrowseCmd::SetWatchedLocal {
-                sid,
-                rk: rk.to_string(),
-                on,
-            });
-            search(crate::stores::search::SearchCmd::SetWatchedLocal {
-                sid,
-                rk: rk.to_string(),
-                on,
-            });
-            person(crate::stores::person::PersonCmd::SetWatchedLocal {
-                sid,
-                rk: rk.to_string(),
-                on,
-            });
-            collection(crate::stores::collection::CollectionCmd::SetWatchedLocal {
-                sid,
-                rk: rk.to_string(),
-                on,
-            });
+            edit_cards(sid, rk, crate::catalog::LocalEdit::Watched(on), browse, person, collection, search);
         }
         // The one edit that can be stated with certainty: the server hides the item from the deck
         // and keeps everything else about it (`server::Client::remove_from_continue_watching`).
         Write::Favorite(on) => {
-            // The heart is only drawn on the detail page: the loaded item's flag. The show-level
-            // roll-up the watched pair performs is NOT wanted here — a heart has no children.
+            // The heart is only drawn on the detail page, but that page opens with what the pressed
+            // card says, so the cards follow it. The show-level roll-up the watched pair performs
+            // is NOT wanted here: a heart has no children.
+            let edit = crate::catalog::LocalEdit::Favorite(on);
             metadata(crate::stores::metadata::MetadataCmd::SetFavoriteLocal {
                 sid, rk: rk.to_string(), on,
             });
+            hubs(crate::stores::hubs::HubsCmd::EditItem { sid, rk: rk.to_string(), edit }).changed;
+            edit_cards(sid, rk, edit, browse, person, collection, search);
         }
         Write::RemoveFromDeck => {
             hubs(crate::stores::hubs::HubsCmd::EditItem {
@@ -387,7 +389,7 @@ impl ViewStateState {
             // The in-flight identity is what the completion matches against — without it the
             // answer lands as "ignored: in-flight identity is none" and the queue jams behind it.
             self.sent = Some(req);
-            continue;
+            return; // one at a time: a second send would overwrite this identity
         }
         // Non-Jellyfin sids cannot be queued (`request` drops them) and no other backend exists,
         // but a queued write's sid is still checked here rather than assumed: an impossible request
@@ -470,6 +472,12 @@ pub(crate) fn pump(
     hubs: &mut dyn FnMut(crate::stores::hubs::HubsCmd) -> crate::stores::StoreOutcome,
 ) {
     self.pump_with_gate(adapter, crate::ui::landgate::fixture_gate(), browse, hubs)
+}
+
+/// The writes the server has not answered yet, oldest first: a record it built before them must
+/// not undo them on screen.
+pub(crate) fn unanswered(&self) -> impl Iterator<Item = (ServerId, &str, Write)> {
+    self.sent.iter().chain(&self.queue).map(|r| (r.sid, r.rk.as_str(), r.w))
 }
 
 /// Drain the addressed Detail reconciliation only after this owner's burst is idle.
@@ -650,17 +658,17 @@ mod tests {
         assert!(matches!(hubs.as_slice(), [crate::stores::hubs::HubsCmd::EditItem {
             sid: seen, rk, edit: crate::catalog::LocalEdit::Watched(true)
         }] if *seen == sid && rk == "7"));
-        assert!(matches!(browse.as_slice(), [crate::stores::browse::BrowseCmd::SetWatchedLocal {
-            sid: seen, rk, on: true
+        assert!(matches!(browse.as_slice(), [crate::stores::browse::BrowseCmd::EditLocal {
+            sid: seen, rk, edit: crate::catalog::LocalEdit::Watched(true)
         }] if *seen == sid && rk == "7"));
-        assert!(matches!(person.as_slice(), [crate::stores::person::PersonCmd::SetWatchedLocal {
-            sid: seen, rk, on: true
+        assert!(matches!(person.as_slice(), [crate::stores::person::PersonCmd::EditLocal {
+            sid: seen, rk, edit: crate::catalog::LocalEdit::Watched(true)
         }] if *seen == sid && rk == "7"));
-        assert!(matches!(collection.as_slice(), [crate::stores::collection::CollectionCmd::SetWatchedLocal {
-            sid: seen, rk, on: true
+        assert!(matches!(collection.as_slice(), [crate::stores::collection::CollectionCmd::EditLocal {
+            sid: seen, rk, edit: crate::catalog::LocalEdit::Watched(true)
         }] if *seen == sid && rk == "7"), "a collection member's disc flips with the press");
-        assert!(matches!(search.as_slice(), [crate::stores::search::SearchCmd::SetWatchedLocal {
-            sid: seen, rk, on: true
+        assert!(matches!(search.as_slice(), [crate::stores::search::SearchCmd::EditLocal {
+            sid: seen, rk, edit: crate::catalog::LocalEdit::Watched(true)
         }] if *seen == sid && rk == "7"));
         assert!(metadata_store.take_notice().is_some(),
             "the optimistic edit reaches {} before run returns", crate::stores::StoreId::Metadata.name());
@@ -870,6 +878,27 @@ mod tests {
             state.retry_tick(),
             "…and stays due until a fresh refusal re-arms it"
         );
+    }
+
+    /// Two titles marked in a row: each write goes out alone, and the second only after the first
+    /// has been answered. Both used to leave at once and only the last could be matched.
+    #[test]
+    fn a_second_queued_write_waits_for_the_answer_to_the_first() {
+        let _g = crate::testlock::serial();
+        let sid = install_backend_for_viewstate();
+        let adapter = Arc::new(ViewStateAdapter::default());
+        let mut state = ViewStateState::default();
+        for rk in ["a", "b"] {
+            let mut write = req(&mut state, rk, Write::Watched, None);
+            write.sid = sid;
+            state.queue.push(write);
+        }
+
+        state.kick(&adapter);
+
+        assert_eq!(state.sent.as_ref().map(|r| r.rk.as_str()), Some("a"));
+        assert_eq!(queued(&state), vec![("b".into(), Write::Watched)]);
+        crate::jellyfin::uninstall();
     }
 
     /// `reset` is what an identity change leans on: nothing of the previous account's may be left

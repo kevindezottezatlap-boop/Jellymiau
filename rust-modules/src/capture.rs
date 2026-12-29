@@ -98,7 +98,7 @@ const MIN_GAP_MS: u32 = 33; // ~30fps capture cadence cap
 /// A still screen must never be re-rendered just to feed a dev stream — that is the entire cost
 /// the present gate removes. So when nothing new arrives, capture re-encodes the picture it
 /// already has. 1 s is chosen to stay under the 1500 ms gap that forces an mpeg encoder rebuild:
-/// at the gate's 0.5 presents/s an idle screen would otherwise rebuild the encoder on EVERY frame
+/// at the gate's 0.5 presents/s a settled screen would otherwise rebuild the encoder on EVERY frame
 /// (sequence header + I-frame each time), which is both expensive and visibly stuttery.
 const IDLE_MS: u64 = 1000;
 
@@ -792,7 +792,7 @@ fn capenc() {
                 // re-rendering it: one encode per IDLE_MS instead of a full render+present+
                 // composite per frame. It also holds the inter-frame gap under the 1500ms
                 // threshold that would otherwise rebuild the encoder on every frame once the
-                // present gate has an idle screen down to 0.5 presents/s.
+                // present gate has a settled screen down to 0.5 presents/s.
                 if my_mfd >= 0 && !last_rgba.is_empty() {
                     match venc
                         .as_mut()

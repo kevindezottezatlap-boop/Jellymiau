@@ -474,6 +474,10 @@ struct Engine {
     native: Option<Native>,
     frame: Option<Arc<Frame>>,
     error: Option<Fault>,
+    /// The fallback face the live `native` context was opened with. `None` is the
+    /// CJK default. Sticky per track: once a script appears it is kept, so pruning
+    /// an old cue of that script cannot flip the face back and reopen every window.
+    face: Option<ScriptFace>,
 }
 
 impl Engine {
@@ -492,20 +496,31 @@ impl Engine {
         if source_changed {
             self.error = validate(&request.source).err();
             if self.error.is_none() {
-                let append = self
-                    .source
-                    .as_ref()
-                    .and_then(|old| append_from(old, &request.source));
+                // The fallback face is sticky per track. It is chosen from the events
+                // seen so far: an embedded track whose first window carries only Latin
+                // (a translator credit, an "Episode 1" card) opens on the CJK default,
+                // and the first window that introduces a script upgrades the face. It
+                // never downgrades, so pruning an old Arabic cue cannot reopen on CJK.
+                let want = fallback_face(&request.source);
+                let upgrade = self.native.is_some() && self.face.is_none() && want.is_some();
+                let append = if upgrade {
+                    None
+                } else {
+                    self.source
+                        .as_ref()
+                        .and_then(|old| append_from(old, &request.source))
+                };
                 let result = if let (Some(from), Some(native)) = (append, self.native.as_mut()) {
                     let Content::Embedded { events, .. } = &request.source.content else {
                         unreachable!()
                     };
                     unsafe { butaca_ass_prune_before(native.0, prune_deadline(events)) };
                     native.append(&request.source, from)
-                } else if self
-                    .source
-                    .as_ref()
-                    .is_some_and(|old| same_embedded_resources(old, &request.source))
+                } else if !upgrade
+                    && self
+                        .source
+                        .as_ref()
+                        .is_some_and(|old| same_embedded_resources(old, &request.source))
                     && self.native.is_some()
                 {
                     // An out-of-order or size-capped window may not be expressible
@@ -515,13 +530,15 @@ impl Engine {
                     native.append(&request.source, 0)
                 } else {
                     self.native = None;
-                    Native::open(&request.source).map(|native| self.native = Some(native))
+                    self.face = want;
+                    Native::open(&request.source, want).map(|native| self.native = Some(native))
                 };
                 self.error = result.err();
             }
             self.source = Some(request.source.clone());
             if let Some(error) = self.error {
                 self.native = None;
+                self.face = None;
                 crate::log(&format!("subtitle: ASS refused: {error:?}"));
             }
         }
@@ -639,6 +656,109 @@ fn asset_dir() -> &'static std::path::Path {
     }
 }
 
+/// The four non-Latin, non-CJK scripts the app ships a subtitle fallback face for.
+/// `path_default` in libass is a single path, so a track is rendered with ONE
+/// fallback face, chosen here from the scripts actually present in its text. A
+/// track that mixes Arabic and CJK can only resolve to one of them, and the other
+/// renders as missing-glyph boxes: that is an accepted limitation of the
+/// one-fallback-face design, not something this enum can lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptFace {
+    Arabic,
+    Hebrew,
+    Thai,
+    Devanagari,
+}
+
+impl ScriptFace {
+    const ALL: [ScriptFace; 4] = [
+        ScriptFace::Arabic,
+        ScriptFace::Hebrew,
+        ScriptFace::Thai,
+        ScriptFace::Devanagari,
+    ];
+
+    fn file(self) -> &'static str {
+        match self {
+            ScriptFace::Arabic => "appfont-arabic.ttf",
+            ScriptFace::Hebrew => "appfont-hebrew.ttf",
+            ScriptFace::Thai => "appfont-thai.ttf",
+            ScriptFace::Devanagari => "appfont-devanagari.ttf",
+        }
+    }
+
+    /// The script a codepoint belongs to, if it is one of the four. The blocks
+    /// mirror the coverage the cut faces ship (`tools/cut-noto-script.py`), plus
+    /// Arabic Supplement/Extended-A and Devanagari Extended so a rare codepoint
+    /// still routes to the face that can draw it.
+    fn of_cp(cp: u32) -> Option<ScriptFace> {
+        if (0x0600..=0x06FF).contains(&cp)
+            || (0x0750..=0x077F).contains(&cp)
+            || (0x08A0..=0x08FF).contains(&cp)
+        {
+            Some(ScriptFace::Arabic)
+        } else if (0x0590..=0x05FF).contains(&cp) {
+            Some(ScriptFace::Hebrew)
+        } else if (0x0E00..=0x0E7F).contains(&cp) {
+            Some(ScriptFace::Thai)
+        } else if (0x0900..=0x097F).contains(&cp) || (0xA8E0..=0xA8FF).contains(&cp) {
+            Some(ScriptFace::Devanagari)
+        } else {
+            None
+        }
+    }
+}
+
+fn count_scripts(text: &[u8], counts: &mut [u32; 4]) {
+    // `from_utf8_lossy` borrows for the valid-UTF-8 subtitle text this always is,
+    // so the common path does not allocate. A legacy-encoded track decodes to
+    // replacement characters and simply contributes no script signal.
+    for ch in String::from_utf8_lossy(text).chars() {
+        match ScriptFace::of_cp(ch as u32) {
+            Some(ScriptFace::Arabic) => counts[0] += 1,
+            Some(ScriptFace::Hebrew) => counts[1] += 1,
+            Some(ScriptFace::Thai) => counts[2] += 1,
+            Some(ScriptFace::Devanagari) => counts[3] += 1,
+            None => {}
+        }
+    }
+}
+
+/// The dominant script among the four, or `None` when none is present. Ties keep
+/// the `ScriptFace::ALL` order (Arabic first), which is a stable, documented
+/// tie-break rather than a coin flip.
+fn pick_face(counts: &[u32; 4]) -> Option<ScriptFace> {
+    let mut best = None;
+    let mut best_count = 0;
+    for (face, &n) in ScriptFace::ALL.iter().zip(counts) {
+        if n > best_count {
+            best_count = n;
+            best = Some(*face);
+        }
+    }
+    best
+}
+
+/// Which fallback face the events of THIS window need. Called on every source
+/// change: the embedded producer hands a sliding window, not the whole track, so a
+/// single call can miss a script whose first cue has not arrived yet. `render`
+/// upgrades the face when this returns a script the live context does not yet have.
+/// The Matroska ASS packet's leading ReadOrder/Layer/... fields are ASCII and never
+/// move a script count; the script itself has its text in the `Dialogue:` lines,
+/// which are scanned whole.
+fn fallback_face(source: &Source) -> Option<ScriptFace> {
+    let mut counts = [0u32; 4];
+    match &source.content {
+        Content::Embedded { events, .. } => {
+            for event in events.iter() {
+                count_scripts(&event.payload, &mut counts);
+            }
+        }
+        Content::Script { bytes, .. } => count_scripts(bytes, &mut counts),
+    }
+    pick_face(&counts)
+}
+
 impl Drop for Native {
     fn drop(&mut self) {
         unsafe { butaca_ass_destroy(self.0) };
@@ -646,7 +766,7 @@ impl Drop for Native {
 }
 
 impl Native {
-    fn open(source: &Source) -> Result<Self, Fault> {
+    fn open(source: &Source, face: Option<ScriptFace>) -> Result<Self, Fault> {
         static LOADED: OnceLock<bool> = OnceLock::new();
         let loaded = *LOADED.get_or_init(|| {
             native_ass::load(Some(asset_dir())).ok() && unsafe { butaca_ass_abi_version() } == 3
@@ -654,7 +774,11 @@ impl Native {
         if !loaded {
             return Err(Fault::Unavailable);
         }
-        let fallback = asset_dir().join("appfont-cjk.ttf");
+        // `face` is chosen per track by `render` and passed in. No script signal
+        // keeps the CJK face exactly as today (the CJK fallback regression is guarded
+        // by its own test); a detected script swaps in the face that can draw it.
+        let fallback_name = face.map(ScriptFace::file).unwrap_or("appfont-cjk.ttf");
+        let fallback = asset_dir().join(fallback_name);
         let fallback = CString::new(fallback.to_string_lossy().as_bytes())
             .map_err(|_| Fault::FontsUnavailable)?;
         let ptr = unsafe { butaca_ass_create(fallback.as_ptr()) };
@@ -662,7 +786,15 @@ impl Native {
             return Err(Fault::InitFailed);
         }
         let mut native = Self(ptr);
-        for name in ["appfont.ttf", "appfont-bold.ttf", "appfont-cjk.ttf"] {
+        for name in [
+            "appfont.ttf",
+            "appfont-bold.ttf",
+            "appfont-cjk.ttf",
+            "appfont-arabic.ttf",
+            "appfont-hebrew.ttf",
+            "appfont-thai.ttf",
+            "appfont-devanagari.ttf",
+        ] {
             let bytes = std::fs::read(asset_dir().join(name))
                 .map_err(|_| Fault::FontsUnavailable)?;
             if bytes.len() > MAX_FONT_BYTES {
@@ -676,10 +808,9 @@ impl Native {
         }
         let (data, script) = match &source.content {
             Content::Embedded { header, .. } => {
-                // A text track carries the header this app composed, so the viewer's appearance
-                // preference applies: libass reads overrides while loading, which is why this runs
-                // before `load` and why an already-loaded track refuses the call. An ASS/SSA track
-                // keeps its author's style and never gets here.
+                // An ASS track inside the container. libass reads overrides while loading, which is
+                // why this runs before `load`; with the settings untouched the list is empty and
+                // the author's style stands. Plain text never gets here: `player_hud` draws it.
                 let overrides = crate::route::subtitle_style_overrides();
                 if unsafe { butaca_ass_set_style(native.0, overrides.as_ptr().cast(), overrides.len()) } < 0 {
                     return Err(Fault::Unreadable);

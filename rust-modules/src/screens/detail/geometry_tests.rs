@@ -99,18 +99,21 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         restore_intent: None,
         teardown_cleared: false,
             preplay_on_land: false,
+            opening: hero::Opening::default(),
+            press_on_land: None,
         refresh: DetailRefreshPhase::None,
         refresh_gen: 0,
         scroll: Spring::at(0.0),
         scroll_target: 0.0,
         episode_scroll: Spring::at(0.0),
-        tab_scroll: Spring::at(0.0),
         episode_scale: [Spring::at(1.0); EP_SCALE_MAX],
         related: CardRow::new(),
+        collection: CardRow::new(),
         extras: CardRow::new(),
         cast: CardRow::new(),
-        tabs: TabStrip::new(),
-        season_pop: CtlPop::new(),
+        guest_stars: CardRow::new(),
+        season_rail: CardRow::new(),
+        rail_seated: false,
         ctl_pop: CtlPop::new(),
         disc_verb_a: Spring::at(0.0),
         season_metrics: season::Metrics::new(),
@@ -129,6 +132,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         spin_phase: crate::ui::motion::Phase::default(),
         layout: std::cell::Cell::new(None),
         layout_pinned: std::cell::Cell::new(false),
+        links: Default::default(),
         spot_facts: SpotFacts::default(),
         synopsis_open: false,
         audio_sid: None,
@@ -251,7 +255,14 @@ fn move_dir(
     dir: Dir,
     context: &Cx<'_, TestHost>,
 ) -> Outcome<u32> {
-    engine.move_dir(owner, screen, &[], dir, context)
+    let mut links = Vec::new();
+    crate::ui::screen::Screen::<TestHost>::links(screen, &mut links);
+    let outcome = engine.move_dir(owner, screen, &links, dir, context);
+    if let Some(at) = engine.current(owner) {
+        assert_eq!(engine.current_group(owner), Focusable::<TestHost>::group_of(screen, &at.elem, context),
+            "the engine must record the group {dir:?} landed in");
+    }
+    outcome
 }
 
 fn expect_move(outcome: Outcome<u32>, expectation: &str) -> FocusKey<u32> {
@@ -270,7 +281,40 @@ fn scroll_to(screen: &mut DetailScreen, section: i32) {
     screen.scroll_target = top;
 }
 
-fn assert_strip_hit_geometry(screen: &DetailScreen, elems: &[u32], measure: &crate::ui::fixture::FixtureMeasure) {
+/// RIGHT from any season reaches the episode list and LEFT comes back, wherever the page is
+/// scrolled. The header row spans almost the whole width, so to the geometric search it was zero
+/// away sideways: scrolled, with the card near the top, RIGHT went up to the discs instead.
+#[test]
+fn seasons_and_episodes_cross_to_each_other_at_every_scroll() {
+    let sid = ServerId::UNSET;
+    let _guard = install(fixture_with_seasons(sid, 2, 0));
+    let mut screen = bare(sid, "show");
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let owner = InputOwner::Entry(EntryId(8));
+    let key = |screen: &DetailScreen, local| FocusKey { entry: EntryId(8), elem: screen.engine_key(local).unwrap() };
+    let group = |screen: &DetailScreen, elem| Focusable::<TestHost>::group_of(screen, &elem, &cx(&measure, Some(elem)));
+    scroll_to(&mut screen, 1);
+    let deepest = screen.scroll_target;
+    for step in 0..=8 {
+        screen.scroll_target = deepest * step as f32 / 8.0;
+        screen.scroll.jump(screen.scroll_target);
+        for (from, dir, from_group, to_group) in [
+            (season::elem(0).unwrap(), Dir::Right, season::SEASON_GROUP, episodes::EPISODES_GROUP),
+            (season::elem(1).unwrap(), Dir::Right, season::SEASON_GROUP, episodes::EPISODES_GROUP),
+            (episodes::elem(0, episodes::Row::Still).unwrap(), Dir::Left, episodes::EPISODES_GROUP, season::SEASON_GROUP),
+        ] {
+            let from = key(&screen, from);
+            let mut engine = FocusEngine::new();
+            engine.set(owner, from, Some(from_group), crate::ui::screen::By::Restore);
+            let context = cx(&measure, Some(from.elem));
+            let to = expect_move(move_dir(&mut engine, &screen, owner, dir, &context), "crossing");
+            assert_eq!(group(&screen, to.elem), Some(to_group), "{dir:?} at scroll {}", screen.scroll_target);
+        }
+    }
+    clear();
+}
+
+fn assert_strip_hit_geometry(screen: &DetailScreen, elems: &[u32], measure: &crate::ui::fixture::FixtureMeasure, require_clip: bool) {
     let context = cx(measure, None);
     let placed: Vec<_> = elems.iter().filter_map(|elem| {
         let elem = screen.engine_key(*elem).expect("fixture item has an engine identity");
@@ -305,7 +349,9 @@ fn assert_strip_hit_geometry(screen: &DetailScreen, elems: &[u32], measure: &cra
         }
     }
     assert!(visible > 0, "fixture must expose visible strip geometry");
-    assert!(clipped > 0, "fixture must exercise a clipped strip tile");
+    if require_clip {
+        assert!(clipped > 0, "fixture must exercise a clipped strip tile");
+    }
     assert!(offscreen > 0, "fixture must exercise a fully offscreen strip tile");
 
     for pair in placed.windows(2) {
@@ -330,7 +376,7 @@ fn assert_strip_hit_geometry(screen: &DetailScreen, elems: &[u32], measure: &cra
 }
 
 #[test]
-fn detail_focus_navigation_walks_the_filmstrip_through_tabs_and_both_rows() {
+fn detail_focus_navigation_walks_the_filmstrip_through_the_column_and_both_rows() {
     let sid = ServerId::UNSET;
     let _guard = install(fixture(sid));
     let mut screen = bare(sid, "show");
@@ -340,72 +386,65 @@ fn detail_focus_navigation_walks_the_filmstrip_through_tabs_and_both_rows() {
     let context = cx(&measure, None);
     let owner = InputOwner::Entry(EntryId(8));
     let mut engine = FocusEngine::new();
-    let tab = FocusKey { entry: EntryId(8), elem: screen.engine_key(season::elem(0).unwrap()).unwrap() };
+    let season_card = FocusKey { entry: EntryId(8), elem: screen.engine_key(season::elem(0).unwrap()).unwrap() };
     let still = FocusKey { entry: EntryId(8), elem: screen.engine_key(episodes::elem(0, episodes::Row::Still).unwrap()).unwrap() };
     let text = FocusKey { entry: EntryId(8), elem: screen.engine_key(episodes::elem(0, episodes::Row::Text).unwrap()).unwrap() };
 
-    assert!(matches!(engine.set(owner, tab, Some(season::SEASON_GROUP), By::Restore), Outcome::Moved { .. }));
+    // Issue #449: the season COLUMN sits LEFT of the episode list, so RIGHT enters the list and
+    // LEFT from the still returns to the column.
+    assert!(matches!(engine.set(owner, season_card, Some(season::SEASON_GROUP), By::Restore), Outcome::Moved { .. }));
     let got_still = expect_move(
-        move_dir(&mut engine, &screen, owner, Dir::Down, &context),
-        "season tabs must enter the filmstrip",
+        move_dir(&mut engine, &screen, owner, Dir::Right, &context),
+        "the season column's RIGHT must enter the episode list",
     );
     assert_eq!(got_still, still);
     let got_text = expect_move(
-        move_dir(&mut engine, &screen, owner, Dir::Down, &context),
-        "still must descend to its metadata row",
+        move_dir(&mut engine, &screen, owner, Dir::Right, &context),
+        "the still must reach its own text block",
     );
     assert_eq!(got_text, text);
+    let got_still_again = expect_move(
+        move_dir(&mut engine, &screen, owner, Dir::Left, &context),
+        "the text block must return to its still",
+    );
+    assert_eq!(got_still_again, still);
+    let back_column = expect_move(
+        move_dir(&mut engine, &screen, owner, Dir::Left, &context),
+        "the first episode's still must return to the season column",
+    );
+    assert_eq!(back_column, season_card);
+
+    // DOWN from the LAST episode leaves the list for the next section (no trap at the bottom).
+    let last = FocusKey { entry: EntryId(8), elem: screen.engine_key(episodes::elem(11, episodes::Row::Still).unwrap()).unwrap() };
+    assert!(matches!(engine.set(owner, last, Some(episodes::EPISODES_GROUP), By::Restore), Outcome::Moved { .. }));
     let out = expect_move(
         move_dir(&mut engine, &screen, owner, Dir::Down, &context),
-        "metadata row must enter the next section",
+        "the last episode must enter the next section",
     );
-    assert_eq!(out.elem, screen.engine_key(cast::elem(0).unwrap()).unwrap());
-
-    let back_text = expect_move(
-        move_dir(&mut engine, &screen, owner, Dir::Up, &context),
-        "cast must return to the metadata row",
+    assert!(
+        matches!(screen.locate(out.elem, test_store().view()), Some(Located::Cast(_))),
+        "DOWN must leave the list for the cast section, got {out:?}"
     );
-    assert_eq!(back_text, text);
-    let back_still = expect_move(
-        move_dir(&mut engine, &screen, owner, Dir::Up, &context),
-        "metadata row must return to still",
-    );
-    assert_eq!(back_still, still);
-    let back_tab = expect_move(
-        move_dir(&mut engine, &screen, owner, Dir::Up, &context),
-        "still must return to season tabs",
-    );
-    assert_eq!(back_tab, tab);
 
     for row in [episodes::Row::Still, episodes::Row::Text] {
         let first = FocusKey { entry: EntryId(8), elem: screen.engine_key(episodes::elem(0, row).unwrap()).unwrap() };
         let last = FocusKey { entry: EntryId(8), elem: screen.engine_key(episodes::elem(11, row).unwrap()).unwrap() };
         let mut at = first;
         assert!(matches!(engine.set(owner, first, Some(episodes::EPISODES_GROUP), By::Restore), Outcome::Moved { .. }));
-        let mut right_stops = 0;
-        for _ in 0..20 {
-            match move_dir(&mut engine, &screen, owner, Dir::Right, &context) {
-                Outcome::Moved { to, .. } => at = to,
-                Outcome::Edge(_) | Outcome::Nothing => {
-                    right_stops += 1;
-                    assert_eq!(engine.current(owner), Some(at), "RIGHT edge must preserve focus");
-                }
-            }
+        for _ in 0..11 {
+            at = expect_move(
+                move_dir(&mut engine, &screen, owner, Dir::Down, &context),
+                "DOWN must walk one episode",
+            );
         }
-        assert_eq!(at, last, "RIGHT must clamp at the last episode for {row:?}");
-        assert!(right_stops > 0, "RIGHT must exercise the last-episode edge for {row:?}");
-        let mut left_stops = 0;
-        for _ in 0..20 {
-            match move_dir(&mut engine, &screen, owner, Dir::Left, &context) {
-                Outcome::Moved { to, .. } => at = to,
-                Outcome::Edge(_) | Outcome::Nothing => {
-                    left_stops += 1;
-                    assert_eq!(engine.current(owner), Some(at), "LEFT edge must preserve focus");
-                }
-            }
+        assert_eq!(at, last, "DOWN must reach the last episode for {row:?}");
+        for _ in 0..11 {
+            at = expect_move(
+                move_dir(&mut engine, &screen, owner, Dir::Up, &context),
+                "UP must walk one episode",
+            );
         }
-        assert_eq!(at, first, "LEFT must clamp at the first episode for {row:?}");
-        assert!(left_stops > 0, "LEFT must exercise the first-episode edge for {row:?}");
+        assert_eq!(at, first, "UP must reach the first episode for {row:?}");
     }
     clear();
 }
@@ -420,25 +459,25 @@ fn detail_focus_places_and_hit_map_agree_for_all_three_scrolled_strips() {
     let related_elems: Vec<_> = (0..12).map(|i| related::elem(i).unwrap()).collect();
     let cast_elems: Vec<_> = (0..12).map(|i| cast::elem(i).unwrap()).collect();
 
-    for scroll in [0.0, 137.0, 1024.0] {
-        screen.episode_scroll.jump(scroll);
-        scroll_to(&mut screen, 2);
-        assert_strip_hit_geometry(&screen, &episode_elems, &measure);
-    }
+    // The episode list is VERTICAL now (issue #498): it rides the page scroll, so its hit geometry
+    // is checked at the list's own top with no per-strip scroll (rows are either visible or fully
+    // off-screen — no left/right clipping).
+    scroll_to(&mut screen, 2);
+    assert_strip_hit_geometry(&screen, &episode_elems, &measure, false);
 
     for focus in [0, 6, 11] {
         for _ in 0..180 {
-            screen.related.update(12, Some(focus), &crate::ui::card_row::RowStyle::HOME, 1.0 / 60.0);
+            screen.related.update(12, Some(focus), &related::STYLE, 1.0 / 60.0);
             screen.cast.update(12, Some(focus), &crate::ui::card_row::RowStyle::CAST, 1.0 / 60.0);
         }
         for _ in 0..180 {
-            screen.related.update(12, None, &crate::ui::card_row::RowStyle::HOME, 1.0 / 60.0);
+            screen.related.update(12, None, &related::STYLE, 1.0 / 60.0);
             screen.cast.update(12, None, &crate::ui::card_row::RowStyle::CAST, 1.0 / 60.0);
         }
         scroll_to(&mut screen, 3);
-        assert_strip_hit_geometry(&screen, &related_elems, &measure);
+        assert_strip_hit_geometry(&screen, &related_elems, &measure, true);
         scroll_to(&mut screen, 4);
-        assert_strip_hit_geometry(&screen, &cast_elems, &measure);
+        assert_strip_hit_geometry(&screen, &cast_elems, &measure, true);
     }
     clear();
 }
@@ -464,11 +503,11 @@ fn fixture_with_seasons(sid: ServerId, season_count: usize, cur_season: usize) -
 }
 
 #[test]
-fn detail_focus_up_from_filmstrip_lands_on_the_selected_season_not_the_nearest_tab() {
+fn detail_focus_left_from_the_list_lands_on_the_selected_season_not_the_nearest_card() {
     let sid = ServerId::UNSET;
 
-    // cur_season is the LEFTMOST tab; focus starts on an episode column far to the right, whose
-    // x position is nearest a later (unselected) tab.
+    // cur_season is the TOP card; focus starts on the first episode's still, whose y sits near the
+    // top card — the selected one here, so this arm only proves LEFT exits the list.
     {
         let _guard = install(fixture_with_seasons(sid, 5, 0));
         let mut screen = bare(sid, "show");
@@ -478,31 +517,32 @@ fn detail_focus_up_from_filmstrip_lands_on_the_selected_season_not_the_nearest_t
         let context = cx(&measure, None);
         let owner = InputOwner::Entry(EntryId(8));
         let mut engine = FocusEngine::new();
-        let selected_tab = FocusKey {
+        let selected_card = FocusKey {
             entry: EntryId(8),
             elem: screen.engine_key(season::elem(0).unwrap()).unwrap(),
         };
         let far_episode = FocusKey {
             entry: EntryId(8),
-            elem: screen.engine_key(episodes::elem(3, episodes::Row::Still).unwrap()).unwrap(),
+            elem: screen.engine_key(episodes::elem(0, episodes::Row::Still).unwrap()).unwrap(),
         };
         assert!(matches!(
             engine.set(owner, far_episode, Some(episodes::EPISODES_GROUP), By::Restore),
             Outcome::Moved { .. }
         ));
-        let up = expect_move(
-            move_dir(&mut engine, &screen, owner, Dir::Up, &context),
-            "UP from a far-right episode must reach the season strip",
+        let left = expect_move(
+            move_dir(&mut engine, &screen, owner, Dir::Left, &context),
+            "LEFT from the first episode must reach the season column",
         );
         assert_eq!(
-            up, selected_tab,
-            "UP must land on the SELECTED season (index 0), not whichever tab is nearest the episode's x"
+            left, selected_card,
+            "LEFT must land on the SELECTED season (index 0), not whichever card is nearest the episode's y"
         );
         clear();
     }
 
-    // cur_season is the RIGHTMOST tab; focus starts on the FIRST episode column, whose x
-    // position is nearest the leftmost (unselected) tab.
+    // cur_season is the BOTTOM card; focus starts on the FIRST episode, whose still's y position is
+    // nearest the top (unselected) card — the strong case: the seat must pick the selected card, not
+    // the geometric nearest.
     {
         let _guard = install(fixture_with_seasons(sid, 5, 4));
         let mut screen = bare(sid, "show");
@@ -512,7 +552,7 @@ fn detail_focus_up_from_filmstrip_lands_on_the_selected_season_not_the_nearest_t
         let context = cx(&measure, None);
         let owner = InputOwner::Entry(EntryId(8));
         let mut engine = FocusEngine::new();
-        let selected_tab = FocusKey {
+        let selected_card = FocusKey {
             entry: EntryId(8),
             elem: screen.engine_key(season::elem(4).unwrap()).unwrap(),
         };
@@ -524,14 +564,66 @@ fn detail_focus_up_from_filmstrip_lands_on_the_selected_season_not_the_nearest_t
             engine.set(owner, first_episode, Some(episodes::EPISODES_GROUP), By::Restore),
             Outcome::Moved { .. }
         ));
-        let up = expect_move(
-            move_dir(&mut engine, &screen, owner, Dir::Up, &context),
-            "UP from the first episode must reach the season strip",
+        let left = expect_move(
+            move_dir(&mut engine, &screen, owner, Dir::Left, &context),
+            "LEFT from the first episode must reach the season column",
         );
         assert_eq!(
-            up, selected_tab,
-            "UP must land on the SELECTED season (index 4), not the tab nearest the first episode's x"
+            left, selected_card,
+            "LEFT must land on the SELECTED season (index 4), not the card nearest the first episode's y"
         );
         clear();
+    }
+}
+
+/// **The linked facts never stand between the action row and the page below it** (#445, #620): DOWN
+/// from the buttons goes straight to the shelf, UP from any card of it lands on the line above, and
+/// the lines are walked from there, both ways. With no shelf to go to, DOWN does take the links.
+#[test]
+fn down_goes_past_the_linked_facts_and_up_walks_through_them() {
+    let sid = ServerId::UNSET;
+    let mut d = super::tests::linked_film(sid, "show");
+    d.cast = (0..5).map(|i| crate::metadata::Cast { tag: format!("A{i}"), tag_key: format!("a{i}"),
+        role: String::new(), id: 0, thumb: String::new() }).collect();
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let owner = InputOwner::Entry(EntryId(8));
+    let word = |screen: &DetailScreen, key: FocusKey<u32>| -> String {
+        let links = screen.links(test_store().view(), &measure);
+        links.chip(key.elem).map_or(String::new(), |c| c.label.to_str().unwrap().to_owned())
+    };
+    let _guard = install(d);
+    let screen = bare(sid, "show");
+    let mut engine = FocusEngine::new();
+    let play = FocusKey { entry: EntryId(8), elem: screen.engine_key(hero::ELEM_PLAY).unwrap() };
+    assert!(matches!(engine.set(owner, play, Some(hero::HERO_GROUP), By::Restore), Outcome::Moved { .. }));
+    let mut go = |dir| expect_move(move_dir(&mut engine, &screen, owner, dir, &context), "a step");
+    let group = |key: FocusKey<u32>| Focusable::<TestHost>::group_of(&screen, &key.elem, &context);
+    assert_eq!(group(go(Dir::Down)), Some(cast::CAST_GROUP), "one press, one shelf");
+    go(Dir::Right);
+    go(Dir::Right);
+    assert_eq!(word(&screen, go(Dir::Up)), "heist", "UP from ANY card lands on the line above");
+    assert_eq!(word(&screen, go(Dir::Up)), "Studio One", "the studios' row");
+    let genres = [go(Dir::Up), go(Dir::Right)].map(|key| word(&screen, key));
+    assert_eq!(genres, ["Animated", "Short"].map(crate::metadata::localized_genre), "along the genres");
+    go(Dir::Left);
+    assert_eq!(word(&screen, go(Dir::Up)), "Ana", "a row's head leads to the head of the next");
+    assert_eq!(word(&screen, go(Dir::Right)), "Luis", "along the writers");
+    assert_eq!(word(&screen, go(Dir::Up)), "Ana", "the director's row, on top");
+    assert_eq!(group(go(Dir::Up)), Some(hero::HERO_GROUP));
+}
+
+/// The studios are one line: a further one that does not fit is left out, linked or not, and a
+/// shorter one after it still takes its place.
+#[test]
+fn a_studio_that_does_not_fit_never_opens_a_second_line() {
+    let measure = crate::ui::fixture::FixtureMeasure;
+    let film = super::tests::linked_film(ServerId::UNSET, "film");
+    let one = Detail { studios: vec!["A24".into()], studio_ids: vec!["s0".into()], ..film.clone() };
+    let long = "Studio ".repeat(40);
+    for middle in ["s1", ""] {
+        let many = Detail { studios: vec!["A24".into(), long.clone(), "BBC".into()],
+            studio_ids: vec!["s0".into(), middle.into(), "s2".into()], ..film.clone() };
+        assert_eq!(table::facts_h(&many, &measure), table::facts_h(&one, &measure));
     }
 }

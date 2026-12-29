@@ -77,6 +77,8 @@ pub(crate) struct BrowseQuery<'a> {
     /// ALL are played), which makes this read as the old server's `unwatchedLeaves` ("has anything
     /// unwatched") rather than as "never started".
     pub(crate) unwatched: bool,
+    /// `Filters=IsFavorite`: lists only the viewer's hearted items, in place of the whole library.
+    pub(crate) favorites: bool,
     /// Genre GUIDs, comma-joined already; "" = unfiltered.
     pub(crate) genre_ids: &'a str,
 }
@@ -115,6 +117,54 @@ fn version_at_least(version: &str, major: u32, minor: u32) -> bool {
         (Some(m), _) if m > major => true,
         (Some(m), Some(n)) if m == major && n >= minor => true,
         _ => false,
+    }
+}
+
+/// Why [`JfClient::playback_info`] has nothing to answer with — the three ways the request can
+/// fall short once there were credentials to ask with, plus "there were none" for completeness.
+///
+/// The resolve path that builds the playable `route::Plan` carries this into the failure read-out
+/// as `FailureKind::PlaybackInfoFailed`, with [`Self::http_status`] as the detail: a reply the set
+/// never asked for is not the same report as one the server refused, which is not the same report
+/// as a reply that will not parse. The two mid-playback call sites (a seek's re-cut, a retranscode)
+/// only need to know it failed and keep their own prior handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaybackInfoFailure {
+    /// No session to ask with. Not expected mid-playback; kept for the type's own honesty rather
+    /// than unwrapping a credential lookup the caller already trusts.
+    NotSignedIn,
+    /// The request never got a response at all: DNS, connect, TLS, or the transfer dying before a
+    /// status line arrived.
+    NoResponse,
+    /// The server answered, and not with success.
+    Status(i32),
+    /// A success body that will not parse as a `PlaybackInfoResult`.
+    Unreadable,
+}
+
+impl PlaybackInfoFailure {
+    /// The HTTP status to show, when there is one to show. `None` for every variant that never
+    /// reached a status line, which the read-out spells out in words instead of as a number.
+    pub(crate) fn http_status(self) -> Option<i32> {
+        match self {
+            PlaybackInfoFailure::Status(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod playback_info_failure_tests {
+    use super::PlaybackInfoFailure;
+
+    /// #553: only `Status` has an HTTP status to show — the whole reason the type exists is to
+    /// tell "the server refused" from "there was no server to ask" apart in the read-out.
+    #[test]
+    fn only_a_status_reply_has_a_status_to_show() {
+        assert_eq!(PlaybackInfoFailure::Status(502).http_status(), Some(502));
+        assert_eq!(PlaybackInfoFailure::NoResponse.http_status(), None);
+        assert_eq!(PlaybackInfoFailure::Unreadable.http_status(), None);
+        assert_eq!(PlaybackInfoFailure::NotSignedIn.http_status(), None);
     }
 }
 
@@ -643,7 +693,9 @@ impl JfClient {
     }    /// The fields every LISTING asks for. MediaSources rides along because the direct-play gate
     /// and the codec badges both read it off the row; Overview feeds the hero's blurb. Kept as
     /// one constant so no two listing queries can drift into requesting different row shapes.
-    const LISTING_FIELDS: &'static str = "Overview,MediaSources,OfficialRating,CommunityRating";
+    /// `Genres` rides along since the Home hero states them as a chip beside the rating; the
+    /// row's own quality badge reads the first video stream's frame out of `MediaSources`.
+    const LISTING_FIELDS: &'static str = "Overview,MediaSources,OfficialRating,CommunityRating,Genres";
 
     /// Home's Continue Watching: `/Items/Resume` — in-progress movies and episodes, server-sorted
     /// by last-played, which is the deck's own order.
@@ -775,13 +827,12 @@ impl JfClient {
         // SortBy/SortOrder ALWAYS go out (unlike the retired wire's "empty until the menus land"):
         // Jellyfin's server default is an implementation detail, while the toolbar's first chip
         // says "Title", so the listing must already be what the chip claims.
-        path.push_str(&format!(
-            "&SortBy={}&SortOrder={}",
-            q.sort_by,
-            if q.sort_desc { "Descending" } else { "Ascending" }
-        ));
+        path.push_str(&sort_clause(q.sort_by, q.sort_desc));
         if q.unwatched {
             path.push_str("&IsPlayed=false");
+        }
+        if q.favorites {
+            path.push_str("&Filters=IsFavorite");
         }
         if !q.genre_ids.is_empty() {
             path.push_str(&format!("&GenreIds={}", q.genre_ids));
@@ -823,6 +874,92 @@ impl JfClient {
         ))
     }
 
+    /// The viewer's suggestions — `GET /Users/{id}/Suggestions`, a user-level list of recommended
+    /// items the client opens as a popover over the Library. Returns the same `Items` envelope a
+    /// listing does; the rows convert through [`super::convert::movie_from_dto`].
+    pub(crate) fn suggestions(&self, limit: i64) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Users/{user_id}/Suggestions?Limit={limit}&Fields={}&EnableImageTypes=Primary,Backdrop",
+            Self::LISTING_FIELDS
+        ))
+    }
+
+    /// **One page of a library VIEW** (2026-12-14, the Jellyfin-TV-style library tabs). `types`
+    /// is the kind's `IncludeItemTypes` (`Movie`, `Series`, `Video`). Every view is an `Items`
+    /// envelope, so the grid maps the rows the way it maps any listing; genres and studios come
+    /// back as their own `Genre`/`Studio` items, which the caller turns into tiles.
+    pub(crate) fn library_view_page(
+        &self,
+        view: crate::collection::LibView,
+        types: &str,
+        start: i64,
+        limit: i64,
+    ) -> Option<ItemsResult> {
+        use crate::collection::LibView;
+        let user_id = self.user_id()?;
+        let paging = format!("StartIndex={start}&Limit={limit}");
+        let fields = format!("Fields={}&EnableImageTypes=Primary,Backdrop", Self::LISTING_FIELDS);
+        let path = match view {
+            // `Main` is the Library page, never a listing; answering it like Favorites keeps a
+            // stray request harmless.
+            LibView::Main | LibView::Favorites => format!(
+                "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes={types}&Filters=IsFavorite\
+                 &SortBy=SortName&SortOrder=Ascending&{paging}&{fields}"),
+            LibView::Suggestions => format!(
+                "/Users/{user_id}/Suggestions?Type={types}&{paging}&{fields}"),
+            LibView::Collections => format!(
+                "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=BoxSet\
+                 &SortBy=SortName&SortOrder=Ascending&{paging}&{fields}"),
+            LibView::Genres => format!(
+                "/Genres?UserId={user_id}&IncludeItemTypes={types}&Recursive=true\
+                 &SortBy=SortName&SortOrder=Ascending&{paging}&EnableImageTypes=Primary"),
+            LibView::Studios => format!(
+                "/Studios?UserId={user_id}&IncludeItemTypes={types}&Recursive=true\
+                 &SortBy=SortName&SortOrder=Ascending&{paging}&EnableImageTypes=Primary"),
+            LibView::Upcoming => format!(
+                "/Shows/Upcoming?UserId={user_id}&{paging}&{fields}"),
+            LibView::Episodes => format!(
+                "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Episode\
+                 &SortBy=DatePremiered,SortName&SortOrder=Descending&{paging}&{fields}"),
+        };
+        self.get_json(&path)
+    }
+
+    /// One page of the items tagged with a genre — the grid a Géneros tile opens.
+    pub(crate) fn genre_items(&self, genre_id: &str, types: &str, start: i64, limit: i64) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes={types}&GenreIds={genre_id}\
+             &SortBy=SortName&SortOrder=Ascending&StartIndex={start}&Limit={limit}\
+             &Fields={}&EnableImageTypes=Primary,Backdrop",
+            Self::LISTING_FIELDS
+        ))
+    }
+
+    /// One page of the items from one studio or network — the grid a Redes tile opens.
+    pub(crate) fn studio_items(&self, studio_id: &str, types: &str, start: i64, limit: i64) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes={types}&StudioIds={studio_id}\
+             &SortBy=SortName&SortOrder=Ascending&StartIndex={start}&Limit={limit}\
+             &Fields={}&EnableImageTypes=Primary,Backdrop",
+            Self::LISTING_FIELDS
+        ))
+    }
+
+    /// One page of the items carrying a tag. `tag` is ALREADY percent-encoded: it is the listing
+    /// id's own spelling of the name (`CollectionRef::tagged`).
+    pub(crate) fn tag_items(&self, tag: &str, types: &str, start: i64, limit: i64) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes={types}&Tags={tag}\
+             &SortBy=SortName&SortOrder=Ascending&StartIndex={start}&Limit={limit}\
+             &Fields={}&EnableImageTypes=Primary,Backdrop",
+            Self::LISTING_FIELDS
+        ))
+    }
+
     pub(crate) fn collection_children(
         &self,
         boxset_id: &str,
@@ -837,13 +974,26 @@ impl JfClient {
         ))
     }
 
-    /// Per-letter item counts of one library for the A-Z rail — the Jellyfin counterpart of
-    /// the retired wire's `firstCharacter` directory. Jellyfin has no per-letter counts call, but
-    /// `NameStartsWith` (verified to filter on `SortName`, the field the listing's
-    /// `SortBy=SortName` order rides) with `Limit=0` yields `TotalRecordCount` without
-    /// transferring a single item, so 27 lightweight queries replace the one call. The
-    /// non-alphabetic bucket is the unfiltered total minus the A-Z sum: digits and punctuation
-    /// sort before letters, so it leads the rail, exactly like the retired wire's "#".
+    /// The A-Z rail's letter table of one library — the Jellyfin counterpart of the retired
+    /// wire's `firstCharacter` directory, as `(label, count)` runs in LISTING order.
+    ///
+    /// The table is read off the listing itself rather than counted letter by letter. Jellyfin
+    /// has no per-letter counts call, and the earlier lane asked `NameStartsWith=A` … `Z` at
+    /// `Limit=0` and put the remainder in a leading "#". That cost 27 round trips per filter
+    /// change, and it assumed every title outside A-Z sorts BEFORE "A". Jellyfin folds Latin
+    /// accents in `SortName` (`Adú` arrives as `adu`), so accents are not the case this guards.
+    /// A `SortName` outside A-Z — a title in Japanese, or punctuation — can still sort after "z"
+    /// under the server's collation, and the leading "#" then pushed every letter's start forward
+    /// by its count. Here the titles arrive in the very order the grid pages in
+    /// (`SortBy=SortName&SortOrder=Ascending`, the only ordering the rail exists for — see
+    /// `ListingView::rail_available`), so each label's start IS its first row, whatever the
+    /// server's collation. The listing is read in pages of [`LETTER_PAGE`] rows carrying only
+    /// `SortName` (no images, no user data) and folded as it arrives, so a library of a few
+    /// thousand titles is a few requests without holding the listing in memory.
+    ///
+    /// With a filter active (issue #37) every page carries it, so the rail stays honest under
+    /// unwatched-only or a genre. Any failed page fails the whole table (`None`): a partial
+    /// table would index the wrong rows.
     pub(crate) fn letter_counts(
         &self,
         view_id: &str,
@@ -851,48 +1001,36 @@ impl JfClient {
         filter: &crate::browse::LettersFilter,
     ) -> Option<Vec<(String, i64)>> {
         let user_id = self.user_id()?;
-        // The counts MUST describe exactly the listing the rail rides on — with a filter active
-        // (issue #37) the probe carries it, which is what makes the rail stay honest under one:
-        // `NameStartsWith` accepts `IsPlayed` and `GenreIds` alongside `ParentId`.
         let mut scope = String::new();
         if filter.unwatched {
             scope.push_str("&IsPlayed=false");
         }
-        if let Some(genre) = &filter.genre {
-            scope.push_str(&format!("&GenreIds={genre}"));
+        if !filter.genres.is_empty() {
+            // The reference's Géneros panel is combinable: Jellyfin takes a comma-separated list.
+            scope.push_str(&format!("&GenreIds={}", filter.genres.join(",")));
         }
-        let total = self.count_query(&user_id, view_id, include_types, &scope)?;
-        let mut counts = Vec::new();
-        for b in b'A'..=b'Z' {
-            let letter = (b as char).to_string();
-            let n = self
-                .count_query(
-                    &user_id,
-                    view_id,
-                    include_types,
-                    &format!("{scope}&NameStartsWith={letter}"),
-                )
-                .unwrap_or(0);
-            if n > 0 {
-                counts.push((letter, n));
+        let mut runs = LetterRuns::default();
+        let mut start = 0i64;
+        loop {
+            let page: SortNamePage = self.get_json(&format!(
+                "/Users/{user_id}/Items?ParentId={view_id}&Recursive=true\
+                 &IncludeItemTypes={include_types}&SortBy=SortName&SortOrder=Ascending\
+                 &Fields=SortName&EnableImages=false&EnableUserData=false\
+                 &StartIndex={start}&Limit={LETTER_PAGE}{scope}"
+            ))?;
+            let landed = page.items.len() as i64;
+            for row in page.items {
+                let key = row.sort_name.unwrap_or(row.name);
+                runs.push(&key);
+            }
+            start += landed;
+            // An empty page ends the read even short of the total: the listing shrank under it,
+            // and asking the same offset again would never finish.
+            if landed == 0 || start >= page.total {
+                break;
             }
         }
-        Some(build_letters(total, counts))
-    }
-
-    /// One `Limit=0` count query: `TotalRecordCount` rides the envelope, no items transfer.
-    fn count_query(
-        &self,
-        user_id: &str,
-        view_id: &str,
-        include_types: &str,
-        extra: &str,
-    ) -> Option<i64> {
-        let res: ItemsResult = self.get_json(&format!(
-            "/Users/{user_id}/Items?ParentId={view_id}&Recursive=true\
-             &IncludeItemTypes={include_types}&Limit=0{extra}"
-        ))?;
-        Some(res.total)
+        Some(runs.finish())
     }
 
     /// The genre value list of one library (`GET /Genres?ParentId=…`) — the filter menu's rows.
@@ -910,11 +1048,12 @@ impl JfClient {
     /// the shelfing — `jellyfin::search` — projects it to a tag hit). The terms are
     /// percent-encoded HERE, at the wire boundary: they are user-typed text, and the one encoder
     /// the crate has (`catalog::urlenc_str`, `QueryBuilder`'s choke point) is what encodes them.
-    pub(crate) fn search_media(&self, terms: &str, limit: i64) -> Option<ItemsResult> {
+    pub(crate) fn search_media(&self, terms: &str, limit: i64, include_types: Option<&str>) -> Option<ItemsResult> {
         let user_id = self.user_id()?;
+        let types = include_types.unwrap_or("Movie,Series,Episode,BoxSet");
         self.get_json(&format!(
             "/Users/{user_id}/Items?searchTerm={}&Recursive=true\
-             &IncludeItemTypes=Movie,Series,Episode,BoxSet\
+             &IncludeItemTypes={types}\
              &Fields={}&Limit={limit}&EnableImageTypes=Primary,Backdrop",
             crate::catalog::urlenc_str(terms),
             Self::LISTING_FIELDS
@@ -949,9 +1088,11 @@ impl JfClient {
     /// or whatever host the provider named. Sending this client's credentials there would leak the
     /// household's token to a third party, so the absolute arm sends no headers at all — it is a
     /// plain public GET, which is exactly what the provider's own client does.
-    pub(crate) fn get_bytes(&self, built_path: &str) -> Option<Vec<u8>> {
+    ///
+    /// The error is the status the server refused with, `None` when nothing answered.
+    pub(crate) fn get_bytes(&self, built_path: &str) -> Result<Vec<u8>, Option<i32>> {
         if let Some((origin, path)) = absolute_http_url(built_path) {
-            let reply = http::request(&origin, path, http::Method::Get, &[], None)?;
+            let reply = http::request(&origin, path, http::Method::Get, &[], None).ok_or(None)?;
             let ok = reply.ok();
             // **One line per provider fetch, and it is the only evidence there is.** The tiles of
             // *Edit images* have no other read-out: a failed fetch reaches the log as `net: curl
@@ -964,10 +1105,28 @@ impl JfClient {
                 reply.status,
                 reply.body.len()
             ));
-            return ok.then_some(reply.body);
+            return if ok { Ok(reply.body) } else { Err(Some(reply.status)) };
         }
-        let reply = http::request(&self.origin, built_path, http::Method::Get, &[], None)?;
-        reply.ok().then_some(reply.body)
+        let reply = http::request(&self.origin, built_path, http::Method::Get, &[], None).ok_or(None)?;
+        if reply.ok() { Ok(reply.body) } else { Err(Some(reply.status)) }
+    }
+
+    /// One authed GET whose body is bytes, not JSON: a trickplay sprite sheet, a
+    /// subtitle file. [`get_bytes`] is
+    /// the UNauthed twin (a metadata provider's picture); a Jellyfin media path needs the token in
+    /// the `Authorization` header, and it carries the item and sheet in the path, so the log line
+    /// names neither.
+    ///
+    /// [`get_bytes`]: Self::get_bytes
+    pub(crate) fn get_media_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let headers = self.authed_headers()?;
+        let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let reply = http::request(&self.origin, path, http::Method::Get, &refs, None)?;
+        if !reply.ok() {
+            crate::log(&format!("jellyfin: a media file answered {}", reply.status));
+            return None;
+        }
+        Some(reply.body)
     }
 
     /// A person's filmography: `/Users/{uid}/Items` scoped by `PersonIds`, one page of one kind.
@@ -995,7 +1154,7 @@ impl JfClient {
     /// [`Self::LISTING_FIELDS`]. Jellyfin answers a single-item GET as the bare `BaseItemDto`
     /// (no envelope), which is why this has its own method rather than sharing `items_page`'s.
     const DETAIL_FIELDS: &'static str =
-        "MediaSources,Overview,Genres,People,Chapters,Taglines,ProductionLocations,OfficialRating,CommunityRating";
+        "MediaSources,Overview,Genres,Studios,Tags,People,Chapters,Taglines,ProductionLocations,OfficialRating,CommunityRating";
 
     /// One item's full record (`GET /Users/{uid}/Items/{id}`) — the detail page's main fetch,
     /// and also how a show borrows its hero episode's streams.
@@ -1008,8 +1167,8 @@ impl JfClient {
     }
 
     /// The item's trickplay manifest (`GET /Users/{uid}/Items/{id}?Fields=Trickplay`), or `None`
-    /// when the server has generated none. The outer key is the tile width as a string ("320");
-    /// the seek-bar reader picks a width and fetches the sheet at
+    /// when the server has generated none. The outer key is the media source id and
+    /// the inner one the thumbnail width ("320"); the seek-bar reader picks a width and fetches the sheet at
     /// `/Videos/{id}/Trickplay/{width}/{index}.jpg`. Data layer only: fetching and decoding the
     /// sheets is deliberately NOT here.
     pub(crate) fn trickplay_info(
@@ -1024,6 +1183,118 @@ impl JfClient {
         } else {
             Some(dto.trickplay)
         }
+    }
+
+    /// A provider search for subtitles of ONE item in ONE language
+    /// (`GET /Items/{id}/RemoteSearch/Subtitles/{language}`). The language is whatever the caller
+    /// picked from `/Localization/Cultures` (Jellyfin's three-letter form); an item id is enough,
+    /// because the subtitle API takes the item and has no mediaSourceId parameter.
+    ///
+    /// Candidates without an `Id` are dropped here: the download POST takes that id, and a row
+    /// that cannot be downloaded is not a result.
+    #[allow(dead_code)] // consumed by the subtitle picker screen, which lands next
+    pub(crate) fn remote_subtitles(
+        &self,
+        item_id: &str,
+        language: &str,
+    ) -> Option<Vec<super::dto::RemoteSubtitleDto>> {
+        let path = format!("/Items/{item_id}/RemoteSearch/Subtitles/{language}");
+        let list: Vec<super::dto::RemoteSubtitleDto> = self.get_json(&path)?;
+        Some(list.into_iter().filter(|c| !c.id.is_empty()).collect())
+    }
+
+    /// Queue the download of one provider result (`POST` on the same route with the subtitle id).
+    /// Jellyfin queues a library scan and answers 204 even when the provider itself failed, so a
+    /// `true` here means "accepted", not "the track exists": the caller re-reads the item's
+    /// streams to see what actually arrived.
+    #[allow(dead_code)] // consumed by the subtitle picker screen, which lands next
+    pub(crate) fn download_subtitle(&self, item_id: &str, subtitle_id: &str) -> bool {
+        let path = format!("/Items/{item_id}/RemoteSearch/Subtitles/{subtitle_id}");
+        self.post_status(&path, &serde_json::json!({}))
+    }
+
+    /// The subtitle stream indices of one item's playback source. This is the AFTER side of a
+    /// download: the POST only means "accepted", and the scan that adds the track is asynchronous,
+    /// so the caller reads this before the POST and again after, and the new index is the
+    /// difference. `source` pins the version (Jellyfin's `MediaSourceId`); empty takes the first.
+    #[allow(dead_code)] // consumed by the subtitle picker screen, which lands next
+    pub(crate) fn subtitle_stream_indices(&self, item_id: &str, source: &str) -> Option<Vec<i32>> {
+        let detail = self.item_detail(item_id)?;
+        Some(subtitle_indices_in(&detail, source))
+    }
+
+    /// The subtitle search's language list (`GET /Localization/Cultures`), as
+    /// (three-letter code, display name), supported entries only and deduplicated by code. The
+    /// three-letter form is what `remote_subtitles` takes.
+    #[allow(dead_code)] // consumed by the subtitle picker screen, which lands next
+    pub(crate) fn subtitle_languages(&self) -> Option<Vec<(String, String)>> {
+        let list: Vec<super::dto::CultureDto> = self.get_json("/Localization/Cultures")?;
+        let mut out: Vec<(String, String)> = Vec::new();
+        for c in list {
+            let code = c.three_letter.to_ascii_lowercase();
+            if !c.is_supported || code.is_empty() || out.iter().any(|(c, _)| *c == code) {
+                continue;
+            }
+            let label = if c.display_name.is_empty() { c.name } else { c.display_name };
+            out.push((code, label));
+        }
+        Some(out)
+    }
+
+    /// Every VIDEO playlist this account can see (`GET /Items?IncludeItemTypes=Playlist`), sorted
+    /// by name, carrying the count and the overview the picker draws. Audio playlists are filtered
+    /// out by the caller: this client plays video, and a music playlist opened here would be a
+    /// list of rows that cannot be played.
+    pub(crate) fn playlists(&self) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Items?userId={user_id}&Recursive=true&IncludeItemTypes=Playlist&SortBy=SortName\
+             &SortOrder=Ascending&Fields=ChildCount,Overview&EnableImages=true\
+             &EnableImageTypes=Primary&ImageTypeLimit=1&EnableUserData=false&Limit=200"
+        ))
+    }
+
+    /// One playlist's rows (`GET /Playlists/{id}/Items`), in the server's own order. Each row
+    /// carries its `PlaylistItemId` — the OCCURRENCE — which is what tells two copies of one film
+    /// apart and what a later editor would move or remove by.
+    pub(crate) fn playlist_items(&self, playlist: &str) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Playlists/{playlist}/Items?userId={user_id}\
+             &Fields=Overview,MediaSources,MediaStreams&EnableImages=true"
+        ))
+    }
+
+    /// **The playlists write transport seam** — one authed request whose whole answer is the
+    /// status: `Some(body)` on a 2xx (the body is empty for a DELETE and for the Move POST),
+    /// `None` on transport failure or a refusal. The method, path and body are composed by
+    /// `jellyfin::playlists` (remove / move / re-order-replace); this method is the shipping
+    /// transport behind that module's `edit_with` seam, so the write logic stays testable without
+    /// a live client.
+    pub(crate) fn playlist_send(
+        &self,
+        method: http::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Option<Vec<u8>> {
+        let headers = self.authed_headers()?;
+        let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let reply = match body {
+            Some(body) => {
+                http::request_post_json(&self.origin, path, &refs, body.to_string().as_bytes())?
+            }
+            None => http::request(&self.origin, path, method, &refs, None)?,
+        };
+        if !reply.ok() {
+            crate::log(&format!(
+                "jellyfin: {} {} answered {}",
+                method_name(method),
+                path.split('?').next().unwrap_or(path),
+                reply.status
+            ));
+            return None;
+        }
+        Some(reply.body)
     }
 
     /// A show's seasons (`GET /Shows/{id}/Seasons`).
@@ -1068,6 +1339,19 @@ impl JfClient {
         ))
     }
 
+    /// The show's own episode list starting AT `start_item_id`, two rows wide (`GET
+    /// /Shows/{id}/Episodes` with `startItemId`). Up Next cannot be read from [`next_up`] while
+    /// the episode is unwatched: the server treats the in-progress episode as that show's "next
+    /// up" and answers with the episode that is already playing (#490). The show's ordering is
+    /// what actually has a successor in it, and it crosses a season boundary on its own.
+    pub(crate) fn episodes_from(&self, series_id: &str, start_item_id: &str) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&startItemId={start_item_id}&Limit=2\
+             &Fields=Overview,MediaSources,OfficialRating&EnableImageTypes=Primary"
+        ))
+    }
+
     /// The Related shelf (`GET /Items/{id}/Similar`).
     pub(crate) fn similar(&self, item_id: &str, limit: i64) -> Option<ItemsResult> {
         let user_id = self.user_id()?;
@@ -1076,6 +1360,13 @@ impl JfClient {
              &Fields={}&EnableImageTypes=Primary,Backdrop",
             Self::LISTING_FIELDS
         ))
+    }
+
+    /// The collections a title belongs to (`GET /Items/{id}/Collections`, Jellyfin 12+). An older
+    /// server answers 404, which is `None` here like any other refusal.
+    pub(crate) fn item_collections(&self, item_id: &str) -> Option<ItemsResult> {
+        let user_id = self.user_id()?;
+        self.get_json(&format!("/Items/{item_id}/Collections?UserId={user_id}&EnableImages=false"))
     }
 
     /// Intro/credits ranges (`GET /MediaSegments/{id}`, 10.9+). A 404 — older server, or no
@@ -1209,9 +1500,9 @@ impl JfClient {
         item_id: &str,
         media_source_id: &str,
         body: &serde_json::Value,
-    ) -> Option<super::dto::PlaybackInfoResult> {
-        let user_id = self.user_id()?;
-        let headers = self.authed_headers()?;
+    ) -> Result<super::dto::PlaybackInfoResult, PlaybackInfoFailure> {
+        let user_id = self.user_id().ok_or(PlaybackInfoFailure::NotSignedIn)?;
+        let headers = self.authed_headers().ok_or(PlaybackInfoFailure::NotSignedIn)?;
         let refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let mut path = format!("/Items/{item_id}/PlaybackInfo?UserId={user_id}");
         if !media_source_id.is_empty() {
@@ -1222,27 +1513,47 @@ impl JfClient {
         // ever assembles credential-adjacent state — fill it here, at the last moment.
         let mut body = body.clone();
         body["UserId"] = serde_json::Value::String(user_id);
-        let reply = http::request_post_json(
+        // Timed as an INSTRUMENT for the failure log line only (issue #553: these requests go out
+        // under the bulk policy, with no whole-request deadline, so a dead connection can take 30 s
+        // or more to surface — worth saying, never worth branching logic on). Not read by anything
+        // that decides what to play.
+        let started = std::time::Instant::now();
+        let reply = match http::request_post_json(
             &self.origin,
             &path,
             &refs,
             body.to_string().as_bytes(),
-        )?;
+        ) {
+            Some(r) => r,
+            None => {
+                crate::log(&format!(
+                    "player: playback failed kind=playback_info http=none after={}ms",
+                    started.elapsed().as_millis()
+                ));
+                return Err(PlaybackInfoFailure::NoResponse);
+            }
+        };
         if !reply.ok() {
             crate::log(&format!(
-                "jellyfin: POST PlaybackInfo answered {}",
-                reply.status
+                "player: playback failed kind=playback_info http={} after={}ms",
+                reply.status,
+                started.elapsed().as_millis()
             ));
-            return None;
+            return Err(PlaybackInfoFailure::Status(reply.status));
         }
         match serde_json::from_slice::<super::dto::PlaybackInfoResult>(&reply.body) {
-            Ok(v) => Some(v),
+            Ok(v) => Ok(v),
             Err(e) => {
                 crate::log(&format!(
                     "jellyfin: PlaybackInfo answered {} bytes that will not parse — {e}",
                     reply.body.len()
                 ));
-                None
+                crate::log(&format!(
+                    "player: playback failed kind=playback_info http={} after={}ms",
+                    reply.status,
+                    started.elapsed().as_millis()
+                ));
+                Err(PlaybackInfoFailure::Unreadable)
             }
         }
     }
@@ -1492,23 +1803,129 @@ impl JfClient {
         }
     }
 
-    fn user_id(&self) -> Option<String> {
+    /// The signed-in user's id — what every user-scoped write addresses by. `None` before login.
+    pub(crate) fn user_id(&self) -> Option<String> {
         Some(self.token.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.user_id.clone())
     }
 }
 
-/// The rail's letter table from an unfiltered total and the per-letter A-Z counts (letters
-/// absent from `counts` have zero items): "#" first when the non-alphabetic remainder is
-/// non-empty (digits sort before letters in `SortName` ascending), then the letters in order.
-/// Pure so both the wire path and the tests share ONE derivation.
-pub(crate) fn build_letters(total: i64, counts: Vec<(String, i64)>) -> Vec<(String, i64)> {
-    let mut out = Vec::with_capacity(counts.len() + 1);
-    let sum: i64 = counts.iter().map(|(_, n)| *n).sum();
-    if total - sum > 0 {
-        out.push(("#".into(), total - sum));
+/// The `&SortBy=…&SortOrder=…` tail of a paged listing.
+///
+/// A listing is fetched page by page (`StartIndex`/`Limit`), so its order must be TOTAL: when the
+/// chosen key ties (two films with the same `CommunityRating`, the same `DateCreated`, or no
+/// `PremiereDate` at all) the server is free to order the tied rows differently on each request,
+/// and a row can then appear on two pages or on none. `SortName` breaks the tie, always ascending
+/// so ties read A to Z whichever way the chosen key runs. Jellyfin pairs `SortOrder` with `SortBy`
+/// position by position and gives an unpaired key the FIRST order, so the second order is spelled
+/// out rather than left to that default.
+fn sort_clause(sort_by: &str, desc: bool) -> String {
+    let order = if desc { "Descending" } else { "Ascending" };
+    if sort_by == "SortName" {
+        format!("&SortBy=SortName&SortOrder={order}")
+    } else {
+        format!("&SortBy={sort_by},SortName&SortOrder={order},Ascending")
     }
-    out.extend(counts);
-    out
+}
+
+/// Rows per page of the A-Z rail's title read ([`JfClient::letter_counts`]). Each row is a few
+/// hundred bytes with images and user data off, so a page is about half a megabyte.
+const LETTER_PAGE: usize = 2000;
+
+/// One page of the A-Z rail's title read: just the names, in listing order.
+#[derive(serde::Deserialize)]
+struct SortNamePage {
+    #[serde(rename = "Items", default)]
+    items: Vec<SortNameRow>,
+    #[serde(rename = "TotalRecordCount", default)]
+    total: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct SortNameRow {
+    #[serde(rename = "Name", default)]
+    name: String,
+    /// Present because the read asks `Fields=SortName`; `Name` stands in when a server omits it.
+    #[serde(rename = "SortName", default)]
+    sort_name: Option<String>,
+}
+
+/// The rail label of one sort key: its first letter folded to A-Z, anything else "#". Jellyfin
+/// already folds Latin accents in `SortName` (`Adú` arrives as `adu`), so the accent table covers
+/// a server that leaves them in place rather than this one.
+fn rail_label(key: &str) -> char {
+    let Some(c) = key.trim_start().chars().next() else {
+        return '#';
+    };
+    match c {
+        'a'..='z' | 'A'..='Z' => c.to_ascii_uppercase(),
+        'à'..='æ' | 'À'..='Æ' | 'ā' | 'Ā' | 'ă' | 'Ă' | 'ą' | 'Ą' => 'A',
+        'ç' | 'Ç' | 'ć' | 'Ć' | 'č' | 'Č' => 'C',
+        'ď' | 'Ď' | 'đ' | 'Đ' => 'D',
+        'è'..='ë' | 'È'..='Ë' | 'ē' | 'Ē' | 'ę' | 'Ę' | 'ě' | 'Ě' => 'E',
+        'ğ' | 'Ğ' => 'G',
+        'ì'..='ï' | 'Ì'..='Ï' | 'ī' | 'Ī' | 'ı' | 'İ' => 'I',
+        'ł' | 'Ł' | 'ľ' | 'Ľ' => 'L',
+        'ñ' | 'Ñ' | 'ń' | 'Ń' | 'ň' | 'Ň' => 'N',
+        'ò'..='ö' | 'Ò'..='Ö' | 'ø' | 'Ø' | 'ō' | 'Ō' | 'ő' | 'Ő' | 'œ' | 'Œ' => 'O',
+        'ř' | 'Ř' => 'R',
+        'ś' | 'Ś' | 'š' | 'Š' | 'ş' | 'Ş' => 'S',
+        'ť' | 'Ť' | 'ţ' | 'Ţ' => 'T',
+        'ù'..='ü' | 'Ù'..='Ü' | 'ū' | 'Ū' | 'ů' | 'Ů' | 'ű' | 'Ű' => 'U',
+        'ý' | 'ÿ' | 'Ý' | 'Ÿ' => 'Y',
+        'ź' | 'Ź' | 'ż' | 'Ż' | 'ž' | 'Ž' => 'Z',
+        _ => '#',
+    }
+}
+
+/// The rail table of a listing's sort keys, IN LISTING ORDER: `(label, count)` runs whose prefix
+/// sums (`ListingView::letter_start`) land on each label's first row.
+///
+/// The rail only moves forward ("#" < "A" < … < "Z"). A row whose label is not past the last one
+/// — a `SortName` outside A-Z that the server collates after "z" — joins the run in front of it
+/// instead of opening an entry out of order or a second one. Every label's start stays exact
+/// under any server collation, the rail reads in order with no label twice, and the stragglers
+/// sit at the end of the range they physically follow.
+///
+/// Folded page by page: [`Self::push`] takes one key at a time, so the read never holds the whole
+/// listing in memory. An identical consecutive key is counted once: a page whose first row repeats
+/// the previous page's last row is an unstable boundary, and Jellyfin disambiguates two real items
+/// with the same title through their `SortName` suffix.
+#[derive(Default)]
+struct LetterRuns {
+    runs: Vec<(String, i64)>,
+    last_label: Option<char>,
+    last_key: Option<String>,
+}
+
+impl LetterRuns {
+    fn push(&mut self, key: &str) {
+        if self.last_key.as_deref() == Some(key) {
+            return;
+        }
+        self.last_key = Some(key.to_string());
+        let label = rail_label(key);
+        if matches!(self.last_label, Some(last) if label <= last) {
+            if let Some(run) = self.runs.last_mut() {
+                run.1 += 1;
+            }
+        } else {
+            self.last_label = Some(label);
+            self.runs.push((label.to_string(), 1));
+        }
+    }
+
+    fn finish(self) -> Vec<(String, i64)> {
+        self.runs
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn letter_runs<'a>(keys: impl IntoIterator<Item = &'a str>) -> Vec<(String, i64)> {
+    let mut runs = LetterRuns::default();
+    for key in keys {
+        runs.push(key);
+    }
+    runs.finish()
 }
 
 /// `http::Method`'s token is private to the transport; the log line wants the same spelling.
@@ -1537,6 +1954,26 @@ pub(crate) fn absolute_http_url(url: &str) -> Option<(crate::origin::Origin, &st
     // (443/80), never this client's legacy 32400 for a Jellyfin server. See `origin::split_external`.
     let (origin, path) = crate::origin::split_external(url);
     (!path.is_empty()).then_some((origin, path))
+}
+
+/// The subtitle indices of `source` in a parsed item: the pure half of
+/// [`JfClient::subtitle_stream_indices`], split out so the version-pinning rule can be graded
+/// without a server. An empty or unknown source falls back to the first source, never to "none".
+fn subtitle_indices_in(detail: &super::dto::BaseItemDto, source: &str) -> Vec<i32> {
+    let Some(sources) = detail.media_sources.as_ref() else { return Vec::new() };
+    let picked = sources
+        .iter()
+        .find(|s| !source.is_empty() && s.id == source)
+        .or_else(|| sources.first());
+    picked
+        .map(|s| {
+            s.streams
+                .iter()
+                .filter(|st| st.kind == "Subtitle")
+                .filter_map(|st| st.index)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1988,7 +2425,7 @@ mod tests {
         client.authenticate_by_name("demo", "").unwrap();
 
         let url = format!("http://127.0.0.1:{}/t/p/w300/a.jpg", target.port);
-        assert_eq!(client.get_bytes(&url).as_deref(), Some(b"JPEGBYTES".as_slice()));
+        assert_eq!(client.get_bytes(&url).as_deref(), Ok(b"JPEGBYTES".as_slice()));
 
         let reqs = target.finish();
         assert_eq!(reqs.len(), 1);
@@ -2039,6 +2476,7 @@ mod tests {
                 sort_by: "PremiereDate",
                 sort_desc: true,
                 unwatched: true,
+                favorites: false,
                 genre_ids: "g-1,g-2",
             })
             .expect("page parses");
@@ -2053,14 +2491,31 @@ mod tests {
             "IncludeItemTypes=Series",
             "StartIndex=60",
             "Limit=60",
-            "SortBy=PremiereDate",
-            "SortOrder=Descending",
+            "SortBy=PremiereDate,SortName&",
+            "SortOrder=Descending,Ascending&",
             "IsPlayed=false",
             "GenreIds=g-1,g-2",
         ] {
             assert!(head.contains(want), "missing {want} in {head}");
         }
         assert!(reqs[1].contains("Authorization: MediaBrowser Token=\"tok-1\", "));
+    }
+
+    /// A paged listing's order must be total, or rows that tie on the chosen key can land on two
+    /// pages or on none: every key but `SortName` itself carries `SortName` as an ascending
+    /// tie-break, and the Title sort is not doubled.
+    #[test]
+    fn sort_clause_breaks_ties_by_name() {
+        assert_eq!(sort_clause("SortName", false), "&SortBy=SortName&SortOrder=Ascending");
+        assert_eq!(sort_clause("SortName", true), "&SortBy=SortName&SortOrder=Descending");
+        assert_eq!(
+            sort_clause("CommunityRating", true),
+            "&SortBy=CommunityRating,SortName&SortOrder=Descending,Ascending"
+        );
+        assert_eq!(
+            sort_clause("DateCreated", false),
+            "&SortBy=DateCreated,SortName&SortOrder=Ascending,Ascending"
+        );
     }
 
     /// The Collections type's page query: BoxSets scoped to the view, no filter, fixed name order.
@@ -2154,7 +2609,7 @@ mod tests {
         let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
         client.authenticate_by_name("demo", "").unwrap();
 
-        client.search_media("Amélie & Co", 12).expect("media parses");
+        client.search_media("Amélie & Co", 12, None).expect("media parses");
         client.search_people("Amélie & Co", 12).expect("people parse");
 
         let reqs = server.finish();
@@ -2168,6 +2623,33 @@ mod tests {
         assert!(people.contains("searchTerm=Am%C3%A9lie%20%26%20Co"));
         assert!(people.contains("UserId=u-1"));
         assert!(reqs[1].contains("Authorization: MediaBrowser Token=\"tok-1\", "));
+    }
+
+    /// A scoped search (from a Library page) narrows `IncludeItemTypes` to that section's kind,
+    /// so search from Movies returns movies only.
+    #[test]
+    fn a_scoped_search_narrows_include_item_types() {
+        let server = MockServer::start(vec![(200, AUTH_OK), (200, r#"{"Items":[],"TotalRecordCount":0}"#)]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+        client.search_media("dune", 12, Some("Movie")).expect("media parses");
+        let reqs = server.finish();
+        let media = reqs[1].lines().next().unwrap();
+        assert!(media.contains("IncludeItemTypes=Movie"), "scoped to movies: {media}");
+        assert!(!media.contains("Series"), "no shows in a movies-scoped search: {media}");
+    }
+
+    /// The suggestions endpoint is a plain authed GET over `/Users/{id}/Suggestions`.
+    #[test]
+    fn suggestions_is_a_plain_authed_get() {
+        let server = MockServer::start(vec![(200, AUTH_OK), (200, r#"{"Items":[],"TotalRecordCount":0}"#)]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+        client.suggestions(24).expect("suggestions parse");
+        let reqs = server.finish();
+        let head = reqs[1].lines().next().unwrap();
+        assert!(head.starts_with("GET /Users/u-1/Suggestions?"), "{head}");
+        assert!(head.contains("Limit=24"));
     }
 
     /// The transcode kill is a DELETE naming the PlaySessionId, and every write here fails
@@ -2187,40 +2669,97 @@ mod tests {
             .starts_with("DELETE /Videos/ActiveEncodings?playSessionId=ps-9&deviceId=dev-1 HTTP/1.1"));
     }
 
-    /// The rail's letter table: "#" leads when the non-alphabetic remainder is non-zero, zero
-    /// letters are absent, and the input order (A-Z) is preserved.
+    /// The rail's letter table follows LISTING order: "#" leads when non-letters sort first,
+    /// each label is entered at its first row, and the counts are contiguous runs.
     #[test]
-    fn build_letters_derives_the_hash_bucket_and_keeps_alphabetical_order() {
-        let none = build_letters(10, vec![("A".into(), 10)]);
-        assert_eq!(none, vec![("A".into(), 10)]); // exact sum: no "#"
-        let with_hash = build_letters(12, vec![("A".into(), 10), ("Z".into(), 1)]);
+    fn letter_runs_follow_listing_order() {
+        let runs = letter_runs(["12 monkeys", "2001", "alien", "amelie", "zodiac"]);
         assert_eq!(
-            with_hash,
-            vec!["#".to_string(), "A".to_string(), "Z".to_string()]
-                .into_iter()
-                .zip([1i64, 10, 1])
-                .collect::<Vec<_>>()
+            runs,
+            vec![("#".to_string(), 2), ("A".to_string(), 2), ("Z".to_string(), 1)]
         );
-        let empty = build_letters(0, vec![]);
-        assert!(empty.is_empty());
+        assert!(letter_runs(std::iter::empty()).is_empty());
     }
 
-    /// The Jellyfin letter fetch: one unfiltered count plus one `NameStartsWith` count per
-    /// letter, every query at `Limit=0` (counts only, no items transferred), and the counts
-    /// wired into the rail table.
-    /// Issue #37: with a filter active, every probe (the total and each letter) carries it —
-    /// `NameStartsWith` accepts `IsPlayed` and `GenreIds` alongside `ParentId`, which is what
-    /// makes the A-Z rail able to stay honest under unwatched-only or a genre.
+    /// A page whose first row repeats the previous page's last row contributes that row once: the
+    /// fold is stateful across pages and a repeated boundary key is not a second item.
     #[test]
-    fn letter_counts_carry_the_active_filter_on_every_probe() {
-        let total = r#"{"Items":[],"TotalRecordCount":3}"#;
-        let a = r#"{"Items":[],"TotalRecordCount":3}"#;
-        let zero = r#"{"Items":[],"TotalRecordCount":0}"#;
-        let mut responses = vec![(200, AUTH_OK), (200, total)];
-        for l in 'A'..='Z' {
-            responses.push((200, if l == 'A' { a } else { zero }));
+    fn a_repeated_boundary_row_is_counted_once() {
+        let mut runs = LetterRuns::default();
+        for key in ["alien", "bravo", "bravo", "charlie"] {
+            runs.push(key);
         }
-        let server = MockServer::start(responses);
+        assert_eq!(
+            runs.finish(),
+            vec![
+                ("A".to_string(), 1),
+                ("B".to_string(), 1),
+                ("C".to_string(), 1),
+            ]
+        );
+    }
+
+    /// A `SortName` outside A-Z can sort after "z" under the server's collation. The old table
+    /// counted it into a LEADING "#", which pushed every letter's start forward by that count.
+    /// Each label must start at its own first row, the rail must stay in order, and the straggler
+    /// joins the run in front of it. (Jellyfin folds Latin accents itself; these inputs stand for
+    /// a server that leaves them in `SortName`.)
+    #[test]
+    fn letter_runs_keep_starts_exact_when_a_title_sorts_after_z() {
+        let listing = ["2001", "alien", "brazil", "zodiac", "érase una vez", "ñu", "東京物語"];
+        let runs = letter_runs(listing);
+        assert_eq!(
+            runs,
+            vec![
+                ("#".to_string(), 1),
+                ("A".to_string(), 1),
+                ("B".to_string(), 1),
+                ("Z".to_string(), 4),
+            ]
+        );
+        // `ListingView::letter_start` is the prefix sum; B must open row 1, where "brazil" is.
+        let start_of = |label: &str| -> i64 {
+            runs.iter().take_while(|(l, _)| l != label).map(|(_, n)| n).sum()
+        };
+        assert_eq!(listing[start_of("B") as usize], "brazil");
+        assert_eq!(listing[start_of("Z") as usize], "zodiac");
+        assert_eq!(listing[start_of("A") as usize], "alien");
+        // A collation that files accents among their letter keeps them there.
+        assert_eq!(
+            letter_runs(["ágora", "alien", "érase", "eva"]),
+            vec![("A".to_string(), 2), ("E".to_string(), 2)]
+        );
+    }
+
+    /// Accents and case fold to the letter a Spanish (or French, Polish, …) title is filed under.
+    #[test]
+    fn rail_label_folds_case_and_latin_accents() {
+        for (key, want) in [
+            ("alien", 'A'),
+            ("Ágora", 'A'),
+            ("érase", 'E'),
+            ("Ñu", 'N'),
+            ("ölüm", 'O'),
+            ("Łódź", 'L'),
+            ("  zodiac", 'Z'),
+            ("2001", '#'),
+            ("東京", '#'),
+            ("", '#'),
+        ] {
+            assert_eq!(rail_label(key), want, "{key:?}");
+        }
+    }
+
+    /// The A-Z rail's title read: pages of `SortName` only, in the grid's own order, with images
+    /// and user data off, and the active filter on every page (issue #37).
+    #[test]
+    fn letter_counts_carry_the_active_filter_on_every_page() {
+        let page = r#"{"Items":[
+            {"Id":"1","Name":"Alien","SortName":"alien","Type":"Series"},
+            {"Id":"2","Name":"The Abyss","SortName":"abyss","Type":"Series"},
+            {"Id":"3","Name":"Ñu","SortName":"ñu","Type":"Series"}
+        ],"TotalRecordCount":3}"#;
+        let server = MockServer::start(vec![(200, AUTH_OK), (200, page)]);
         let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
         client.authenticate_by_name("demo", "").unwrap();
 
@@ -2228,60 +2767,82 @@ mod tests {
             .letter_counts(
                 "view-1",
                 "Series",
-                &crate::browse::LettersFilter { unwatched: true, genre: Some("g-7".into()) },
+                &crate::browse::LettersFilter { unwatched: true, genres: vec!["g-7".into()] },
             )
-            .expect("letter counts parse");
-        assert_eq!(letters, vec![("A".to_string(), 3)]);
+            .expect("letter table parses");
+        assert_eq!(letters, vec![("A".to_string(), 2), ("N".to_string(), 1)]);
         let reqs = server.finish();
-        assert_eq!(reqs.len(), 28);
-        for (i, req) in reqs.iter().enumerate().skip(1) {
-            let q = req.lines().next().unwrap();
-            assert!(q.contains("IsPlayed=false"), "probe {i} misses IsPlayed: {q}");
-            assert!(q.contains("GenreIds=g-7"), "probe {i} misses GenreIds: {q}");
+        assert_eq!(reqs.len(), 2, "one page covers the whole listing");
+        let q = reqs[1].lines().next().unwrap();
+        for want in [
+            "GET /Users/u-1/Items?",
+            "ParentId=view-1",
+            "IncludeItemTypes=Series",
+            "SortBy=SortName&SortOrder=Ascending",
+            "Fields=SortName",
+            "EnableImages=false",
+            "EnableUserData=false",
+            "StartIndex=0",
+            "IsPlayed=false",
+            "GenreIds=g-7",
+        ] {
+            assert!(q.contains(want), "missing {want} in {q}");
         }
+        assert!(!q.contains("NameStartsWith"), "no per-letter probes: {q}");
     }
 
+    /// A listing longer than one page is read on from where the last page ended, until the
+    /// total is covered; a server that omits `SortName` falls back to `Name`.
     #[test]
-    fn letter_counts_query_limit_zero_for_the_total_and_every_letter() {
-        // total 12: A=10, Z=1, other=1 -> "#" bucket
-        let total = r#"{"Items":[],"TotalRecordCount":12}"#;
-        let a = r#"{"Items":[],"TotalRecordCount":10}"#;
-        let z = r#"{"Items":[],"TotalRecordCount":1}"#;
-        let zero = r#"{"Items":[],"TotalRecordCount":0}"#;
-        let mut responses = vec![(200, AUTH_OK), (200, total)];
-        for l in 'A'..='Z' {
-            responses.push((200, if l == 'A' { a } else if l == 'Z' { z } else { zero }));
-        }
-        let server = MockServer::start(responses);
+    fn letter_counts_page_until_the_total_and_fall_back_to_name() {
+        let first = format!(
+            r#"{{"Items":[{}],"TotalRecordCount":{}}}"#,
+            (0..LETTER_PAGE)
+                .map(|i| format!(r#"{{"Id":"a{i}","Name":"Alien {i}","Type":"Movie"}}"#))
+                .collect::<Vec<_>>()
+                .join(","),
+            LETTER_PAGE + 1
+        );
+        let second = r#"{"Items":[{"Id":"z","Name":"Zodiac","Type":"Movie"}],"TotalRecordCount":2001}"#;
+        let server = MockServer::start(vec![
+            (200, AUTH_OK.to_string()),
+            (200, first),
+            (200, second.to_string()),
+        ]);
         let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
         client.authenticate_by_name("demo", "").unwrap();
 
         let letters = client
             .letter_counts("view-1", "Movie", &crate::browse::LettersFilter::default())
-            .expect("letter counts parse");
+            .expect("letter table parses");
         assert_eq!(
             letters,
-            vec!["#".to_string(), "A".to_string(), "Z".to_string()]
-                .into_iter()
-                .zip([1i64, 10, 1])
-                .collect::<Vec<_>>()
+            vec![("A".to_string(), LETTER_PAGE as i64), ("Z".to_string(), 1)]
         );
         let reqs = server.finish();
-        assert_eq!(reqs.len(), 28); // auth + total + 26 letters
+        assert_eq!(reqs.len(), 3); // auth + two pages
+        assert!(reqs[1].lines().next().unwrap().contains("StartIndex=0&"));
+        assert!(reqs[2]
+            .lines()
+            .next()
+            .unwrap()
+            .contains(&format!("StartIndex={LETTER_PAGE}&")));
         assert!(
             reqs.iter().all(|r| !r.contains("IsPlayed=") && !r.contains("GenreIds=")),
-            "an unfiltered probe carries no filter: {reqs:?}"
+            "an unfiltered read carries no filter"
         );
-        let total_q = reqs[1].lines().next().unwrap();
-        assert!(total_q.starts_with("GET /Users/u-1/Items?"));
-        assert!(total_q.contains("ParentId=view-1"));
-        assert!(total_q.contains("IncludeItemTypes=Movie"));
-        assert!(total_q.contains("Limit=0"));
-        assert!(!total_q.contains("NameStartsWith"));
-        let a_q = reqs[2].lines().next().unwrap();
-        assert!(a_q.contains("NameStartsWith=A"));
-        assert!(a_q.contains("Limit=0"));
-        assert!(reqs[27].lines().next().unwrap().contains("NameStartsWith=Z"));
+    }
+
+    /// A failed page fails the whole table: a partial table would index the wrong rows.
+    #[test]
+    fn letter_counts_fail_whole_on_a_failed_page() {
+        let server = MockServer::start(vec![(200, AUTH_OK), (500, "{}")]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+        assert!(client
+            .letter_counts("view-1", "Movie", &crate::browse::LettersFilter::default())
+            .is_none());
+        server.finish();
     }
 
     /// Quick Connect: Initiate is an unauthenticated POST carrying only the device identity, and
@@ -2382,19 +2943,81 @@ mod tests {
         assert!(!version_at_least("not-a-version", 10, 8));
     }
 
+    /// Remote subtitles: the search drops a candidate with no id (it cannot be downloaded), and
+    /// the download POSTs the chosen id on the same route. The server answers 204 and indexes
+    /// asynchronously, so the client reports "accepted" and the caller re-reads the streams.
+    #[test]
+    fn remote_subtitles_parses_the_providers_and_posts_the_chosen_id() {
+        let body = r#"[{"Id":"abc","Name":"Spanish","ProviderName":"OpenSubtitles","ThreeLetterISOLanguageName":"spa","Format":"srt"},{"Name":"no id to download with","ProviderName":"x"}]"#;
+        let server = MockServer::start(vec![(200, AUTH_OK), (200, body), (204, "")]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+
+        let list = client.remote_subtitles("mv-1", "spa").expect("the search answers");
+        assert_eq!(list.len(), 1, "a candidate with no id is not a result");
+        assert_eq!((list[0].id.as_str(), list[0].format.as_str()), ("abc", "srt"));
+        assert!(client.download_subtitle("mv-1", "abc"));
+
+        let reqs = server.finish();
+        assert!(reqs[1].starts_with("GET /Items/mv-1/RemoteSearch/Subtitles/spa HTTP/1.1"), "{}", reqs[1]);
+        assert!(
+            reqs[2].starts_with("POST /Items/mv-1/RemoteSearch/Subtitles/abc HTTP/1.1"),
+            "{}",
+            reqs[2]
+        );
+    }
+
+    /// The post-download refresh compares subtitle INDICES of the played source: the scan adds a
+    /// stream asynchronously, so the new one is whatever the second read has that the first did
+    /// not. A version that is not the item id is pinned, and an unknown id falls back to the first
+    /// source instead of reporting "no subtitles".
+    /// The post-download refresh compares subtitle INDICES of the played source, and an empty or
+    /// unknown source falls back to the first one instead of reporting "no subtitles".
+    #[test]
+    fn subtitle_indices_track_the_source_before_and_after_a_download() {
+        let body = r#"{"Id":"mv-1","Name":"Movie","Type":"Movie","MediaSources":[
+            {"Id":"src-9","MediaStreams":[
+                {"Type":"Video","Index":0,"IsDefault":true,"IsForced":false,"IsExternal":false},
+                {"Type":"Audio","Index":1,"IsDefault":true,"IsForced":false,"IsExternal":false},
+                {"Type":"Subtitle","Index":3,"IsDefault":false,"IsForced":false,"IsExternal":false}]},
+            {"Id":"src-other","MediaStreams":[
+                {"Type":"Subtitle","Index":7,"IsDefault":false,"IsForced":false,"IsExternal":false}]}]}"#;
+        let detail: super::super::dto::BaseItemDto = serde_json::from_str(body).expect("the item parses");
+        assert_eq!(subtitle_indices_in(&detail, "src-9"), vec![3], "the pinning source wins");
+        assert_eq!(subtitle_indices_in(&detail, "src-other"), vec![7]);
+        assert_eq!(subtitle_indices_in(&detail, ""), vec![3], "empty means the first source");
+        assert_eq!(subtitle_indices_in(&detail, "gone"), vec![3], "unknown falls back, never to none");
+    }
+
+    /// The language list is what the picker shows and what `remote_subtitles` is called with:
+    /// three-letter codes, supported entries only, no duplicates, and a display label.
+    #[test]
+    fn subtitle_languages_are_three_letter_supported_and_deduplicated() {
+        let body = r#"[{"Name":"Spanish","DisplayName":"Español","ThreeLetterISOLanguageName":"spa","TwoLetterISOLanguageName":"es","IsSupported":true},{"Name":"Spanish again","DisplayName":"Spanish","ThreeLetterISOLanguageName":"SPA","IsSupported":true},{"Name":"Klingon","DisplayName":"Klingon","ThreeLetterISOLanguageName":"tlh","IsSupported":false},{"Name":"No code","DisplayName":"x","IsSupported":true}]"#;
+        let server = MockServer::start(vec![(200, AUTH_OK), (200, body)]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+        assert_eq!(
+            client.subtitle_languages(),
+            Some(vec![("spa".to_string(), "Español".to_string())])
+        );
+        let reqs = server.finish();
+        assert!(reqs[1].starts_with("GET /Localization/Cultures HTTP/1.1"), "{}", reqs[1]);
+    }
+
     /// Trickplay: the manifest parses from the item detail, an empty one answers None, and the
     /// query asks for the field explicitly.
     #[test]
     fn trickplay_manifest_parses_and_an_empty_one_is_none() {
         let server = MockServer::start(vec![
             (200, AUTH_OK),
-            (200, r#"{"Id":"mv-1","Name":"Movie","Type":"Movie","Trickplay":{"320":{"0":{"Width":320,"Height":180,"TileWidth":10,"TileHeight":10,"ThumbnailCount":100,"Interval":10000,"Bandwidth":123456}}}}"#),
+            (200, r#"{"Id":"mv-1","Name":"Movie","Type":"Movie","Trickplay":{"ms-1":{"320":{"Width":320,"Height":180,"TileWidth":10,"TileHeight":10,"ThumbnailCount":100,"Interval":10000,"Bandwidth":123456}}}}"#),
         ]);
         let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
         client.authenticate_by_name("demo", "").unwrap();
 
         let info = client.trickplay_info("mv-1").expect("manifest parses");
-        let sheet = info.get("320").unwrap().get("0").unwrap();
+        let sheet = info.get("ms-1").unwrap().get("320").unwrap();
         assert_eq!(sheet.width, 320);
         assert_eq!(sheet.height, 180);
         assert_eq!(sheet.tile_width, 10);
@@ -2462,5 +3085,46 @@ mod tests {
         assert_eq!(cached.ratings[3].score, None);
         assert_eq!(cached.ratings[4].score, None);
         server.finish();
+    }
+
+    /// #553: **a server status that is not success is `Status`, carrying the status to show.**
+    #[test]
+    fn a_non_success_playback_info_reply_is_a_typed_status_failure() {
+        let server = MockServer::start(vec![(200, AUTH_OK), (502, "")]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+
+        let err = client
+            .playback_info("mv-1", "", &serde_json::json!({}))
+            .expect_err("a 502 is not PlaybackInfo");
+        assert_eq!(err, PlaybackInfoFailure::Status(502));
+        assert_eq!(err.http_status(), Some(502));
+        server.finish();
+    }
+
+    /// **A success body that will not parse is `Unreadable`, not `Status`** — the server did
+    /// answer, and answering with success makes "what it meant" the whole question.
+    #[test]
+    fn a_2xx_body_that_will_not_parse_is_unreadable_not_a_status() {
+        let server = MockServer::start(vec![(200, AUTH_OK), (200, "not json")]);
+        let client = JfClient::new(Origin::http("127.0.0.1", server.port as i32), "dev-1".into());
+        client.authenticate_by_name("demo", "").unwrap();
+
+        let err = client
+            .playback_info("mv-1", "", &serde_json::json!({}))
+            .expect_err("garbage does not parse as PlaybackInfoResult");
+        assert_eq!(err, PlaybackInfoFailure::Unreadable);
+        assert_eq!(err.http_status(), None, "a 2xx carries no status worth showing");
+        server.finish();
+    }
+
+    /// A request on a client that never signed in never reaches the network at all.
+    #[test]
+    fn a_client_with_no_session_never_dials_for_playback_info() {
+        let client = JfClient::new(Origin::http("127.0.0.1", 1), "dev-1".into());
+        let err = client
+            .playback_info("mv-1", "", &serde_json::json!({}))
+            .expect_err("no token, no request");
+        assert_eq!(err, PlaybackInfoFailure::NotSignedIn);
     }
 }

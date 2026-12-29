@@ -150,6 +150,7 @@ pub struct HeroLogo<'a> {
     title: &'a str,
     rung: LogoRung,
     align: HAlign,
+    middle: bool,
 }
 
 impl<'a> HeroLogo<'a> {
@@ -163,7 +164,15 @@ impl<'a> HeroLogo<'a> {
             title,
             rung,
             align: HAlign::Left,
+            middle: false,
         }
+    }
+
+    /// Centre the logo or its text on the band's middle line, instead of standing them on its foot:
+    /// for a title that shares a row with round controls.
+    pub fn middle(mut self) -> Self {
+        self.middle = true;
+        self
     }
 
     /// Horizontal placement inside the band — the logo art and the text fallback share it, so the
@@ -192,7 +201,11 @@ impl<'a> HeroLogo<'a> {
             let (w, h) = fit(self.rung, sw, sh, band.w);
             // NOT pixel-snapped: a logo is SCALED content, and the crispness contract snaps
             // 1:1-texel content only (see the note above `theme.rs`'s size ladder).
-            p.tex(tex, place(band, w, h, self.align), 0.0, theme::TEXT_PRIMARY);
+            let mut at = place(band, w, h, self.align);
+            if self.middle {
+                at.y = band.cy() - h * 0.5;
+            }
+            p.tex(tex, at, 0.0, theme::TEXT_PRIMARY);
             return;
         }
         // `cs` must outlive the draw — `Label` holds a non-owning pointer (ui/CLAUDE.md's first gotcha)
@@ -202,7 +215,7 @@ impl<'a> HeroLogo<'a> {
         Label::new(cs.as_ptr(), sz, theme::TEXT_PRIMARY)
             .bold()
             .h(self.align)
-            .v(VAlign::Baseline)
+            .v(if self.middle { VAlign::Middle } else { VAlign::Baseline })
             .draw(p, band);
     }
 }

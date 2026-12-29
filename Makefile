@@ -813,12 +813,17 @@ ICONS     = $(if $(filter stable,$(FLAVOR)),pkg/icon.png pkg/largeIcon.png,$(ICO
 # a Cloud Test Lab set has no ssh and the package is the only channel into it. GITIGNORED, 0600,
 # and in `.claude/hooks/outbound-guard.py`'s PRIVATE_FILES — it carries a live credential.
 LAB_FILES = $(if $(LAB),pkg/lab.json,)
-APP_FILES = pkg/butaca $(APPINFO) $(ICONS) pkg/splash.png \
+APP_FILES = pkg/butaca $(APPINFO) $(ICONS) pkg/splash.png pkg/butaca-name.png \
             pkg/appfont.ttf pkg/appfont-bold.ttf pkg/appfont-cjk.ttf \
+            pkg/appfont-poppins-300.ttf pkg/appfont-poppins-400.ttf pkg/appfont-poppins-500.ttf \
+            pkg/appfont-poppins-600.ttf pkg/appfont-poppins-700.ttf \
+            pkg/appfont-poppins-500-sub.ttf \
             pkg/appfont-manrope-400.ttf pkg/appfont-manrope-600.ttf pkg/appfont-manrope-700.ttf \
             pkg/appfont-brand-700.ttf pkg/appfont-clock-700.ttf pkg/appfont-manrope-800.ttf pkg/appfont-manrope-500.ttf \
             pkg/appfont-manrope-500-sub.ttf \
-            pkg/appfont-fraunces-600.ttf pkg/appfont-fraunces-700.ttf pkg/OFL.txt \
+            pkg/appfont-fraunces-600.ttf pkg/appfont-fraunces-700.ttf \
+            pkg/appfont-arabic.ttf pkg/appfont-hebrew.ttf pkg/appfont-thai.ttf pkg/appfont-devanagari.ttf \
+            pkg/OFL.txt \
             THIRD-PARTY-NOTICES.md LICENSING.md \
             $(LAB_FILES) \
             $(FFMPEG_STAGED) $(LIBASS_STAGED)
@@ -1097,8 +1102,18 @@ PRIVATE_LOG_TEST_BIN := $(or $(TMPDIR),/tmp/)butaca-private-log-test
 check-localization:
 	python3 ci/test_check_localization.py
 	python3 ci/check-localization.py
+	python3 ci/test_check_translations.py
+	python3 ci/check-translations.py
 
-check-unlocked: lint check-localization
+# The plans track the work and NOTHING looked at them: #602 found `plans/litefin-redesign/todo.md`
+# five phases behind the tree while #449 pointed at it for what remained. Pure Python and no
+# toolchain, so it also runs on its own: `make check-plans`.
+.PHONY: check-plans
+check-plans:
+	python3 ci/test_check_plans.py
+	python3 ci/check-plans.py
+
+check-unlocked: lint check-localization check-plans
 	python3 ci/test_ass_composite.py
 	python3 ci/test_ass_regions.py
 	@# EVERY host test runs in a THROWAWAY runtime root, and that is a correctness fix rather than
@@ -1628,7 +1643,7 @@ screenshots: screenshots-sim demo-library
 # so the recorder stamps the flavor into every fixture header and `synthetic_home` constructs the
 # Jellyfin controlled world for the anchors recorded against it.
 sim-linux: $(LIBASS_HOST_STAGED)
-	cargo build --release --manifest-path rust-modules/Cargo.toml --target-dir "$$SIM_LINUX_TDIR_ENV" \
+	cargo +$(RUST_NIGHTLY) build --release --manifest-path rust-modules/Cargo.toml --target-dir "$$SIM_LINUX_TDIR_ENV" \
 	  --features hostsim --bin butaca-sim
 
 # Compatibility spelling used by the Windows launcher and existing documentation.

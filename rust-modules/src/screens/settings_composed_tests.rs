@@ -293,12 +293,11 @@ fn left_inside_the_family_pops_the_inner_stack_and_never_dismisses_the_surface()
     assert_eq!(rig.roots, 0, "nothing reached the platform");
 }
 
-/// **The composition, at the surface's own root — the second LEFT.** The same press, one
-/// level shallower, is declined by the surface (`Handled::No`), becomes the dispatcher's
-/// `pending_back` and is resolved at the same frame's nav commit by dismissing the whole
-/// surface. This is the half that must NOT change: `request`'s new "a Pop that would
-/// empty the stack dismisses" guard deliberately does not cover BACK, because the
-/// container's answer to a root BACK can be more than a dismissal.
+/// **The composition, at the surface's own root — the two LEFTs.** The first LEFT off a row
+/// reaches the rail (the page's declared link beats the table's `Nav(Back)` edge); the second,
+/// off the rail's own left edge, is declined by the surface (`Handled::No`), becomes the
+/// dispatcher's `pending_back` and is resolved at the same frame's nav commit by dismissing the
+/// whole surface.
 #[test]
 fn left_at_the_surfaces_own_root_dismisses_it() {
     let _g = crate::testlock::serial();
@@ -308,13 +307,26 @@ fn left_at_the_surfaces_own_root_dismisses_it() {
     frame(&mut d, &mut rig, 32, vec![key(Key::Left, tick(32))]);
     assert!(
         path(&d, id).starts_with("settings/root:"),
+        "the first LEFT stays on the page: {}",
+        path(&d, id)
+    );
+    assert_ne!(d.nav.modals.top().unwrap().phase, Phase::Closing, "surface stays open");
+    let rail = 0x5000_0000_u32;
+    assert!(
+        d.focus().is_some_and(|k| k.elem >= rail && k.elem < rail + 16),
+        "LEFT off the first row lands on the rail beside it: {:?}",
+        d.focus()
+    );
+    frame(&mut d, &mut rig, 48, vec![key(Key::Left, tick(48))]);
+    assert!(
+        path(&d, id).starts_with("settings/root:"),
         "the stack never moved: {}",
         path(&d, id)
     );
     assert_eq!(
         d.nav.modals.top().unwrap().phase,
         Phase::Closing,
-        "the refusal became the container's BACK, in the same frame"
+        "the rail's LEFT edge refusal became the container's BACK, in the same frame"
     );
     assert_ne!(
         d.nav.input_owner(),
@@ -330,13 +342,35 @@ fn left_at_the_surfaces_own_root_dismisses_it() {
 /// The drawn row index of the page row carrying `label` — the page's own row order is its
 /// business, so a test names a row by what it says.
 fn row_of(label: &str) -> u32 {
-    RootPage::new(EntryId(0))
-        .table
-        .sections
-        .iter()
-        .flat_map(|s| s.rows.iter())
-        .position(|r| r.label == label)
-        .unwrap_or_else(|| panic!("no row labelled {label}")) as u32
+    let mut page = RootPage::new(EntryId(0));
+    for group in Group::ALL {
+        page.show_section(group);
+        if let Some(i) = page
+            .table
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .position(|r| r.label == label)
+        {
+            return i as u32;
+        }
+    }
+    panic!("no row labelled {label}")
+}
+
+/// Drive the real keys from the surface's first row to `stop`'s section: LEFT reaches the rail,
+/// DOWN walks the stops, RIGHT enters the section and seats its first control.
+fn goto_section(d: &mut Dispatcher<InnerHost>, rig: &mut SurfaceRig, _id: EntryId, stop: usize) {
+    let mut ms = 28;
+    frame(d, rig, ms, vec![key(Key::Left, tick(ms))]);
+    ms += 16;
+    for _ in 0..stop {
+        frame(d, rig, ms, vec![key(Key::Down, tick(ms))]);
+        ms += 16;
+    }
+    frame(d, rig, ms, vec![key(Key::Right, tick(ms))]);
+    ms += 16;
+    frame(d, rig, ms, vec![]);
 }
 
 /// Parent and picker share the surface entry and table group. A remembered parent row must not
@@ -358,6 +392,7 @@ fn playback_picker_seats_the_saved_option_and_restores_its_parent_row() {
         .expect("the ladder offers P480") as u32;
     for back in [Key::Back, Key::Left] {
         let (mut d, mut rig, id) = opened();
+        goto_section(&mut d, &mut rig, id, Group::Playback.index());
         // A real DOWN/UP gives the engine an explicit parent cursor on the quality row.
         seat(&mut d, id, quality);
         frame(&mut d, &mut rig, 32, vec![key(Key::Down, tick(32))]);
@@ -398,6 +433,7 @@ fn force_warning_engine_focus_confirms_only_the_chosen_answer() {
     let direct = row_of(crate::i18n::msg::settings_playback_direct_play());
     for confirm in [false, true] {
         let (mut d, mut rig, id) = opened();
+        goto_section(&mut d, &mut rig, id, Group::Playback.index());
         seat(&mut d, id, direct);
         frame(&mut d, &mut rig, 32, vec![key(Key::Down, tick(32))]);
         frame(&mut d, &mut rig, 40, vec![key(Key::Up, tick(40))]);

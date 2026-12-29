@@ -211,6 +211,24 @@ television really shows its launcher and brings the SAME PROCESS back is a `tv-s
 and note the contract is the process, not the screen: workers keep running while backgrounded, so a
 sign-in may legitimately have advanced by the time the app is foregrounded again.
 
+### Never steal the desktop's focus: run it through `tools/sim-headless.sh`
+
+`xvfb-run` on its own is **not enough** on a Wayland session: SDL2 prefers Wayland, so the
+simulator connects to the real compositor and opens a real window while the virtual X server sits
+unused. The tell is the first `video driver:` line in the instance's log — `wayland` means it
+escaped, `x11` means it landed in Xvfb. Use the wrapper, which unsets the session's Wayland socket
+and forces SDL's X11 and dummy-audio drivers before starting Xvfb:
+
+```sh
+tools/sim-headless.sh python3 tests/replay_fixtures.py --sim rust-modules/target-sim/release/butaca-sim
+tools/sim-headless.sh python3 tests/record_fixture.py --fixture 12-person-detail-return
+tools/sim-headless.sh python3 tools/screenshots.py --only home
+tools/sim-headless.sh rust-modules/target-sim/release/butaca-sim 127.0.0.1 32400   # driven by the FIFO
+```
+
+A capture is identical either way — the drawable is the window's own framebuffer — so there is no
+cost to running this way, and a lane that forgets it interrupts a person at the machine.
+
 ### Three traps, each of which has already cost an hour
 
 1. **Open the FIFO read-write.** `printf x > $D/butaca-remote` blocks forever in `open(2)` if

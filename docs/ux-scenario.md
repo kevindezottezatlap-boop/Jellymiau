@@ -169,11 +169,11 @@ promoted items; the dots under the action row show the position.
 | control | what OK does |
 |---|---|
 | **Play** / **Continue** | starts playback — *Continue* when the item has a resume point, *Play* when it does not |
-| **ⓘ** (info) | opens that item's detail page |
+| holding OK on **Play**, or a click anywhere else on the card | opens that item's detail page |
 
-Those are the only two. **The `›` beside them is an indicator, not a third button** — it is drawn,
-it never takes focus and it has no hit rect. The hero is paged by **RIGHT past the info disc** or
-**LEFT off the Play pill**, and it also advances itself every **8 s** while the row sits idle. The
+Play is the only button. **The `›` beside it is an indicator, not a second button** — it is drawn,
+it never takes focus and it has no hit rect. The hero is paged by **RIGHT past Play** or
+**LEFT off the Play pill**, and it also advances itself every **8 s** while the row sits idle (a pointer moving over the card restarts the count). The
 dots under the row show the position.
 
 **Above it**, the top tab strip: **Home**, then **one pill per library section the server reports**
@@ -342,9 +342,7 @@ apply to that item; for an in-progress movie on the deck:
 The **gear** at the right edge of the shared bar. It opens the Settings root as a centred block of
 titled groups, two entries per line: **Select server**, **Quick connect**, **Video & playback** and
 **Disconnect**. The last one is marked destructive and uses the same disconnect flow as the server
-picker. *Video & playback* holds the app's playback defaults and, at the tail of its list, the
-**Show recently added** switch, off by default: while it is off, a library opens without the
-section's Recently Added shelf.
+picker. *Video & playback* holds the app's playback defaults.
 
 The old account chip at the top left is gone. Its account menu is retired: settings, server choice
 and signing out all live behind the gear, so there is no second entry point to keep in step.
@@ -356,7 +354,7 @@ and signing out all live behind the gear, so there is no second entry point to k
 Opened by OK on a card (or the hero's ⓘ). Full-bleed backdrop with the item's poster at the left
 margin, and the title treatment aligned to the poster's head. Under it one identity line says what
 the item is and how long it runs: **year · runtime · age rating · the audience score**, with no
-`SCORE` caption. Then the summary, capped at five lines, with a **MÁS** mark under it that opens the
+`SCORE` caption. Then the tagline and the summary, capped at five lines, with a **MÁS** mark under it that opens the
 whole blurb in place. The mark exists only while the text is actually cut.
 
 The action row:
@@ -369,14 +367,37 @@ The action row:
 | the heart | mark or unmark the item as a favourite |
 | the audio disc | pick the language the play starts in |
 | the subtitle disc | pick the track the play starts with, or Off |
-| the artwork disc | pick another poster from the pictures the metadata providers already hold |
+| the artwork disc | pick another poster, logo, backdrop or thumbnail, one tab each, from the pictures the metadata providers already hold |
+
+On a film, the facts follow as links: direction and writing on one line, genres and studios on the
+next, and the tags across the full width under the poster. A name opens that person's page, and a
+genre, a studio or a tag opens everything in the library that shares it.
 
 Below, the cast and crew headshots, with no heading: the faces and the names under them say what
 the shelf is, and OK on a headshot opens that person's page, from which their other titles lead
 back into more detail pages. Then the Related shelf, and Extras when the item has any. The BACK trail
 unwinds the whole chain.
 
-For a series, the page carries its seasons and episodes rather than a single action row.
+For a series the page carries its seasons and episodes rather than a single action row, and its
+header describes the chapter you are on rather than the show.
+
+![A show's detail page](screenshots/ux-series.jpg)
+
+The identity line states the air date and the runtime of the episode you would resume, because that
+is what a viewer plans around. A show with nothing started states its own span instead, `2021-2024`
+for one that has finished and the single year while it is still running, with a season count where a
+film puts its runtime. The primary control names that episode as well, `T1:E2`, so the page says
+which chapter Play means before it is pressed, and the line under the control row spells the same
+episode out with its title and its synopsis.
+
+![The season column beside the episode list](screenshots/ux-series-seasons.jpg)
+
+Under the hero the page is two columns: the season column at the left, one card per season with its
+own counts, and the chosen season's episodes beside it, headed by how many chapters the season holds
+and how many are watched. An episode is a row: the still, then its heading with the chapter's number
+in it (`3. The Case of Lady Beryl`), its air date, and its synopsis. The still plays the episode and
+the text block opens the episode's own page, so the row has two destinations and the focus ring says
+which one OK would take.
 
 ### 5.9 The root press
 
@@ -432,10 +453,11 @@ a bug report, which is the state it is usually seen in.
 because there is no nyx and no codec table to read, so a picture of that state would present the
 panel's failure mode as its normal one. This figure is owed from a television.)*
 
-A panel the viewer turns on, photographs and turns off — the app's answer to "playback does not work
-on my set" from hardware nobody here owns. Its user-facing entry point is during playback,
-**More → Stats for nerds** (§6.3). Automated development captures may arm it directly on another
-route, but the profile menu does not expose a playback instrument as a global setting.
+A panel an engineer turns on, photographs and turns off — the app's answer to "playback does not
+work on my set" from hardware nobody here owns. **It has no product entry point**: the
+*More → Stats for nerds* row was removed (#494) along with the account menu's, because a playback
+instrument in a menu the viewer opens is a row of noise. It is armed by the `/tmp/butaca-stats`
+development trigger or by a capture scene, which is the audience it was written for.
 
 It takes **no buttons at all**: every key keeps working underneath it, which is what lets you watch
 the numbers move as you press play, and it turns off by picking the same row again.
@@ -634,9 +656,8 @@ full-screen sheet. All three are modal while open: they take every key, and BACK
   subtitles render. Audio offers the item's audio tracks. Switching is a **server-side** selection,
   so it persists as the item's preference rather than lasting only this session.
 - **More** opens a popover led by the **Quality** ladder — Auto plus the fixed rungs — with an
-  *Options* section beneath it: **Stats for nerds**, an On/Off toggle that overlays live playback
-  statistics, plus **Send diagnostics** when that row is enabled. LEFT/RIGHT are deliberately
-  swallowed here: it is one column.
+  *Options* section beneath it. There is no statistics row: the diagnostics read-out has no product
+  entry point (#494). LEFT/RIGHT are deliberately swallowed here: it is one column.
 
 The app exposes **no subtitle appearance settings**, and its client-rendered subtitles do not read
 the television's own subtitle settings — stated here because that is what makes the second half of

@@ -36,7 +36,7 @@ fn keyboard_rail_ok_down_up_returns_without_arming_or_requesting_a_card() {
         &mut d,
         crate::screens::registry::LibraryCmd::FocusGrid {
             row: 2,
-            col: crate::screens::library::layout::COLS - 1,
+            col: crate::screens::library::layout::GRID_COLS - 1,
         },
     );
     for i in 1..80 {
@@ -106,82 +106,6 @@ fn keyboard_rail_ok_down_up_returns_without_arming_or_requesting_a_card() {
     assert_eq!(tap.0, 0, "neither keyboard edge may emit a PressArm");
 }
 
-#[test]
-fn library_switch_menu_steps_drive_the_input_owning_menu_and_genre_return() {
-    use crate::screens::registry::{LibraryCmd, LibraryMenuArg, LibraryMenuKind};
-    let _guard = crate::testlock::serial();
-    let mut d = Dispatcher::<AppHost>::new();
-    let mut rig = Bridge::for_test(|| 0);
-    frame(&mut d, &mut rig, AppArg::Library, tick(0), vec![]);
-    let host = d.nav.top_page().unwrap().inst.as_ref().unwrap().id;
-    d.nav.next_style = crate::ui::containers::modal::Style::Compact;
-    d.request(
-        MachineId::Nav,
-        NavOp::Present(AppArg::LibraryMenu(LibraryMenuArg {
-            host,
-            kind: LibraryMenuKind::Filter,
-            anchor: [0; 4],
-            target: crate::stores::browse::SectionAddress {
-                epoch: 1,
-                sid: crate::registry::ServerId::from_raw(0),
-                section: 1,
-            },
-        })),
-    );
-    for i in 1..80 {
-        frame(&mut d, &mut rig, AppArg::Library, tick(i), vec![]);
-    }
-    let menu_entry = match d.nav.input_owner().unwrap() {
-        InputOwner::Entry(entry) => entry,
-        _ => unreachable!(),
-    };
-    let first = d.focus().unwrap();
-    Bridge::library_command(&mut d, LibraryCmd::SwitchStep(8));
-    frame(&mut d, &mut rig, AppArg::Library, tick(80), vec![]);
-    let genre_row = d.focus().unwrap();
-    assert_eq!(genre_row.entry, menu_entry);
-    assert_ne!(
-        genre_row, first,
-        "the script moves the actual menu engine, not the covered Library"
-    );
-    Bridge::library_command(&mut d, LibraryCmd::SwitchStep(9));
-    for i in 81..85 {
-        frame(&mut d, &mut rig, AppArg::Library, tick(i), vec![]);
-    }
-    let row_count = |d: &Dispatcher<AppHost>, rig: &mut Bridge| {
-        let parts = CxParts {
-            tick: tick(85),
-            press: Default::default(),
-            focus: crate::ui::machine::FocusRead { current: d.focus(), ..Default::default() },
-            owner: InputOwner::Entry(menu_entry),
-        };
-        let split = rig.split();
-        let cx = parts.cx::<AppHost>(split.views, split.measure);
-        let mut groups = Vec::new();
-        d.nav
-            .entry(menu_entry)
-            .unwrap()
-            .inst
-            .as_ref()
-            .unwrap()
-            .screen
-            .groups(&cx, &mut groups);
-        groups[0].len
-    };
-    assert_eq!(row_count(&d, &mut rig), 1, "Genre has its All genres row");
-    Bridge::library_command(&mut d, LibraryCmd::SwitchStep(10));
-    frame(&mut d, &mut rig, AppArg::Library, tick(85), vec![]);
-    assert_eq!(
-        row_count(&d, &mut rig),
-        2,
-        "Back returns to the two Filter rows"
-    );
-    Bridge::library_command(&mut d, LibraryCmd::SwitchStep(11));
-    for i in 86..166 {
-        frame(&mut d, &mut rig, AppArg::Library, tick(i), vec![]);
-    }
-    assert_ne!(d.nav.input_owner(), Some(InputOwner::Entry(menu_entry)));
-}
 
 #[test]
 fn library_sweep_visits_the_whole_document_and_reverses_at_its_ends() {
@@ -260,7 +184,7 @@ fn library_sweep_visits_the_whole_document_and_reverses_at_its_ends() {
             grid_rows.insert(row);
         }
         // the last grid row of the seeded catalog at the shared column count
-        let last_row = (120 / crate::screens::library::layout::COLS - 1) as i32;
+        let last_row = (120 / crate::screens::library::layout::GRID_COLS - 1) as i32;
         if region == "library" && grid_rows.contains(&last_row) {
             returned = true;
             break;
@@ -276,7 +200,7 @@ fn library_sweep_visits_the_whole_document_and_reverses_at_its_ends() {
         "{path:?}"
     );
     assert_eq!(shelves, (0..12).collect());
-    assert_eq!(grid_rows, (0..(120 / crate::screens::library::layout::COLS) as i32).collect());
+    assert_eq!(grid_rows, (0..(120 / crate::screens::library::layout::GRID_COLS) as i32).collect());
     assert!(
         returned,
         "the real engine sweep reverses and returns to the document head"

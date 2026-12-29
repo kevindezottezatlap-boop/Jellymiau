@@ -713,12 +713,12 @@ fn set_query_with_directory(
 /// itself.
 ///
 /// Returns whether anything matched. **MAIN THREAD.**
-fn set_watched_local(state: &mut SearchState, sid: ServerId, rk: &str, on: bool) -> bool {
+fn edit_local(state: &mut SearchState, sid: ServerId, rk: &str, edit: crate::catalog::LocalEdit) -> bool {
     let mut hit = false;
     let mut flip = |it: &mut Item| {
         if let Item::Media(m) = it {
             if crate::registry::same_item((m.sid, &m.rk), (sid, rk)) {
-                crate::catalog::set_watched(m, on);
+                edit.apply(m);
                 hit = true;
             }
         }
@@ -1152,9 +1152,13 @@ fn maybe_spawn(state: &mut SearchState, adapter: &Arc<SearchAdapter>, i: usize) 
         let what = catch_unwind(|| {
             // The Jellyfin backend answers one flat item page plus a people lookup; the shelfing
             // lives in `jellyfin::search` and the mailbox shape is unchanged. Account-wide scope:
-            // no ParentId, the whole library.
+            // no ParentId, the whole library — unless a Library page asked for its own kind.
+            let include_types = crate::route::search_scope().map(|kind| match kind {
+                crate::browse::SecKind::Show => "Series",
+                crate::browse::SecKind::Movie | crate::browse::SecKind::Video => "Movie",
+            });
             if sid == crate::jellyfin::SERVER_ID && crate::jellyfin::client().is_some() {
-                return crate::jellyfin::search::search(crate::jellyfin::client()?, &q, LIMIT);
+                return crate::jellyfin::search::search(crate::jellyfin::client()?, &q, LIMIT, include_types);
             }
             // No other source can answer: an uninstalled backend leaves the slot silent, and a
             // test that wants an answer injects one through the mailbox directly.
@@ -1233,7 +1237,7 @@ fn run_with_optional_directory(
             reset(state, adapter);
             true
         }
-        SearchCmd::SetWatchedLocal { sid, rk, on } => set_watched_local(state, sid, &rk, on),
+        SearchCmd::EditLocal { sid, rk, edit } => edit_local(state, sid, &rk, edit),
     }
 }
 
@@ -1249,7 +1253,7 @@ pub(crate) fn set_watched_local_for_test(
     rk: &str,
     on: bool,
 ) -> bool {
-    set_watched_local(state, sid, rk, on)
+    edit_local(state, sid, rk, crate::catalog::LocalEdit::Watched(on))
 }
 
 #[cfg(test)]

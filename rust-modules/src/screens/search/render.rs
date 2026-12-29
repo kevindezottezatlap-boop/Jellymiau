@@ -1,7 +1,7 @@
 //! Paint from the instance and its retained frame views. No live Search/roster/focus reads.
 use super::*;
 use crate::ui::card_row::{self, TileLabel};
-use crate::ui::consts::{MARGIN_X, SCR_H, SCR_W};
+use crate::ui::consts::{SCR_H, SCR_W};
 use crate::ui::label::{HAlign, Label, VAlign};
 use crate::ui::widgets::{Art, Button, StatusKind, StatusOverlay};
 use crate::ui::{theme, Env, Painter, View};
@@ -11,6 +11,13 @@ use std::os::raw::c_int;
 const CARET_W: f32 = 5.0;
 const CARET_GAP: f32 = 8.0;
 const FIELD_TEXT: i32 = theme::size::HEADLINE;
+/// The empty field's hint, a step below what is typed: in the query's own bold it was cut at the
+/// box's edge ("Buscar en tu bibliotec").
+const HINT_TEXT: i32 = theme::size::LABEL;
+/// The hint starts after the caret, which blinks at the field's start and covered its first letter.
+const HINT_DX: f32 = CARET_W + 2.0 * CARET_GAP;
+/// The room between the magnifier and the box's right padding.
+const FIELD_RUN_W: f32 = layout::FIELD.w - 2.0 * FIELD_PAD - FIELD_ICON - FIELD_ICON_GAP;
 const FIELD_PAD: f32 = 30.0;
 const FIELD_ICON: f32 = 32.0;
 const FIELD_ICON_GAP: f32 = 18.0;
@@ -57,7 +64,11 @@ impl Resources {
             };
             let (_, head) = run_and_head(q, caret);
             self.head = cstring(head);
-            self.run_w = cx.measure.width(&self.run, FIELD_TEXT, true);
+            self.run_w = if q.trim().is_empty() {
+                cx.measure.width(&self.run, HINT_TEXT, false)
+            } else {
+                cx.measure.width(&self.run, FIELD_TEXT, true)
+            };
             self.head_w = if q.trim().is_empty() {
                 0.0
             } else {
@@ -118,13 +129,14 @@ fn count_keys(shelves: &[crate::search::Shelf]) -> [Option<(Kind, usize)>; 5] {
 }
 
 pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>) {
-    crate::gfx::frame_clear(theme::CLEAR_RGB.0, theme::CLEAR_RGB.1, theme::CLEAR_RGB.2);
+    crate::gfx::frame_clear_theme();
     // **How far this page has left its head, for the shared bar's brand** - the results document's
     // own scroll, which is what a wheel moves here (a wheel scrolls Search without moving focus).
     f.scrolled_to(crate::ui::widgets::brand_scroll(screen.scroll.pos));
     let p = f.painter.alpha(f.page_alpha);
     screen.ground.draw(p, Rect::FULL);
     field(screen, f, p);
+    summary(screen, f, p);
     let p = p.alpha(screen.fade.alpha());
     if !screen.recents.is_empty() {
         recents(screen, f, p);
@@ -166,7 +178,7 @@ pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '
                     } else {
                         p
                     },
-                    Rect::new(MARGIN_X + dx, top - row.motion.lift(), 0.0, cap),
+                    Rect::new(layout::MAIN_X + dx, top - row.motion.lift(), 0.0, cap),
                 );
                 f.cx.measure.width(run, size, bold != 0)
             },
@@ -186,14 +198,47 @@ pub(super) fn draw<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '
     }
 }
 
+/// **The line above the results**, in the results column: `{n} resultados para «q» en todas las
+/// bibliotecas`, or the invitation when nothing has been typed yet.
+///
+/// It counts the SHELVES the server answered with rather than a number of its own, so a kind that
+/// came back empty cannot be counted in a line that then has no shelf under it.
+fn summary<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
+    let total: usize = H::search(f.cx).shelves().iter().map(|shelf| shelf.items.len()).sum();
+    let query = screen.render.query.trim();
+    // **The invitation names the scope when there is one.** Pressing the bar's magnifier from a
+    // library searches THAT library (#504), so "in all libraries" was a lie on the one path a
+    // viewer takes from a film list.
+    let scope = crate::route::search_scope();
+    let text = if query.is_empty() {
+        match scope {
+            Some(kind) => crate::i18n::msg::browse_search_summary_empty_scoped(match kind {
+                crate::browse::SecKind::Movie => crate::i18n::msg::browse_kind_movies(),
+                crate::browse::SecKind::Show => crate::i18n::msg::browse_kind_tv_shows(),
+                _ => crate::i18n::msg::browse_kind_videos(),
+            }),
+            None => crate::i18n::msg::browse_search_summary_empty().to_string(),
+        }
+    } else {
+        crate::i18n::msg::browse_search_summary(total as i64, query)
+    };
+    let run = cstring(&text);
+    Label::new(run.as_ptr(), theme::size::LABEL, theme::TEXT_SECONDARY).draw(
+        p,
+        Rect::new(
+            layout::MAIN_X,
+            // It heads the results, so it leaves with them.
+            layout::SUMMARY_TOP - screen.scroll.pos,
+            0.0,
+            crate::text::text_height(theme::size::LABEL, 0),
+        ),
+    );
+}
+
 fn field<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
     let data = &screen.render;
-    let rect = Rect::new(
-        layout::FIELD.x,
-        layout::FIELD.y - screen.scroll.pos,
-        layout::FIELD.w,
-        layout::FIELD.h,
-    );
+    // The box lives in the FIXED aside: the results document scrolls, the field does not.
+    let rect = layout::FIELD;
     let blank = data.query.trim().is_empty();
     let hot = screen.hot.pos;
     let ink = if blank {
@@ -206,7 +251,7 @@ fn field<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: 
         22.0,
         theme::SURFACE_PANEL,
         theme::SURFACE_PANEL,
-        if screen.editing { theme::CHROME_LIT } else { theme::HAIRLINE },
+        if screen.editing { theme::accent() } else { theme::HAIRLINE },
         0.0,
     );
     // **One vertical centre for the field's ink, keyboard up or down.** The box does not move
@@ -221,7 +266,7 @@ fn field<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: 
     );
     crate::ui::icons::draw(p, crate::ui::icons::Icon::Search, icon, theme::TEXT_SECONDARY);
     let text_x = icon.x + FIELD_ICON + FIELD_ICON_GAP;
-    let text_w = rect.w - (text_x - rect.x) - FIELD_PAD;
+    let text_w = FIELD_RUN_W;
     let (run_dx, caret_dx) = run_layout(
         data.run_w,
         run_caret_w(blank, data.head_w),
@@ -237,9 +282,13 @@ fn field<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p: 
     );
     {
         let _clip = f.clip(p, Rect::new(text_x, rect.y, text_w, rect.h + pad));
-        Label::new(data.run.as_ptr(), FIELD_TEXT, ink)
-            .bold()
-            .draw(p, Rect::new(text_x + run_dx, rect.y, text_w, rect.h));
+        let label = if blank {
+            Label::new(data.run.as_ptr(), HINT_TEXT, ink)
+        } else {
+            Label::new(data.run.as_ptr(), FIELD_TEXT, ink).bold()
+        };
+        let hint_dx = if blank { HINT_DX } else { 0.0 };
+        label.draw(p, Rect::new(text_x + run_dx + hint_dx, rect.y, text_w, rect.h));
         let text_y = crate::text::text_vcenter_y(FIELD_TEXT, 1, centre);
         if caret_shown(screen.editing, screen.blink_us < super::BLINK_US) {
             p.rect(
@@ -281,8 +330,8 @@ fn recents<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p
     .draw(
         p,
         Rect::new(
-            MARGIN_X + crate::ui::table::CONTENT_X,
-            layout::CONTENT_TOP - screen.scroll.pos,
+            layout::FIELD.x + crate::ui::table::CONTENT_X,
+            layout::CONTENT_TOP,
             0.0,
             crate::ui::table::HDR_H,
         ),
@@ -295,7 +344,7 @@ fn recents<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p
         let Identity::Recent(_) = &key.identity else {
             continue;
         };
-        let rect = layout::recent(index, screen.scroll.pos);
+        let rect = layout::recent(index);
         let focused = f.cx.focus.current == Some(screen.key(*elem));
         if focused {
             p.rrect(
@@ -307,7 +356,7 @@ fn recents<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p
                 ),
                 crate::ui::table::PILL_RAD,
                 crate::ui::table::PILL_RAD,
-                theme::CHROME_LIT,
+                theme::FOCUS_PLATE,
             );
         }
         let Some(run) = screen.render.recent_runs.get(index) else {
@@ -329,9 +378,11 @@ fn recents<H: SearchLike>(screen: &SearchScreen, f: &mut DrawFrame<'_, '_, H>, p
         );
         stop(screen, *elem, ElemKind::Bare, f, p);
     }
-    let rect = layout::clear(shown, screen.scroll.pos, f.cx.measure);
+    let rect = layout::clear(shown, f.cx.measure);
+    let clear_focused = f.cx.focus.current == Some(screen.key(CLEAR));
     Button::new(crate::i18n::msg::browse_search_clear_c().as_ptr(), theme::size::BODY, rect)
-        .focused(f.cx.focus.current == Some(screen.key(CLEAR)))
+        .focused(clear_focused)
+        .scale(if clear_focused { crate::ui::widgets::CTRL_FOCUS_SCALE } else { 1.0 })
         .draw(&env, p);
     stop(screen, CLEAR, ElemKind::Control, f, p);
 }
@@ -466,7 +517,7 @@ fn tile_art(kind: Kind, item: &Item) -> Art<'_> {
         (Kind::Person, Item::Tag(tag)) => Art::Person {
             sid: tag.sid,
             key: &tag.thumb,
-            res: (300, 300),
+            res: (300, 450),
         },
         (_, Item::Tag(tag)) if tag.thumb.is_empty() => Art::Poster(None),
         (_, Item::Tag(tag)) => Art::Thumb {
@@ -674,7 +725,7 @@ mod tests {
         let es = LocaleContext::resolve(Preference::Es, None, None, None, None);
         assert_eq!(msg::browse_search_partial_in(&es, "Biblioteca A", "Servidor B"),
             "No se puede conectar con Servidor B · solo hay resultados de Biblioteca A");
-        assert_eq!(msg::browse_search_placeholder_c_in(&be).to_str().unwrap(), "Пошук у вашай бібліятэцы");
+        assert_eq!(msg::browse_search_placeholder_c_in(&be).to_str().unwrap(), "Пошук у бібліятэцы");
     }
 
     use crate::search::{Item, Kind, State, TagHit};
@@ -833,6 +884,22 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_fields_hint_fits_the_box_in_every_language() {
+        use crate::fontcov::advances::{ShippedMeasure, HEADROOM};
+        use crate::ui::machine::Measure;
+        let mut out = Vec::new();
+        for &p in crate::i18n::Preference::ALL {
+            let cx = crate::i18n::LocaleContext::resolve(p, None, None, None, None);
+            let hint = crate::i18n::msg::browse_search_placeholder_c_in(&cx);
+            let w = ShippedMeasure.width(hint, HINT_TEXT, false);
+            if w > (FIELD_RUN_W - HINT_DX) * HEADROOM {
+                out.push(format!("{}: {hint:?} is {w}px of {FIELD_RUN_W}px", p.tag()));
+            }
+        }
+        assert!(out.is_empty(), "hints cut at the box's edge:\n  {}", out.join("\n  "));
+    }
+
+    #[test]
     fn a_blank_field_puts_the_caret_at_the_field_start_not_after_the_placeholder() {
         assert_eq!(run_caret_w(true, 999.0), 0.0);
         assert_eq!(run_caret_w(false, 42.0), 42.0);
@@ -898,12 +965,13 @@ mod tests {
     fn the_statement_centres_in_the_space_the_user_can_actually_see() {
         let up = layout::empty_band(true);
         let down = layout::empty_band(false);
-        assert_eq!(up.y, layout::CONTENT_TOP);
-        assert_eq!(down.y, layout::CONTENT_TOP);
+        // The statement is the RESULTS column's, beside the fixed aside.
+        assert_eq!(up.y, layout::RESULTS_TOP);
+        assert_eq!(down.y, layout::RESULTS_TOP);
         assert_eq!(down.h - up.h, layout::KEYBOARD_H);
         assert!(up.y + up.h <= SCR_H - layout::KEYBOARD_H);
         assert_eq!(down.y + down.h, SCR_H);
-        assert_eq!((up.x, up.w), (0.0, SCR_W));
+        assert_eq!((up.x, up.w), (layout::MAIN_X, layout::MAIN_W));
     }
 
     #[test]

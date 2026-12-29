@@ -3,6 +3,10 @@
     "value": "This account",
     "description": "browse account own"
   },
+  "browse.account.menu_title": {
+    "value": "Profile",
+    "description": "The profile menu's title when no one is signed in; otherwise the account's own name"
+  },
   "browse.action.more": {
     "value": "MORE",
     "description": "browse action more"
@@ -283,12 +287,13 @@
     "value": "Directed by",
     "description": "browse detail directed_by"
   },
-  "browse.detail.episode_number": {
-    "value": "EPISODE {number}",
+  "browse.detail.episode_numbered_title": {
+    "value": "{number}. {title}",
     "args": {
-      "number": "i64"
+      "number": "i64",
+      "title": "str"
     },
-    "description": "browse detail episode_number"
+    "description": "An episode's heading in the season's list: its number and its title on ONE line, the way the reference draws it. Keep the number first unless your language reads a list item the other way round; the separator is yours to set."
   },
   "browse.detail.episodes": {
     "value": {
@@ -299,6 +304,24 @@
       "count": "i64"
     },
     "description": "browse detail episodes"
+  },
+  "browse.detail.season_line": {
+    "value": "{episodes} · {seen}",
+    "args": {
+      "episodes": "str",
+      "seen": "str"
+    },
+    "description": "The episode list's heading sub-line: how many chapters the season holds and how many are watched"
+  },
+  "browse.detail.seen": {
+    "value": {
+      "one": "{count} watched",
+      "other": "{count} watched"
+    },
+    "args": {
+      "count": "i64"
+    },
+    "description": "browse detail seen"
   },
   "browse.detail.extent": {
     "value": "{seasons}, {episodes}",
@@ -322,6 +345,10 @@
     "args": {
       "key": "str"
     }
+  },
+  "browse.detail.guest_stars": {
+    "value": "Guest stars",
+    "description": "The guest-star shelf's heading, under the main cast"
   },
   "browse.detail.hardware_needs": {
     "value": "hardware conversion needs",
@@ -350,6 +377,17 @@
   "browse.detail.mark_watched": {
     "value": "Mark as Watched",
     "description": "browse detail mark_watched"
+  },
+  "browse.detail.more_from_season": {
+    "value": "More from season {number}",
+    "args": {
+      "number": "i64"
+    },
+    "description": "The season-rail heading on an episode page"
+  },
+  "browse.detail.this_episode": {
+    "value": "This episode",
+    "description": "The caption under the episode you are on, in the season rail of its own page"
   },
   "browse.detail.original_audio": {
     "value": "Original Audio",
@@ -383,6 +421,14 @@
     "value": "Resume",
     "description": "browse detail resume"
   },
+  "browse.detail.season_episode_short": {
+    "value": "S{season}:E{episode}",
+    "args": {
+      "season": "i64",
+      "episode": "i64"
+    },
+    "description": "The episode a started show would resume, named compactly inside the primary control. Jellyfin's own clients write this as S2:E3 and leave the two letters in English in every language; translate them only where the initials of your words for season and episode are actually distinct."
+  },
   "browse.detail.runtime": {
     "value": "Run Time",
     "description": "browse detail runtime"
@@ -408,6 +454,10 @@
     },
     "description": "browse detail seasons"
   },
+  "browse.detail.seasons_heading": {
+    "value": "SEASONS",
+    "description": "The detail page's season column eyebrow, over the season cards"
+  },
   "browse.detail.starring": {
     "value": "Starring",
     "description": "browse detail starring"
@@ -415,6 +465,18 @@
   "browse.detail.tonemap_needs": {
     "value": "tone-mapping needs",
     "description": "browse detail tonemap_needs"
+  },
+  "browse.detail.studios": {
+    "value": "Studios",
+    "description": "The detail page's table key over the production companies the item names"
+  },
+  "browse.detail.tags": {
+    "value": "Tags",
+    "description": "The detail page's key over the item's tags, which are links"
+  },
+  "browse.detail.written_by": {
+    "value": "Written by",
+    "description": "The detail page's key over the writers' names, beside 'Directed by'"
   },
   "browse.detail.trailer": {
     "value": "Trailer",
@@ -431,6 +493,10 @@
   "browse.detail.unrated": {
     "value": "NR",
     "description": "Not rated: compact fallback for a missing content age rating"
+  },
+  "browse.detail.version": {
+    "value": "Version",
+    "description": "browse detail version"
   },
   "browse.diagnostics.acquisition_behind": {
     "value": "acquisition behind",
@@ -1587,6 +1653,10 @@
     "value": "Can’t reach your Jellyfin server",
     "description": "browse home failed"
   },
+  "browse.home.my_media": {
+    "value": "My media",
+    "description": "Heading over Home's row of library destination cards"
+  },
   "browse.home.hub.on_deck": {
     "value": "On Deck",
     "description": "Home shelf heading, client-localized override for the server hubIdentifier home.ondeck"
@@ -1797,6 +1867,10 @@
     "value": "Check for new shares",
     "description": "browse library check_shares"
   },
+  "browse.listing.empty": {
+    "value": "Nothing here yet",
+    "description": "Read-out of a listing page with no items: favorites, a genre, a studio or a library view"
+  },
   "browse.library.empty": {
     "value": "No libraries on this server",
     "description": "browse library empty"
@@ -1808,6 +1882,10 @@
   "browse.library.filter_by": {
     "value": "Filter by",
     "description": "Library content-type menu heading"
+  },
+  "browse.library.genres": {
+    "value": "Genres",
+    "description": "The Library's Géneros panel label, set in caps above the genre chips"
   },
   "browse.library.genre": {
     "value": "Genre",
@@ -1842,6 +1920,74 @@
       "library": "str"
     },
     "description": "Empty collection listing in the selected library"
+  },
+  "browse.library.playlists": {
+    "value": "Playlists",
+    "description": "The Library type menu's row that opens the playlists page"
+  },
+  "browse.playlists.title": {
+    "value": "Playlists",
+    "description": "The playlists page title, on its list view"
+  },
+  "browse.playlists.loading": {
+    "value": "Loading playlists…",
+    "description": "Playlists page read-out while its first answer is pending"
+  },
+  "browse.playlists.empty": {
+    "value": "No playlists",
+    "description": "Playlists page read-out when the account has no playlists"
+  },
+  "browse.playlists.entries_empty": {
+    "value": "This playlist is empty",
+    "description": "A playlist's entries read-out when it holds no rows"
+  },
+  "browse.playlists.move_up": {
+    "value": "Move up",
+    "description": "Entries context menu row: move the entry one place up"
+  },
+  "browse.playlists.move_down": {
+    "value": "Move down",
+    "description": "Entries context menu row: move the entry one place down"
+  },
+  "browse.playlists.remove": {
+    "value": "Remove",
+    "description": "Entries context menu row, and the confirmation's destructive verb: remove the entry"
+  },
+  "browse.playlists.remove_question": {
+    "value": "Remove this entry?",
+    "description": "Confirmation question before removing a playlist entry"
+  },
+  "browse.playlists.write_failed": {
+    "value": "Couldn't update the playlist",
+    "description": "Read-out when a move or remove is refused by the server; the list is unchanged"
+  },
+  "browse.playlists.new": {
+    "value": "New playlist",
+    "description": "The list page's action row that opens the create field"
+  },
+  "browse.playlists.rename": {
+    "value": "Rename",
+    "description": "The playlist context menu's row that opens the rename field"
+  },
+  "browse.playlists.name_placeholder": {
+    "value": "Playlist name",
+    "description": "The name field's placeholder while the draft is empty"
+  },
+  "browse.playlists.add_title": {
+    "value": "Add to a playlist",
+    "description": "The picker header while adding an item to a playlist"
+  },
+  "browse.playlists.added": {
+    "value": "Added",
+    "description": "Read-out after the item was added to the chosen playlist"
+  },
+  "browse.playlists.already_present": {
+    "value": "Already in this playlist",
+    "description": "Read-out when the item is already a member (a result, not an error)"
+  },
+  "browse.playlists.add_failed": {
+    "value": "Couldn't add the item",
+    "description": "Read-out when the add is refused by the server"
   },
   "browse.library.no_episodes": {
     "value": "No episodes in {library}",
@@ -1928,6 +2074,38 @@
     "value": "Unwatched only",
     "description": "browse library unwatched_only"
   },
+  "browse.library.view_mode": {
+    "value": "View mode",
+    "description": "browse library view_mode, the poster wall's view-mode chip label"
+  },
+  "browse.library.view_mode.list": {
+    "value": "List",
+    "description": "browse library view_mode.list"
+  },
+  "browse.library.view_mode.illustration": {
+    "value": "Illustration",
+    "description": "browse library view_mode.illustration"
+  },
+  "browse.library.view_mode.thumbnail": {
+    "value": "Thumbnail",
+    "description": "browse library view_mode.thumbnail"
+  },
+  "browse.library.page_prev": {
+    "value": "‹",
+    "description": "browse library page_prev, the previous-page chevron beside the count"
+  },
+  "browse.library.page_next": {
+    "value": "›",
+    "description": "browse library page_next, the next-page chevron beside the count"
+  },
+  "browse.library.suggestions": {
+    "value": "Suggestions",
+    "description": "browse library suggestions, the button that opens the viewer's suggestions popover"
+  },
+  "browse.library.suggestions_empty": {
+    "value": "No suggestions yet",
+    "description": "browse library suggestions_empty, the read-out when the server has no suggestions"
+  },
   "browse.library.videos": {
     "value": {
       "one": "{count} video",
@@ -2002,6 +2180,10 @@
     "value": "Remove from Deck",
     "description": "browse menu remove_deck"
   },
+  "browse.menu.add_to_playlist": {
+    "value": "Add to Playlist",
+    "description": "The item context menu's row that opens the playlist picker"
+  },
   "browse.person.age": {
     "description": "Age in years of a person, e.g. 'Age 63'.",
     "value": "Age {age}",
@@ -2024,16 +2206,6 @@
     },
     "description": "browse person born_place"
   },
-  "browse.person.credits": {
-    "value": {
-      "one": "{count} credit · Newest first.",
-      "other": "{count} credits · Newest first."
-    },
-    "args": {
-      "count": "i64"
-    },
-    "description": "browse person credits"
-  },
   "browse.person.died": {
     "value": "Died {date}",
     "args": {
@@ -2048,10 +2220,6 @@
   "browse.person.eyebrow": {
     "value": "PERSON",
     "description": "browse person eyebrow"
-  },
-  "browse.person.filmography": {
-    "value": "Filmography",
-    "description": "browse person filmography"
   },
   "browse.person.films": {
     "value": {
@@ -2077,10 +2245,6 @@
       "titles": "str"
     },
     "description": "browse person library_one"
-  },
-  "browse.person.other": {
-    "value": "Other",
-    "description": "Filmography tab on a person page that gathers the departments with only a few credits."
   },
   "browse.person.shows": {
     "value": {
@@ -2177,6 +2341,28 @@
     "value": "SEARCH RESULTS",
     "description": "browse search results"
   },
+  "browse.search.summary": {
+    "value": {
+      "one": "{count} result for “{query}” in all libraries",
+      "other": "{count} results for “{query}” in all libraries"
+    },
+    "args": {
+      "count": "i64",
+      "query": "str"
+    },
+    "description": "Search: the line above the results, counting them and naming the query."
+  },
+  "browse.search.summary_empty": {
+    "value": "Type to search all libraries",
+    "description": "Search: the line above the results before anything has been typed."
+  },
+  "browse.search.summary_empty_scoped": {
+    "value": "Type to search in {library}",
+    "args": {
+      "library": "str"
+    },
+    "description": "The search screen's invitation when it is scoped to the section being browsed"
+  },
   "browse.search.searching": {
     "value": "Searching {sources}",
     "args": {
@@ -2218,5 +2404,13 @@
   "browse.search.your_server": {
     "value": "your server",
     "description": "browse search your_server"
+  },
+  "browse.view.networks": {
+    "value": "Networks",
+    "description": "The Networks (studios) tab of a TV library in the Jellyfin-TV-style top bar"
+  },
+  "browse.view.upcoming": {
+    "value": "Upcoming",
+    "description": "The Upcoming tab of a TV library in the Jellyfin-TV-style top bar"
   }
 }

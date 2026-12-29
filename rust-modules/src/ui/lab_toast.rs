@@ -60,7 +60,7 @@ pub(crate) fn draw(stats: Option<Rect>) {
     // Its own opaque ground, like the diagnostics read-out's: on the player route the UI plane is cleared fully
     // transparent, so a scrim would leave the picture showing through the text — and this read-out
     // has to survive being looked at over a bright frame of video.
-    p.rect(r, 20.0, theme::PANEL_TOP, theme::PANEL_BOT, 0.0);
+    p.rect(r, 20.0, theme::panel_top(), theme::panel_bot(), 0.0);
     if let Ok(cs) = CString::new(title) {
         Label::new(cs.as_ptr(), theme::size::BODY, ink).bold().draw(
             p,

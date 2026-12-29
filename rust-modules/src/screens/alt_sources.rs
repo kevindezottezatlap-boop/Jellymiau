@@ -121,6 +121,10 @@ pub(crate) struct AltSourcesArg {
     /// Bit-preserving rest rectangle of the pill that opened it; valid in canonical arguments
     /// without float equality.
     pub(crate) anchor: [u32; 4],
+    /// Which list this is: the other SOURCES that hold the item (`false`, the original surface),
+    /// or the VERSIONS the one source carries (`true`). A version row starts playback of its own
+    /// `MediaSource`; a source row opens that copy's page on the other server.
+    pub(crate) versions: bool,
 }
 
 impl LogicalState for AltSourcesArg {
@@ -129,6 +133,7 @@ impl LogicalState for AltSourcesArg {
         for value in self.anchor {
             c.u32(value);
         }
+        c.u32(u32::from(self.versions));
     }
     fn probe(&self, out: &mut String) {
         out.push_str("alt_sources_arg");
@@ -217,6 +222,9 @@ pub(crate) struct AltRow {
     pub(crate) checked: bool,
     pub(crate) sid: ServerId,
     pub(crate) rk: String,
+    /// The MediaSource this row plays, on the versions list. Empty on the sources list, whose
+    /// rows navigate to another server's page instead of starting a play.
+    pub(crate) part: String,
 }
 
 /// What the sub-line calls a source with no owner: the signed-in account's own server. A PERSON in
@@ -275,9 +283,72 @@ pub(crate) fn rows(list: &[AltCopy], here_sid: ServerId, here_rk: &str) -> Vec<A
                 checked: here == Some(i),
                 sid: c.sid,
                 rk: c.rk.clone(),
+                part: String::new(),
             }
         })
         .collect()
+}
+
+/// The versions list: one row per `MediaSource`, primary first, the one the play would take now
+/// ticked. PURE, so the label derivation and the tick are graded without a surface.
+///
+/// A version with no server label is named by its own facts ("4K · HEVC"), because a picker whose
+/// rows all read "Unknown" is a picker the viewer cannot use. The badge is the same resolution
+/// vocabulary the sources list already speaks.
+pub(crate) fn version_rows(
+    list: &[crate::metadata::SourceVersion],
+    sid: ServerId,
+    rk: &str,
+    chosen: &str,
+) -> Vec<AltRow> {
+    let ticked = list
+        .iter()
+        .find(|v| !chosen.is_empty() && v.id == chosen)
+        .map(|v| v.id.as_str());
+    list.iter()
+        .map(|v| {
+            let res = v.resolution();
+            let label = if !v.name.is_empty() {
+                v.name.clone()
+            } else {
+                let res = res.map(res_word).unwrap_or("");
+                let codec = crate::metadata::friendly_codec(&v.vcodec);
+                match (res.is_empty(), codec.is_empty()) {
+                    (false, false) => format!("{res} · {codec}"),
+                    (false, true) => res.to_string(),
+                    (true, false) => codec,
+                    (true, true) => String::new(),
+                }
+            };
+            let detail = match (v.container.is_empty(), v.acodec.is_empty()) {
+                (false, false) => format!("{} · {}", v.container.to_uppercase(), crate::metadata::friendly_codec(&v.acodec)),
+                (false, true) => v.container.to_uppercase(),
+                (true, false) => crate::metadata::friendly_codec(&v.acodec),
+                (true, true) => String::new(),
+            };
+            AltRow {
+                label,
+                detail,
+                value: (v.bitrate > 0).then(|| crate::ui::fmt::bitrate(v.bitrate)),
+                badge: crate::ui::fmt::resolution(res.unwrap_or(""), v.width, v.height),
+                checked: ticked == Some(v.id.as_str()),
+                sid,
+                rk: rk.to_string(),
+                part: v.id.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The picker's own word for a resolution class, where `SourceVersion::resolution` answers the
+/// app's HTTP vocabulary ("4k").
+fn res_word(res: &'static str) -> &'static str {
+    match res {
+        "4k" => "4K",
+        "1080" => "1080p",
+        "720" => "720p",
+        _ => "SD",
+    }
 }
 
 /// What OK on the highlighted row does.
@@ -286,15 +357,36 @@ pub(crate) enum Action {
     None,
     /// Open `rk` on server `sid` — that copy's own page. Never a swap of the copy in place.
     Open { sid: ServerId, rk: String },
+    /// Start playback of this `MediaSource` of the page's own item (the versions list).
+    PlayVersion { part: String },
 }
 
 /// The index→destination mapping, pure so the "the row you are on is not a destination" rule is
 /// host-testable. A selection outside the list is [`Action::None`] rather than whatever happens to
 /// sit at that index in some other row set (`sel` survives a rebuild).
-pub(crate) fn action_at(rows: &[AltRow], sel: i32, here_sid: ServerId, here_rk: &str) -> Action {
+///
+/// On the versions list the ticked row IS a destination: pressing it starts that version, which is
+/// the whole promise of the picker. On the sources list the row you are already on has nowhere to
+/// navigate to, and the tick has already answered the question.
+pub(crate) fn action_at(
+    rows: &[AltRow],
+    sel: i32,
+    here_sid: ServerId,
+    here_rk: &str,
+    versions: bool,
+) -> Action {
     let Some(row) = usize::try_from(sel).ok().and_then(|i| rows.get(i)) else {
         return Action::None;
     };
+    if versions {
+        return if row.part.is_empty() {
+            Action::None
+        } else {
+            Action::PlayVersion {
+                part: row.part.clone(),
+            }
+        };
+    }
     if crate::registry::same_item((row.sid, &row.rk), (here_sid, here_rk)) || row.rk.is_empty() {
         return Action::None;
     }
@@ -344,6 +436,22 @@ impl AltSourcesScreen {
     /// tick at all** — owner-reported. The tick answers "which of these am I looking at", and only
     /// the page knows; since phase 10 it says so on the argument.
     fn live_rows(&self, meta: crate::metadata::MetadataView<'_>) -> Vec<AltRow> {
+        if self.arg.versions {
+            let Some(d) = meta.current().filter(|d| {
+                crate::registry::same_item((d.sid, &d.rk), (self.arg.sid, &self.arg.rk))
+            }) else {
+                return Vec::new();
+            };
+            let chosen = crate::route::pick_version(
+                &d.versions,
+                "",
+                crate::route::direct_play_mode(),
+                crate::devcaps::caps(),
+            )
+            .map(|v| v.id.as_str())
+            .unwrap_or("");
+            return version_rows(&d.versions, self.arg.sid, &self.arg.rk, chosen);
+        }
         rows(
             meta.alt_copies(self.arg.sid, &self.arg.rk),
             self.arg.sid,
@@ -414,18 +522,35 @@ impl AltSourcesScreen {
     /// which need not be the row the cursor was already resting on — the same distinction
     /// `AccountMenuScreen::activate` draws.
     fn commit<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
-        let action = action_at(&self.rows, elem as i32, self.arg.sid, &self.arg.rk);
+        let action = action_at(
+            &self.rows,
+            elem as i32,
+            self.arg.sid,
+            &self.arg.rk,
+            self.arg.versions,
+        );
         self.dismiss(fx);
-        if let Action::Open { sid, rk } = action {
-            // The PAGE navigates. This surface names the destination and nothing else — the
-            // `LibraryMenu` shape, and what keeps "what a press means on the Detail page" in one
-            // place instead of two.
-            fx.push(Fx::Deliver(
-                MachineId::Instance(self.arg.host),
-                Delivery::Screen(ScreenEvent::App(AppMsg::AltSourceOpen(
-                    ContentArg::Detail { sid, rk },
-                ))),
-            ));
+        match action {
+            Action::Open { sid, rk } => {
+                // The PAGE navigates. This surface names the destination and nothing else — the
+                // `LibraryMenu` shape, and what keeps "what a press means on the Detail page" in one
+                // place instead of two.
+                fx.push(Fx::Deliver(
+                    MachineId::Instance(self.arg.host),
+                    Delivery::Screen(ScreenEvent::App(AppMsg::AltSourceOpen(
+                        ContentArg::Detail { sid, rk },
+                    ))),
+                ));
+            }
+            Action::PlayVersion { part } => {
+                // The PAGE starts the play: it owns the resume point, the pre-playback tracks and
+                // the one ritual every start shares.
+                fx.push(Fx::Deliver(
+                    MachineId::Instance(self.arg.host),
+                    Delivery::Screen(ScreenEvent::App(AppMsg::DetailPlayVersion(part))),
+                ));
+            }
+            Action::None => {}
         }
     }
 }
@@ -668,5 +793,65 @@ impl<H: AppLike<Memory = PageMemory> + crate::screens::registry::MetadataLike> S
     }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::SourceVersion;
+
+    fn version(id: &str, name: &str, vcodec: &str, width: i64, height: i64, acodec: &str) -> SourceVersion {
+        SourceVersion {
+            id: id.into(),
+            name: name.into(),
+            container: "mkv".into(),
+            width,
+            height,
+            vcodec: vcodec.into(),
+            acodec: acodec.into(),
+            bitrate: 20_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_versions_list_ticks_the_one_the_play_would_take() {
+        let list = vec![
+            version("ms-4k", "4K HDR", "hevc", 3840, 2160, "truehd"),
+            version("ms-1080", "", "h264", 1920, 1080, "aac"),
+        ];
+        let rows = version_rows(&list, ServerId::UNSET, "m1", "ms-1080");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "4K HDR", "the server's own name wins");
+        assert_eq!(rows[0].detail, "MKV · Dolby TrueHD");
+        assert_eq!(rows[0].badge.as_deref(), Some("4K"));
+        assert!(!rows[0].checked);
+        assert_eq!(rows[1].label, "1080p · H264", "no name: its own facts");
+        assert!(rows[1].checked, "the row the play would take wears the tick");
+        assert_eq!(rows[1].part, "ms-1080");
+    }
+
+    #[test]
+    fn a_version_row_plays_its_own_media_source_even_when_ticked() {
+        let list = vec![
+            version("ms-4k", "4K HDR", "hevc", 3840, 2160, "truehd"),
+            version("ms-1080", "", "h264", 1920, 1080, "aac"),
+        ];
+        let rows = version_rows(&list, ServerId::UNSET, "m1", "ms-4k");
+        assert_eq!(
+            action_at(&rows, 1, ServerId::UNSET, "m1", true),
+            Action::PlayVersion { part: "ms-1080".into() }
+        );
+        assert_eq!(
+            action_at(&rows, 0, ServerId::UNSET, "m1", true),
+            Action::PlayVersion { part: "ms-4k".into() },
+            "the ticked version is a destination too: pressing it starts that file"
+        );
+        assert_eq!(
+            action_at(&rows, 9, ServerId::UNSET, "m1", true),
+            Action::None,
+            "a selection outside the list has nowhere to go"
+        );
     }
 }

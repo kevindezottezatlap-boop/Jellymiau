@@ -5,25 +5,44 @@ use super::*;
 /// The synthetic home IS the Jellyfin world: `Initial::validate` refuses its bootstrap
 /// authority without the feature, so a controlled-world test cannot even boot.
 #[test]
-fn filmography_initial_requires_complete_typed_inputs() {
+fn content_initial_requires_complete_typed_inputs() {
     let mut value = serde_json::to_value(Initial::synthetic_home(1, 32498, None).unwrap()).unwrap();
     value["content"] = serde_json::json!({"detail":"1001", "detailsec":1,
-        "detailok":true, "filmography":true, "personcredits":9, "nowan":true});
-    for trigger in ["detail", "detailsec", "detailok", "filmography", "personcredits", "nowan"] {
+        "detailok":true, "nowan":true});
+    for trigger in ["detail", "detailsec", "detailok", "nowan"] {
         value["triggers"].as_array_mut().unwrap().push(serde_json::json!(format!("butaca-{trigger}")));
     }
-    let initial = Initial::from_value(value.clone()).expect("complete filmography boot");
+    let initial = Initial::from_value(value.clone()).expect("complete content boot");
     assert_ne!(initial.hash(), Initial::synthetic_home(1, 32498, None).unwrap().hash());
     value["content"].as_object_mut().unwrap().remove("detailsec");
     assert!(Initial::from_value(value).is_err());
+}
+
+/// A show's boot stops ON the page: OK there would play an episode, which a controlled replay
+/// refuses. `detailok` is then false, and its trigger must be absent, never merely ignored.
+#[test]
+fn a_show_boots_onto_its_page_without_pressing_ok() {
+    let encoded = |world: &str| crate::app::synthetic_home_initial_for(1, 32498, Some(world.into()));
+    let show = Initial::from_value(serde_json::from_str(&encoded("show=1001").unwrap()).unwrap())
+        .expect("a show boot is a complete content boot");
+    let content = show.content.as_ref().unwrap();
+    assert_eq!((content.detail.as_str(), content.detailok), ("1001", false));
+    assert!(!crate::dev::listed(&show.triggers, "detailok"));
+    let film = Initial::from_value(serde_json::from_str(&encoded("flow12=1001").unwrap()).unwrap()).unwrap();
+    assert!(film.content.as_ref().unwrap().detailok);
+    assert_ne!(show.hash(), film.hash());
+    assert!(encoded("show=").is_err(), "the encoder never invents an id");
+
+    let mut value = serde_json::to_value(&show).unwrap();
+    value["triggers"].as_array_mut().unwrap().push(serde_json::json!("butaca-detailok"));
+    assert!(Initial::from_value(value).is_err(), "the trigger and the field must agree");
 }
 
 /// Jellyfin world gate: the synthetic home cannot validate its authority without the feature.
 #[test]
 fn content_resources_deny_execution_and_require_exact_admissions() {
     let _guard = crate::testlock::serial();
-    let initial = Initial::synthetic_home(1, 32498, None).unwrap();
-    stores::init(&initial, true);
+    stores::init(true);
     let request = serde_json::json!({"store":"metadata","sid":0,"rk":"1001","gen":1,"client":1});
     let admission = serde_json::json!({"content_resource":true,"request":request,"admitted":false});
     stores::validate_admission(&admission, 1).unwrap();
@@ -84,7 +103,7 @@ use serde_json::json;
 #[test]
 fn committed_replay_initials_remain_canonical_and_hash_bound() {
     // The upstream replay fixtures (1-boot-home-chip-grid, 6-settings-family,
-    // 12-filmography-detail-return) carry a pre-removal Initial with the consent field and no
+    // 12-person-detail-return) carry a pre-removal Initial with the consent field and no
     // longer decode under deny_unknown_fields. Butaca has no committed recordings of its own
     // yet; when the first TV pass records one, its manifest joins this table and the
     // canonical-and-hash-bound property is pinned again.
@@ -154,9 +173,9 @@ fn controlled_home_arms_the_detail_tracker_when_content_initial_is_present() {
     let mut initial = Initial::synthetic_home(41, 17, None).unwrap();
     initial.content = Some(ContentInitial {
         detail: "show".into(), detailsec: 0, detailok: true,
-        filmography: false, personcredits: 0, nowan: false,
+        nowan: false,
     });
-    crate::app::bootstrap::stores::init(&initial, false);
+    crate::app::bootstrap::stores::init(false);
     crate::ui::landgate::arm_recording();
     let mut bridge = super::super::bridge::Bridge::controlled_home(||0,&initial,&mt,false);
     let sid = crate::registry::ServerId::UNSET;

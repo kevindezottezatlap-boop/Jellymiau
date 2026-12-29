@@ -16,14 +16,54 @@
 //! - **No VP9/AV1 in DirectPlayProfiles even when the panel decodes them** — the buffer-feed
 //!   pipeline can only feed H.264/HEVC (the gate's own comment), so the panel's decoder is
 //!   unreachable and advertising it would be an over-claim.
-//! - **No image subtitle formats** (PGS/VobSub) — the direct-play path renders text subtitles
-//!   itself; an image format offered as `External` would arrive as a bitmap the renderer has no
-//!   path for. Omitting them lets the server's MDE route a PGS-selected item to the transcoder,
-//!   which is the honest PoC answer (on-device validation decides if burn-in is acceptable).
+//! - **Image subtitle formats ARE claimed, as `External`.** This file used to say the opposite,
+//!   on the belief that the renderer had no bitmap path; it has one (`ff.rs`'s
+//!   `open_sub_decoder` decodes PGS/VobSub/DVB to pixels and the HUD draws them), and the
+//!   embedded-subtitle gate in `route::plan` already listed them. Leaving them out was not
+//!   conservative, it was wrong in the expensive direction: the server answered a PGS pick with
+//!   a full video re-encode (h264_vaapi + a bitmap overlay at 28 Mbps, nine of them in one
+//!   session) for a film that otherwise direct plays. `IMAGE_SUBTITLE_FORMATS` is that same
+//!   gate's image half, so the profile cannot drift from what the client can draw.
 //! - **Resolution bounds come from `hevc_max`** — the per-axis MIN across both decoder rows,
 //!   i.e. the one bound that is true for every codec at once, which is exactly what a
 //!   `CodecProfile` with a `*`-style scope must express (see `Caps::hevc_max`'s doc for the
 //!   SoC shape that rule exists for).
+
+/// Image subtitle codecs the client decodes ITSELF — `ff.rs`'s `open_sub_decoder` turns PGS,
+/// VobSub and DVB packets into pixels and the HUD composites them.
+///
+/// `External` is Jellyfin's "the client renders this", and declaring them is what keeps a PGS
+/// pick from being answered with a full video re-encode. The spellings are the ones a stream's
+/// `Codec` arrives as, i.e. the image half of `route::plan`'s embedded-subtitle gate — the test
+/// below refuses a profile that claims a format the gate would not draw.
+const IMAGE_SUBTITLE_FORMATS: &[&str] = &[
+    "pgssub",
+    "pgs",
+    "hdmv_pgs_subtitle",
+    "vobsub",
+    "dvdsub",
+    "dvd",
+    "dvd_subtitle",
+    "dvbsub",
+    "dvb_subtitle",
+];
+
+/// The subtitle half of the profile. Text keeps the two methods it has always had (`External`
+/// for the sidecar path, `Embed` for the in-file one); images are `External` only — an image
+/// track is never "embedded" in the sense of carrying text the server could hand over.
+fn subtitle_profiles() -> Vec<serde_json::Value> {
+    let mut profiles: Vec<serde_json::Value> = ["srt", "subrip", "ass", "ssa"]
+        .iter()
+        .map(|f| serde_json::json!({"Format": f, "Method": "External"}))
+        .collect();
+    for f in ["srt", "ass", "ssa"] {
+        profiles.push(serde_json::json!({"Format": f, "Method": "Embed"}));
+    }
+    for f in IMAGE_SUBTITLE_FORMATS {
+        profiles.push(serde_json::json!({"Format": f, "Method": "External"}));
+    }
+    profiles
+}
 
 /// The DeviceProfile as a JSON body, ready to POST. `ceiling` is the user's quality rung when
 /// one is set (`route::Quality::ceiling()`): it becomes `MaxStreamingBitrate`, so a picked rung
@@ -58,8 +98,8 @@ pub(crate) fn device_profile(ceiling: Option<crate::playback::Ceiling>) -> serde
         // spelled Jellyfin's way. Anything else (avi, mov, wtv…) must come back as a transcode,
         // where Jellyfin remuxes-or-encodes as its own transcoder decides.
         "DirectPlayProfiles": [
-            {"Type": "Video", "Container": "mkv", "VideoCodec": video_codecs, "AudioCodec": caps.audio},
-            {"Type": "Video", "Container": "mp4,m4v", "VideoCodec": video_codecs, "AudioCodec": caps.audio},
+            {"Type": "Video", "Container": "mkv", "VideoCodec": video_codecs, "AudioCodec": caps.dp_audio_profile()},
+            {"Type": "Video", "Container": "mp4,m4v", "VideoCodec": video_codecs, "AudioCodec": caps.dp_audio_profile()},
             {"Type": "Audio", "Container": "mp3,aac,flac,ogg", "AudioCodec": "mp3,aac,flac,vorbis"}
         ],
         "TranscodingProfiles": [
@@ -81,17 +121,9 @@ pub(crate) fn device_profile(ceiling: Option<crate::playback::Ceiling>) -> serde
         ],
         "ContainerProfiles": [],
         "CodecProfiles": codec_profiles,
-        // Text subtitles render client-side (External); image formats are deliberately absent —
-        // see the module doc.
-        "SubtitleProfiles": [
-            {"Format": "srt", "Method": "External"},
-            {"Format": "subrip", "Method": "External"},
-            {"Format": "ass", "Method": "External"},
-            {"Format": "ssa", "Method": "External"},
-            {"Format": "srt", "Method": "Embed"},
-            {"Format": "ass", "Method": "Embed"},
-            {"Format": "ssa", "Method": "Embed"}
-        ],
+        // Everything here renders client-side: text through libass, images through the bitmap
+        // decoder the HUD draws. `External` is the method that keeps the server from burning.
+        "SubtitleProfiles": subtitle_profiles(),
         "ResponseProfiles": []
     })
 }
@@ -156,12 +188,37 @@ mod tests {
         assert!(s.contains("\"Container\":\"mkv\""));
         assert!(s.contains("mp4,m4v"));
         assert!(!s.contains("avi"));
-        // no image subtitle formats anywhere
-        assert!(!s.to_lowercase().contains("pgs"));
-        assert!(!s.to_lowercase().contains("vobsub"));
+        // image subtitle formats ARE claimed, as External, so a PGS pick never becomes a
+        // server-side burn-in — and never as anything the server would have to encode
+        for f in IMAGE_SUBTITLE_FORMATS {
+            assert!(
+                p["SubtitleProfiles"].as_array().unwrap().iter().any(|e| {
+                    e["Format"] == *f && e["Method"] == "External"
+                }),
+                "{f} is not offered as External"
+            );
+        }
+        for e in p["SubtitleProfiles"].as_array().unwrap() {
+            if e["Method"] == "Encode" || e["Method"] == "Hls" {
+                panic!("the client renders its own subtitles: {e}");
+            }
+        }
         // the transcode target is the trusted floor, not the panel's best decoder
         assert!(s.contains("\"VideoCodec\":\"h264\""));
         assert!(s.contains("\"Protocol\":\"hls\""));
+    }
+
+    /// The profile must not claim an image format the player would not draw. `route::plan`'s
+    /// gate is what decides whether an embedded pick renders or turns the session into a burn,
+    /// and it is the same list the demuxer picks a bitmap decoder against.
+    #[test]
+    fn every_image_format_claimed_is_one_the_client_draws() {
+        for f in IMAGE_SUBTITLE_FORMATS {
+            assert!(
+                crate::route::is_dp_subtitle(f),
+                "{f} is claimed but the render gate would refuse it"
+            );
+        }
     }
 
     #[test]

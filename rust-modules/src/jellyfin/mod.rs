@@ -86,14 +86,17 @@ pub(crate) mod images;
 pub(crate) mod intros;
 mod dto;
 pub(crate) mod profile;
+pub(crate) mod playlists;
 pub(crate) mod play_on;
 pub(crate) mod search;
+pub(crate) mod subtitles;
+pub(crate) mod trickplay;
 pub(crate) mod quick_connect;
 pub(crate) mod signin;
 pub(crate) mod switch;
 
 pub(crate) use client::{AuthError, AuthOk, JfClient};
-pub(crate) use convert::{boxset_from_dto, movie_from_dto};
+pub(crate) use convert::{boxset_from_dto, movie_from_dto, primary_image_path};
 pub(crate) use dto::{BaseItemDto, ItemsResult, ViewDto};
 
 use crate::registry::ServerId;
@@ -150,8 +153,16 @@ fn retire_if_current(mine: *const JfClient) {
     }
 }
 
-/// Install the authenticated client. Called by the boot flow and by the sign-in form's worker,
-/// after [`JfClient::authenticate_by_name`] has succeeded. A SECOND install (sign out → a
+/// Whether `id` has the shape of a Jellyfin item id. Asked of every id that arrives from OUTSIDE the
+/// server's own answers (another app's deep link, a Play On command) before it is put in a path.
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Install the authenticated client. Called by the boot flow and by the frame thread's half of
+/// every sign-in, after [`JfClient::authenticate_by_name`] has succeeded. A SECOND install (sign out → a
 /// different server) replaces the first — the leaked predecessor stays alive for any worker
 /// still holding it and is simply never handed out again.
 pub(crate) fn install(client: JfClient) {

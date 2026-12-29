@@ -15,8 +15,8 @@ refused fixtures, timeouts, and incomplete replay all fail; no fixture is quaran
 The renderer-backed replay gate is separate from the pure host suite: `make check` tests its
 strict result parser, but does not launch the simulator.
 
-Controlled bootstrap accepts **Home**, **Settings**, and the typed synthetic
-**12-filmography-detail-return** content domain. `tests/focusfp.sh --rec --only 12` asks the
+Controlled bootstrap accepts **Home**, **Settings**, and the typed synthetic content domain of
+**12-person-detail-return** and **13-show-seasons-episodes**. `tests/focusfp.sh --rec --only 12` asks the
 current simulator for Flow 12's complete typed synthetic initial input before boot, using the
 same contract as replay restoration. It remains synthetic: it does not seed an auth file or patch
 a recorded identifier.
@@ -76,8 +76,8 @@ verdict as `land_diffs`.
 
 The **anchors** include `1-boot-home-chip-grid`, `6-settings-family` (the Settings root's
 SelectServer door: the Servers page entered, one navigation focus step inside, and the BACK
-step out), and `12-filmography-detail-return` (the owned Filmography surface, a
-library-matched credit opened in Detail, and both BACK steps). Phase 7 rerecorded the existing anchors
+step out), and `12-person-detail-return` (a tile of the Person page
+opened in Detail, and the BACK that restores it). Phase 7 rerecorded the existing anchors
 after an observed loader refusal and added the content-return anchor. **Phase 11 rerecorded all
 three onto schema 2**, which carries the landing schedule above. **The product Resolve milestone
 rerecorded them onto schema 3**, adding a typed, bit-exact Width/Cap/Line measurement table, one
@@ -89,7 +89,7 @@ answers 0.0, and state, presents, effects and Focus/Hit are still graded on ever
 held-page walk measures Flow 12's focused cast caption, which that anchor never drew, because the
 Person page is pushed before Detail's replacement capture.
 
-**Current migration:** Home, Settings, and Flow 12 Filmography anchors are accepted
+**Current migration:** Home, Settings, and Flow 12 Person anchors are accepted
 controlled-replay coverage. Flow 12 has typed initial state, exact synchronous admissions,
 recorded content results, and denied resource execution. This bounded support does not imply
 all-domain acceptance. Editing manifest fingerprints or state hashes is never a replacement for
@@ -237,6 +237,21 @@ configured servers the page renders the two static rows, the DOWN step lands on 
 row, and neither press emits a loop effect. The alphabet gains the mock's shapes (32-hex GUIDs,
 image routes, `jf.*` hub ids, ratings and codecs, hub/episode/duration/date/audio-label
 formats) recorded under `_sources.jellyfin_shapes`.
+
+**Filmography's removal (#675).** The Filmography screen left the census (its argument, page memory
+and logical state), the Person store lost its credits mailbox, and the content initial became
+`ContentInitialV2` without the two triggers that seeded it. Flow 12 is renamed
+`12-person-detail-return`: it walks to the second tile of the Person page, opens it, and BACK
+restores that tile. Its keys are `--keys right,ok,back --first 3 --gap 1.6`. All three were
+re-recorded with `tools/butaca-rec rerecord` against shape `4681595154773872401`.
+
+**A show's page (#612).** `13-show-seasons-episodes` boots on the mock's first series
+(`show=<item id>`, a content initial with `detailok` false, because OK on a show plays an episode and
+playback is refused here). It crosses from the episode list to the season column and back at two
+scroll positions, enters an episode's text, and goes UP onto the linked facts and DOWN again. Its
+keys are `--item series:0 --keys down,left,right,down,down,left,right,right,up,down --first 3
+--gap 1.3`. It stays on the first season: loading another one is an async lane the recorder does not
+carry yet, and `MetadataCmd::LoadSeason` is refused.
 
 **Rebaselining a shape.** `python3 tests/replay_fixtures.py --rebase-shape --reason <token>`
 rewrites each fixture's `state_fp` and appends a `shape_history` entry, and keeps the rewrite only

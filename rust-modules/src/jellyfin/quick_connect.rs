@@ -6,12 +6,13 @@
 //! request authorized, then `POST /Users/AuthenticateWithQuickConnect` trades the secret for the
 //! access token. The screen mirrors [`phase`] and reads the code from [`code`]; a code becomes
 //! available only after Initiate answered, so the screen shows the spinner until then and the code
-//! after. Success lands exactly where the password flow's does (`super::install` +
-//! `super::boot::save_config`/`append_server`); the shape it shares with every other store in this
+//! after. Success lands exactly where the password flow's does (`signin::SignedIn::land`, on the main
+//! thread); the shape it shares with every other store in this
 //! crate: the worker never touches the screen's statics, the mailbox carries the outcome, and an
 //! epoch discards a slow attempt's answer after a retry.
 
 use super::client::{AuthError, JfClient};
+use super::signin::SignedIn;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -46,19 +47,18 @@ pub(crate) enum Phase {
 }
 
 /// The poll's cadence and budget: the worker asks `Connect` every [`POLL_EVERY`] for at most
-/// [`POLL_BUDGET`], then gives up. A viewer who stops waiting cancels through [`cancel`].
+/// [`POLL_BUDGET`], then gives up. A viewer who stops waiting cancels through [`reset`].
 pub(crate) const POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const POLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 struct Outcome {
     epoch: u32,
-    result: Result<(), Fail>,
+    result: Result<SignedIn, Fail>,
 }
 
 static MAIL: Mutex<Option<Outcome>> = Mutex::new(None);
 static EPOCH: AtomicU32 = AtomicU32::new(0);
 static CODE: Mutex<Option<String>> = Mutex::new(None);
-static CANCEL: AtomicBool = AtomicBool::new(false);
 static ADD_SERVER: AtomicBool = AtomicBool::new(false);
 static mut PHASE: Phase = Phase::Editing;
 
@@ -76,8 +76,7 @@ pub(crate) fn code() -> Option<String> {
     CODE.lock().ok().and_then(|c| c.clone())
 }
 
-/// Arm or disarm add-server mode, exactly as [`super::signin::set_add_mode`] does: a success then
-/// appends the new server instead of replacing the configured list.
+/// Arm or disarm add-server mode, exactly as [`super::signin::set_add_mode`] does.
 pub(crate) fn set_add_mode(on: bool) {
     ADD_SERVER.store(on, Ordering::SeqCst);
 }
@@ -86,9 +85,11 @@ pub(crate) fn add_mode() -> bool {
     ADD_SERVER.load(Ordering::SeqCst)
 }
 
-/// Ask the worker to stop polling. Idempotent; [`reset`] clears it.
-pub(crate) fn cancel() {
-    CANCEL.store(true, Ordering::SeqCst);
+/// Whether the attempt a worker is running is still the one the user is waiting for. The epoch IS
+/// the cancellation: a separate flag had to be cleared by the next attempt, which brought the
+/// cancelled worker back to life beside it.
+fn is_current(epoch: u32) -> bool {
+    epoch == EPOCH.load(Ordering::SeqCst)
 }
 
 /// Begin one Quick Connect attempt. Validates the address BEFORE any network I/O — the two
@@ -112,9 +113,7 @@ pub(crate) fn start(url_raw: &str) -> Result<(), Fail> {
         return Err(Fail::Plaintext);
     }
     let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    let add_server = ADD_SERVER.load(Ordering::SeqCst);
     *CODE.lock().unwrap() = None;
-    CANCEL.store(false, Ordering::SeqCst);
     set_phase(Phase::Working);
     let spawned = crate::task::spawn_small("jf-quick-connect", move || {
         let outcome = std::panic::catch_unwind(move || {
@@ -126,14 +125,22 @@ pub(crate) fn start(url_raw: &str) -> Result<(), Fail> {
             let Some(result) = client.quick_connect_initiate() else {
                 return Err(Fail::Unreachable);
             };
-            *CODE.lock().unwrap() = Some(result.code.clone());
+            {
+                let mut code = CODE.lock().unwrap();
+                if !is_current(epoch) {
+                    return Err(Fail::TimedOut);
+                }
+                *code = Some(result.code.clone());
+            }
             crate::ui::idle::invalidate();
             let deadline = std::time::Instant::now() + POLL_BUDGET;
             loop {
-                if CANCEL.load(Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+                if !is_current(epoch) || std::time::Instant::now() >= deadline {
                     return Err(Fail::TimedOut);
                 }
                 match client.quick_connect_state(&result.secret) {
+                    // Approved, but nobody is waiting: leave the secret untraded.
+                    Some(_) if !is_current(epoch) => return Err(Fail::TimedOut),
                     Some(state) if state.authenticated => {
                         match client.authenticate_with_quick_connect(&result.secret) {
                             Ok(ok) => {
@@ -141,13 +148,13 @@ pub(crate) fn start(url_raw: &str) -> Result<(), Fail> {
                                     "jellyfin: quick connect signed in as {} — server {}",
                                     ok.user_name, ok.server_id
                                 ));
-                                super::install(client);
-                                if add_server {
-                                    super::boot::append_server(&url, &ok.user_name, &ok.token, &device_id);
-                                } else {
-                                    super::boot::save_config(&url, &ok.user_name, &ok.token, &device_id);
-                                }
-                                return Ok(());
+                                return Ok(SignedIn {
+                                    client,
+                                    url,
+                                    user: ok.user_name,
+                                    token: ok.token,
+                                    device_id,
+                                });
                             }
                             Err(AuthError::Unauthorized) => return Err(Fail::Refused),
                             Err(AuthError::Unreachable) => return Err(Fail::Unreachable),
@@ -161,7 +168,10 @@ pub(crate) fn start(url_raw: &str) -> Result<(), Fail> {
         })
         .unwrap_or(Err(Fail::Unreachable));
         if let Ok(mut slot) = MAIL.lock() {
-            *slot = Some(Outcome { epoch, result: outcome });
+            // A retired attempt must not overwrite the answer of the one that replaced it.
+            if is_current(epoch) {
+                *slot = Some(Outcome { epoch, result: outcome });
+            }
         }
     });
     if !spawned {
@@ -172,7 +182,7 @@ pub(crate) fn start(url_raw: &str) -> Result<(), Fail> {
 
 /// The main thread's read of the mailbox: the LATEST attempt's outcome, once. A stale epoch is
 /// discarded without touching the phase.
-pub(crate) fn take_outcome() -> Option<Result<(), Fail>> {
+fn take_outcome() -> Option<Result<SignedIn, Fail>> {
     let out = MAIL.lock().ok()?.take()?;
     if out.epoch != EPOCH.load(Ordering::SeqCst) {
         crate::log("jellyfin: a superseded quick connect attempt answered — discarded");
@@ -181,11 +191,14 @@ pub(crate) fn take_outcome() -> Option<Result<(), Fail>> {
     Some(out.result)
 }
 
-/// The boot handoff: true exactly once per successful attempt, after which the phase is Ready and
-/// the route moves to Home.
+/// The landing: true exactly once per successful attempt, after which the phase is Ready
+/// and the route moves to Home. **The install and the save happen HERE, on the frame thread**, and
+/// only for the attempt [`take_outcome`] still recognises: an attempt BACK or a sign-out retired
+/// used to install its client and write its token from the worker, after the user had left.
 pub(crate) fn take_ready() -> bool {
     match take_outcome() {
-        Some(Ok(())) => {
+        Some(Ok(signed_in)) => {
+            signed_in.land();
             set_phase(Phase::Ready);
             true
         }
@@ -197,11 +210,10 @@ pub(crate) fn take_ready() -> bool {
     }
 }
 
-/// Back to a clean form. Bumps the epoch so an attempt still in flight cannot come back as a
-/// success, and clears the code and the cancel flag.
+/// Back to a clean form. Bumps the epoch, so an attempt still in flight stops at its next poll and
+/// cannot come back as a success, and clears the code.
 pub(crate) fn reset() {
     EPOCH.fetch_add(1, Ordering::SeqCst);
-    CANCEL.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = MAIL.lock() {
         *slot = None;
     }

@@ -1,7 +1,7 @@
 {
  "anchor": true,
  "blobs": false,
- "build": "0.10.0-dev",
+ "build": "0.12.0-dev",
  "clock": {
   "start": 0
  },
@@ -39,7 +39,7 @@
     "apply_pending": false,
     "authority": {
      "DevJf": {
-      "origin": "http://127.0.0.1:38189",
+      "origin": "http://127.0.0.1:37245",
       "token": "s00000002",
       "user_id": "s00000003",
       "user_name": "s00000004"
@@ -115,7 +115,7 @@
      },
      "sources": [],
      "subtitle_tone": "white",
-     "trailer_autoplay": false,
+     "trailer_autoplay": true,
      "user": {
       "id": 0,
       "thumb": "",
@@ -151,11 +151,11 @@
    ],
    "version": 1
   },
-  "hash": 15452373312938490519,
+  "hash": 5264781735966105745,
   "probe": "controlled=home version=1"
  },
  "schema": 3,
- "state_fp": 1470084041052239662,
+ "state_fp": 4681595154773872401,
  "triggers": [
   "butaca-app-init",
   "butaca-rec",

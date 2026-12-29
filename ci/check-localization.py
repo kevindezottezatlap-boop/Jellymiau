@@ -33,8 +33,8 @@ CONSTRUCTORS = {
 }
 # Associated functions and enum variants that carry display text: `Owner::name(...)`.
 PATHS = {('Kicker', 'Context'): (0,), ('Busy', 'Readout'): (1,), ('TileLabel', 'titled'): (0, 1),
-         # The shared linked shelf heading / Filmography entry: title and count are both drawn.
-         ('LinkedHeading', 'entry'): (0, 1), ('LinkedHeading', 'heading'): (0, 1)}
+         # The shared linked shelf heading: title and count are both drawn.
+         ('LinkedHeading', 'heading'): (0, 1)}
 # Calls by bare name (free function or method) whose argument is text a screen later shows.
 CALLS = {'fail_login': (0,), 'fail_empty_home_roster': (0,), 'error_frame': (1,),
          # `widgets::poster_label(p, rect, radius, text, measure)`: the mark on a poster tile.

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Butaca · Inicio</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:inherit;text-decoration:none}
+.fc{outline:4px solid transparent;outline-offset:4px;transition:outline-color 120ms,transform 120ms}
+.fc:hover,.fc:focus-visible{outline-color:var(--acc);transform:scale(1.03)}
+.btn:hover,.btn:focus-visible{background:#fff !important;color:#101010 !important}
+.dot{border:0;padding:0;cursor:pointer}
+</style>
+</helmet>
+<div style="--acc: {{accent}}; width: 1920px; height: 1080px; overflow-y: auto; overflow-x: hidden; background: #101010; color: #fff; font-family: Poppins, sans-serif; display: flex; flex-direction: column; position: relative">
+  <div style="position: sticky; top: 0; flex: 0 0 112px; z-index: 50">
+    <dc-import name="TopBar" active="inicio" accent="{{accent}}" hint-size="1920px,112px"></dc-import>
+  </div>
+  <main style="flex: 0 0 auto; padding: 40px 72px 80px; box-sizing: border-box; display: flex; flex-direction: column; gap: 56px">
+    <section style="position: relative; height: 470px; border-radius: 22px; border: 4px solid {{accent}}; overflow: hidden; background: {{hero.bg}}; box-sizing: border-box">
+      <div style="position: absolute; inset: 0; background: linear-gradient(90deg, rgba(10,7,14,0.92) 0%, rgba(10,7,14,0.55) 55%, rgba(10,7,14,0.05) 100%)"></div>
+      <div style="position: absolute; right: 120px; top: 60px; width: 380px; height: 340px; border-radius: 50%; background: {{hero.c2}}; opacity: 0.35; filter: blur(60px)"></div>
+      <div style="position: absolute; left: 80px; right: 120px; bottom: 64px; display: flex; flex-direction: column; gap: 18px">
+        <div style="font-size: 64px; font-weight: 300; letter-spacing: 0.32em; text-transform: uppercase; line-height: 1.05">{{hero.t}}</div>
+        <div style="display: flex; gap: 14px; align-items: center; font-size: 24px">
+          <span>{{hero.y}}</span><span>{{hero.d}}</span>
+          <span style="padding: 2px 12px; border-radius: 8px; background: rgba(255,255,255,0.14); font-weight: 600">{{hero.r}}</span>
+          <span style="padding: 2px 12px; border-radius: 8px; background: rgba(255,255,255,0.14); font-weight: 600">{{hero.q}}</span>
+          <span style="padding: 2px 12px; border-radius: 8px; background: rgba(255,255,255,0.14)">{{hero.g}}</span>
+        </div>
+        <p style="margin: 0; max-width: 1180px; font-size: 24px; line-height: 1.5; color: rgba(255,255,255,0.85)">{{hero.s}}</p>
+        <div style="display: flex; gap: 16px; align-items: center; margin-top: 6px">
+          <a class="btn" href="Reproductor.dc.html" style="display: inline-flex; align-items: center; gap: 12px; height: 64px; padding: 0 34px; border-radius: 16px; background: {{accent}}; color: {{accentInk}}; font-size: 24px; font-weight: 600">
+            <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4l14 8-14 8z" fill="currentColor"></path></svg>Reproducir</a>
+          <a class="btn" href="Detalle.dc.html" aria-label="Más información" style="display: inline-flex; align-items: center; justify-content: center; width: 64px; height: 64px; border-radius: 50%; background: rgba(255,255,255,0.12); border: 2px solid rgba(255,255,255,0.25); box-sizing: border-box">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v6M12 7.5v.01" stroke-linecap="round"></path></svg></a>
+        </div>
+      </div>
+      <div style="position: absolute; right: 36px; bottom: 28px; display: flex; gap: 10px; align-items: center">
+        <sc-for list="{{dots}}" as="d" hint-placeholder-count="5">
+          <button class="dot" aria-label="{{d.label}}" onClick="{{d.go}}" style="height: 10px; width: {{d.w}}; border-radius: 6px; background: {{d.bg}}"></button>
+        </sc-for>
+      </div>
+    </section>
+
+    <section style="display: flex; flex-direction: column; gap: 28px">
+      <h2 style="margin: 0; font-size: 40px; font-weight: 600">Mis medios</h2>
+      <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 36px">
+        <sc-for list="{{libs}}" as="l" hint-placeholder-count="4">
+          <a href="Biblioteca.dc.html" style="display: flex; flex-direction: column; gap: 16px; align-items: center">
+            <div class="fc" style="width: 100%; aspect-ratio: 16/9; border-radius: 14px; background: {{l.bg}}; display: flex; align-items: center; justify-content: center; font-size: 40px; font-weight: 600; text-shadow: 0 2px 12px rgba(0,0,0,0.6)">{{l.t}}</div>
+            <span style="font-size: 24px; font-weight: 500">{{l.t}}</span>
+          </a>
+        </sc-for>
+      </div>
+    </section>
+
+    <section style="display: flex; flex-direction: column; gap: 28px">
+      <h2 style="margin: 0; font-size: 40px; font-weight: 600">Continuar viendo</h2>
+      <div style="display: flex; gap: 36px">
+        <sc-for list="{{resume}}" as="c" hint-placeholder-count="4">
+          <a href="Reproductor.dc.html" style="flex: 0 0 400px; display: flex; flex-direction: column; gap: 10px; align-items: center; text-align: center">
+            <div class="fc" style="position: relative; width: 400px; height: 225px; border-radius: 14px; overflow: hidden; background: {{c.bg}}">
+              <div style="position: absolute; left: 0; bottom: 0; height: 8px; width: {{c.pct}}; background: {{accent}}"></div>
+            </div>
+            <span style="font-size: 24px; font-weight: 600; margin-top: 6px">{{c.t}}</span>
+            <span style="font-size: 22px; color: rgba(255,255,255,0.7)">{{c.sub}}</span>
+          </a>
+        </sc-for>
+      </div>
+    </section>
+
+    <section style="display: flex; flex-direction: column; gap: 28px">
+      <h2 style="margin: 0; font-size: 40px; font-weight: 600">Añadido recientemente en Películas</h2>
+      <div style="display: flex; gap: 32px">
+        <sc-for list="{{recent}}" as="p" hint-placeholder-count="6">
+          <a href="Detalle.dc.html" style="flex: 0 0 240px; display: flex; flex-direction: column; gap: 10px; text-align: center">
+            <div class="fc" style="position: relative; width: 240px; height: 360px; border-radius: 14px; background: {{p.bg}}; display: flex; align-items: flex-end; justify-content: center; padding: 0 16px 24px; box-sizing: border-box; font-size: 26px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; text-shadow: 0 2px 10px rgba(0,0,0,0.5)">{{p.t}}</div>
+            <span style="font-size: 24px; font-weight: 600; margin-top: 6px">{{p.t}}</span>
+            <span style="font-size: 22px; color: rgba(255,255,255,0.7)">{{p.y}}</span>
+          </a>
+        </sc-for>
+      </div>
+    </section>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#aa5cc3","options":["#aa5cc3","#00a4dc","#c6f432","#ff2d7a"]},"$preview":{"width":1920,"height":1080}}'>
+class Component extends DCLogic {
+  constructor(p) { super(p); this.state = { i: 0 }; }
+  componentDidMount() { this.timer = setInterval(() => this.setState({ i: (this.state.i + 1) % 5 }), 7000); }
+  componentWillUnmount() { clearInterval(this.timer); }
+  renderVals() {
+    const accent = this.props.accent ?? '#aa5cc3';
+    const h = accent.replace('#', '');
+    const n = parseInt(h.length === 3 ? h.split('').map((c) => c + c).join('') : h, 16);
+    const lum = (0.299 * (n >> 16 & 255) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) / 255;
+    const g = (a, b) => 'linear-gradient(135deg, ' + b + ' 0%, ' + a + ' 70%)';
+    const heroes = [
+      { t: 'Sintel', y: '2010', d: '15 min', r: 'PG', q: '4K', g: 'Fantasía · Aventura', c1: '#3a0d06', c2: '#e8742a', s: 'Una joven cruza desiertos helados y ciudades en ruinas buscando a Escamas, el dragón al que crio y que le arrebataron. Cuanto más se acerca a la guarida, menos segura está de lo que encontrará.' },
+      { t: 'Tears of Steel', y: '2012', d: '12 min', r: 'G', q: '1080p', g: 'Ciencia ficción', c1: '#141c26', c2: '#7f98ad', s: 'En una Ámsterdam tomada por máquinas, un grupo de científicos y soldados intenta reescenificar un momento del pasado con la esperanza de cambiar el futuro.' },
+      { t: 'Spring', y: '2019', d: '8 min', r: 'G', q: '4K · HDR', g: 'Fantasía', c1: '#06222e', c2: '#3fb0c9', s: 'Una pastora y su perro se enfrentan a espíritus ancestrales para que el ciclo de la vida continúe.' },
+      { t: 'Big Buck Bunny', y: '2008', d: '10 min', r: 'G', q: '4K', g: 'Animación · Comedia', c1: '#1f3a0c', c2: '#b8d86a', s: 'Un conejo enorme y bonachón decide que ya está bien de aguantar a los tres roedores que le hacen la vida imposible en el bosque.' },
+      { t: 'Agent 327', y: '2017', d: '4 min', r: 'PG', q: '1080p', g: 'Acción · Comedia', c1: '#0e0e1c', c2: '#d4a017', s: 'El agente secreto holandés se infiltra en una barbería que esconde mucho más de lo que aparenta.' }
+    ];
+    const i = this.state.i;
+    const hero = { ...heroes[i], bg: g(heroes[i].c1, heroes[i].c2) };
+    const dots = heroes.map((x, k) => ({ label: 'Destacado ' + (k + 1), go: () => this.setState({ i: k }), w: k === i ? '34px' : '10px', bg: k === i ? accent : 'rgba(255,255,255,0.45)' }));
+    const libs = [
+      { t: 'Películas', bg: g('#2a1640', '#7a4fb0') }, { t: 'Series', bg: g('#0f2a3a', '#2f8fb5') },
+      { t: 'Animación', bg: g('#3a1a0c', '#e07b3a') }, { t: 'Documentales', bg: g('#1a2a12', '#6f9a4a') }
+    ];
+    const resume = [
+      { t: 'Sintel', sub: 'Quedan 6 min', pct: '62%', bg: g('#3a0d06', '#e8742a') },
+      { t: 'Tears of Steel', sub: 'Quedan 9 min', pct: '28%', bg: g('#141c26', '#7f98ad') },
+      { t: 'Sprite Fright', sub: 'Quedan 4 min', pct: '84%', bg: g('#12271a', '#e5b04c') },
+      { t: 'Cosmos Laundromat', sub: 'Quedan 7 min', pct: '45%', bg: g('#2d1438', '#e0a3c8') }
+    ];
+    const recent = [
+      ['Charge', '2022', '#2a0f0f', '#ff5a36'], ['Wing It!', '2023', '#0d2238', '#f2c14e'], ['Coffee Run', '2020', '#2a1a0e', '#d9a066'],
+      ['Hero', '2018', '#1a0d38', '#8f6bff'], ['Caminandes', '2013', '#3a2e18', '#e9d39a'], ['Elephants Dream', '2006', '#2a1d12', '#c48a4a']
+    ].map(([t, y, a, b]) => ({ t, y, bg: g(a, b) }));
+    return { accent, accentInk: lum > 0.6 ? '#101010' : '#ffffff', hero, dots, libs, resume, recent };
+  }
+}
+</script>
+</body>
+</html>

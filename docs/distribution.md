@@ -1391,6 +1391,30 @@ master's **ink** and scales until that ink lands where LG wants it, because the 
 **115×115 plus ≥5 px padding**, so a master's own canvas margins may be off by any amount and a
 plain four-size export would inherit it. Emitted padding is 9 px at 80 and 14 px at 130.
 
+**The art itself, since the 2026-12-14 brand pass.** The mark is an armchair in front of a playing
+screen, in the wordmark's violet→blue: `assets/logo-glyph.svg` is the armchair on transparency,
+`assets/logo-mark.svg` is the launcher tile built on it (rounded tile on `#101014`),
+`assets/splash.svg` is the armchair beside the wordmark and `assets/nombre.svg` is the wordmark
+itself (`assets/name-master.png` is its render, copied to `pkg/butaca-name.png`). The cut is:
+
+```sh
+rsvg-convert -w 1024 -h 1024 assets/logo-mark.svg -o assets/logo-master.png
+rsvg-convert -w 1920 -h 1080 assets/splash.svg -o assets/splash-master.png
+rsvg-convert -w 1418 -h 400 assets/nombre.svg -o assets/name-master.png
+python3 tools/mkicons.py assets/logo-master.png --full-bleed --panel=#101014 \
+    --splash=assets/splash-master.png
+python3 tools/mkicons.py assets/logo-master.png --full-bleed --panel=#101014 \
+    --out-dir=pkg/dev --sizes=80,130 --badge=DEV
+python3 tools/mkicons.py assets/logo-master.png --full-bleed --panel=#101014 \
+    --out-dir=pkg/nightly --sizes=80,130 --badge=NIGHTLY --badge-fill=#cdd3dd
+```
+
+`--panel` is not optional here: the default `#060606` is the OLD master's ground, and passing the
+tile's own colour is what keeps `appinfo.json`'s `iconColor` (and therefore the launcher tile behind
+the icon) in step. `ci/check-package.py` compares the mark's paths with the tile's and the splash's
+(the splash must be the mark plus the wordmark) and the corner pixel, so a half-done re-cut fails
+rather than shipping an old logo in the launcher.
+
 **It scales the whole master and crops — it does not cut the logo out and paste it onto a flat
 panel.** The pasting version worked only because the first master's background was pure `#000`
 everywhere. A master with a vignette, glow or gradient carries those pixels *inside* the ink bbox
@@ -1413,8 +1437,7 @@ master was two lines; the lower one was 9.6 % of the ink height, which renders *
 and ~2.5 px at 80** — mush at the first size, absent at the second. Every reference icon with
 readable text carries **one** line at aspect 3.1–4.2; the only 2:1 reference (Apple TV) carries no
 small text at all. So `mkicons.py` prints each band's projected height at 130 and flags anything
-under 8 px, and `--band=N` keeps just one. The **v2 master (shipped) is single-line at aspect
-2.68**, so the question no longer arises.
+under 8 px, and `--band=N` keeps just one. The master shipped since then is a single emblem, so the question no longer arises.
 
 **`iconColor` must match the icon's own background, and for months it didn't.** It was `#e5a00d`,
 so the launcher painted the tile vendor gold and drew our black icon on top — a black rectangle

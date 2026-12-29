@@ -266,7 +266,7 @@ const ROW_H_TALL: f32 = 92.0; // a row that carries a detail sub-line (title HEA
 /// [`TableView::tall_rows`].
 ///
 /// It arrived as the height of a row carrying a leading 54x81 POSTER, a slot this widget briefly
-/// grew for `ui::filmography` and no longer has: the canvas retired the chip the next day ("a
+/// grew for a catalog list and no longer has: the canvas retired the chip the next day ("a
 /// poster at that size is a grey rectangle 222 times over") in favour of one large preview beside
 /// the list. The chip went with it rather than being kept as a variant nobody draws — it is not an
 /// answer waiting for its next caller, it is one that was measured and rejected. The taller ROW
@@ -446,6 +446,13 @@ pub struct TableView {
     /// It no longer affects HEADERS: those are CAPS at CAPTION in both classes, because the caps
     /// are what make a header a label and a size that varied could tie with its own rows.
     pub compact: bool,
+    /// **A row-label size override** — `None` keeps the class ladder ([`Self::compact`] chooses
+    /// BODY or HEADLINE). Settings asks for TITLE: its rows are the page's only content and the
+    /// owner wants them a step up.
+    label_size: Option<std::os::raw::c_int>,
+    /// Whether [`Self::label_size`] is bold; the Settings picker options read regular like
+    /// their option row.
+    label_bold: bool,
     /// see [`TableView::tall_rows`]
     tall: bool,
     /// How many cells one VISUAL row holds — 1 (the default) is the classic list every other
@@ -464,6 +471,10 @@ pub struct TableView {
     /// Semantic ink for section labels. Ambient routes can raise this role for contrast without
     /// replacing the shared table header renderer or changing row/detail hierarchy.
     pub header_ink: [f32; 4],
+    /// **Draw the leading column as RADIO buttons** (2026-12-14, Settings' centered selector):
+    /// every row wears an empty ring and the active one a filled accent dot, so a one-of-many
+    /// choice says so before you move. Off by default: a menu keeps its check mark.
+    radio: bool,
     // the highlight pill's top and bottom edges spring INDEPENDENTLY (content coords), so moving
     // to a taller/shorter row morphs the pill smoothly instead of snapping its height.
     hl_top: Spring,
@@ -476,16 +487,26 @@ impl TableView {
     /// The owner records its row data separately. These fields determine layout, the selected
     /// face and subsequent motion; no text/texture cache or renderer pointer is traversed.
     pub(crate) fn write_motion(&self, c: &mut crate::ui::machine::Canon) {
-        let Self { sections: _, sel, list_focused, compact, tall, cols: _, cards: _, grid: _, header_ink, hl_top, hl_bot, scroll } = self;
+        let Self { sections: _, sel, list_focused, compact, label_size: _, label_bold: _, tall, cols: _, cards: _, grid: _, header_ink, radio: _, hl_top, hl_bot, scroll } = self;
         c.u32(*sel as u32).bool(*list_focused).bool(*compact).bool(*tall);
         for component in header_ink { c.f32(*component); }
         for spring in [hl_top, hl_bot, scroll] { c.f32(spring.pos).f32(spring.vel); }
     }
 
+    /// See [`TableView::radio`].
+    pub fn radio(&mut self, v: bool) {
+        self.radio = v;
+    }
+
+    #[cfg(test)]
+    pub fn is_radio(&self) -> bool {
+        self.radio
+    }
+
     /// **Two-line rows at the CATALOG measure (98) rather than the settings one (92).**
     ///
     /// Opt-in per table, because both are right: a settings row is a line of chrome in a panel, and
-    /// a row in a list that IS the screen — `ui::filmography`'s credits — carries a `BODY` title
+    /// a row in a list that IS the screen carries a `BODY` title
     /// over a `CAPTION` sub-line and wants the air. The canvas states 98 for that list and 92 is
     /// what every other table here has always drawn.
     pub fn tall_rows(&mut self, v: bool) {
@@ -612,11 +633,14 @@ impl TableView {
             sel: 0,
             list_focused: true,
             compact: false,
+            label_size: None,
+            label_bold: true,
             tall: false,
             cols: 1,
             cards: false,
             grid: None,
             header_ink: theme::TEXT_TERTIARY,
+            radio: false,
             hl_top: Spring::at(0.0),
             hl_bot: Spring::at(0.0),
             scroll: Spring::at(0.0),
@@ -706,7 +730,10 @@ impl TableView {
 
     /// replace the contents and re-anchor selection. `slide=false` snaps the pill to the new
     /// selection (use when the whole list changed, e.g. Audio↔Subtitles); `true` lets it glide.
+    /// The scroll goes back to the top only when the selection moved: the same row again is a list
+    /// that was re-read in place, and [`Self::update`] keeps that row in view from where it is.
     pub fn set_sections(&mut self, sections: Vec<Section>, sel: i32, slide: bool) {
+        let was = self.sel;
         self.sections = sections;
         let n = self.n_rows();
         self.sel = if n == 0 { 0 } else { self.settle_sel(sel) };
@@ -715,7 +742,9 @@ impl TableView {
             self.hl_top.jump(top + PILL_INSET);
             self.hl_bot
                 .jump(top + self.row_height(self.sel) - PILL_INSET);
-            self.scroll.jump(0.0);
+            if self.sel != was {
+                self.scroll.jump(0.0);
+            }
         }
     }
 
@@ -790,7 +819,7 @@ impl TableView {
         let mut width: f32 = 0.0;
         for section in &self.sections {
             if !section.header.is_empty() {
-                let header = measure.width_str(&section.header.to_uppercase(), theme::size::CAPTION, false);
+                let header = measure.width_str(&crate::i18n::uppercase(&section.header), theme::size::CAPTION, false);
                 let accessory = if section.accessory.is_empty() { 0.0 } else {
                     GAP + measure.width_str(&section.accessory, theme::size::MICRO, false).min(ACCESSORY_W)
                 };
@@ -826,7 +855,20 @@ impl TableView {
     }
 
     fn label_style(&self) -> (std::os::raw::c_int, bool) {
-        if self.compact { (theme::size::BODY, false) } else { (theme::size::HEADLINE, true) }
+        if let Some(size) = self.label_size { (size, self.label_bold) }
+        else if self.compact { (theme::size::BODY, false) } else { (theme::size::HEADLINE, true) }
+    }
+
+    /// Set the row-label size class. `None` goes back to the table's own ladder.
+    pub(crate) fn label_size(&mut self, size: Option<std::os::raw::c_int>) {
+        self.label_size = size;
+        self.label_bold = true;
+    }
+
+    /// Set the row-label size class in the regular weight (the Settings picker options).
+    pub(crate) fn label_size_regular(&mut self, size: Option<std::os::raw::c_int>) {
+        self.label_size = size;
+        self.label_bold = false;
     }
 
     fn trailing_width(row: &Row, measure: &dyn crate::ui::machine::Measure) -> f32 {
@@ -1071,7 +1113,7 @@ impl TableView {
     /// The scroll spring's live position, in content coordinates.
     ///
     /// It was `#[cfg(test)]` — the tests are still its main reader, for the reason below — until a
-    /// caller needed to draw a SCROLL RAIL beside the list (`ui::filmography`). A rail is the one
+    /// caller needed to draw a SCROLL RAIL beside the list. A rail is the one
     /// thing outside this widget that has to know where the scroll actually is; everything else it
     /// exposes is about rows.
     ///
@@ -1088,16 +1130,23 @@ impl TableView {
         // **The second comp's focus plate is white at 16%** (`.sm-server.is-focused`, and the same
         // weight on its cards), not the violet `#7373cb` the app lit its menus with. One token for
         // every table in the app: a menu, a picker and a list all light the same way.
-        self.draw_with_selection_fill(p, frame, measure, theme::ROW_FOCUS_FILL);
+        // On a page the plate also wears the accent's edge (#629), like every focused control.
+        self.draw_with_selection(p, frame, measure, theme::ROW_FOCUS_FILL, true);
     }
 
-    /// Draw with an owner-supplied selected-row fill, keeping all other table states shared.
-    pub(crate) fn draw_with_selection_fill(
+    /// The same table over a playing film: the focused row is the plate alone, with no coloured edge
+    /// on a moving picture.
+    pub(crate) fn draw_over_video(&self, p: Painter, frame: Rect, measure: &dyn crate::ui::machine::Measure) {
+        self.draw_with_selection(p, frame, measure, theme::ROW_FOCUS_FILL, false);
+    }
+
+    fn draw_with_selection(
         &self,
         p: Painter,
         frame: Rect,
         measure: &dyn crate::ui::machine::Measure,
         selection_fill: [f32; 4],
+        edge: bool,
     ) {
         if self.n_rows() == 0 {
             Label::new(
@@ -1187,6 +1236,9 @@ impl TableView {
                 gp.rring(card, card_rad, CARD_RING_W, focus_ring);
             } else {
                 gp.rrect(pill, PILL_RAD, PILL_RAD, selection_fill);
+                if edge {
+                    gp.rring(pill, PILL_RAD, theme::CONTROL_FOCUS_W, theme::control_focus_ring());
+                }
             }
         }
 
@@ -1312,6 +1364,8 @@ impl TableView {
                 ink
             } else if row.dim {
                 dimc
+            } else if row.destructive {
+                theme::DANGER_TEXT
             } else {
                 white
             };
@@ -1319,9 +1373,9 @@ impl TableView {
                 if cards { theme::TABLE_CARD_FILL } else { PANEL_BG }
             } else if cards {
                 // a badge knocked out of the focused card gets the wash's flattened colour
-                theme::mix(theme::TABLE_CARD_FILL, theme::CHROME_LIT, 0.24)
+                theme::mix(theme::TABLE_CARD_FILL, theme::FOCUS_PLATE, 0.5)
             } else {
-                theme::CHROME_LIT
+                theme::FOCUS_PLATE
             };
             let cyc = sy + h * 0.5; // row vertical center
 
@@ -1329,7 +1383,20 @@ impl TableView {
             // never a switch. A mark here says WHERE YOU ARE; what a row is SET to is a word at the
             // trailing edge (below), and no row is allowed to say both.
             let label_x = content_x + CHECK_W + GAP;
-            let lead = if row.checked {
+            if self.radio {
+                let d = 26.0f32;
+                let ring = Rect::new(content_x + (CHECK_W - d) * 0.5, cyc - d * 0.5, d, d);
+                let rim = if row.checked { theme::accent() } else { theme::with_a(base, 0.55) };
+                p.rring(ring, d * 0.5, 2.5, rim);
+                if row.checked {
+                    let dot = 12.0f32;
+                    let r = Rect::new(ring.x + (d - dot) * 0.5, ring.y + (d - dot) * 0.5, dot, dot);
+                    p.rrect(r, dot * 0.5, dot * 0.5, theme::accent());
+                }
+            }
+            let lead = if self.radio {
+                None
+            } else if row.checked {
                 Some(crate::ui::icons::Icon::Check)
             } else {
                 row.licon
@@ -1337,7 +1404,10 @@ impl TableView {
             if let Some(li) = lead {
                 let cs = 26.0f32;
                 let cr = Rect::new(content_x + (CHECK_W - cs) * 0.5, cyc - cs * 0.5, cs, cs);
-                crate::ui::icons::draw(p, li, cr, base);
+                // The ACTIVE option's tick is the accent's ink at rest (2026-12-14): selection is
+                // violet, focus is the lavender plate; on the plate it takes the row's own ink.
+                let tick = if row.checked && !focused { theme::accent_text() } else { base };
+                crate::ui::icons::draw(p, li, cr, tick);
             }
             // trailing accessory (SVG)
             let mut trailing = 0.0f32;
@@ -1433,8 +1503,10 @@ impl TableView {
             // two-line rows follow the table's size class too (compact = BODY regular titles)
             let (tsz, tbold) = match pack {
                 Some(g) => (g.title_sz, 1),
-                None if self.compact => (theme::size::BODY, 0),
-                None => (theme::size::HEADLINE, 1),
+                None => {
+                    let (s, b) = self.label_style();
+                    (s, b as i32)
+                }
             };
             let dsz = pack.map_or(theme::size::CAPTION, |g| g.detail_sz);
             let (title_y, detail_y) = if two_line {
@@ -1451,8 +1523,10 @@ impl TableView {
             // labels at BODY regular.
             let (lsz, lbold) = match pack {
                 Some(g) => (g.title_sz, 1),
-                None if self.compact => (theme::size::BODY, 0),
-                None => (theme::size::HEADLINE, 1),
+                None => {
+                    let (s, b) = self.label_style();
+                    (s, b as i32)
+                }
             };
             let text_w = self.label_width(row, cell_text_w, measure);
             let lbl = crate::text::elide_by(&row.label, text_w, false, |t| {
@@ -1476,7 +1550,7 @@ impl TableView {
             // occupies the sub-line's band too, and an unbounded sub-line would run under it.
             if !row.detail.is_empty() {
                 let sub = if focused && !cards {
-                    theme::scrim_black(0.6)
+                    theme::ROW_VALUE_INK_ON
                 } else if row.dim {
                     dimc
                 } else {
@@ -1559,8 +1633,7 @@ impl TableView {
 /// read-out takes the quiet rung.
 fn row_value_ink(row: &Row, focused: bool, cards: bool) -> [f32; 4] {
     if cards {
-        // Over a card's wash the value is a step behind the label, not knocked out of a bright
-        // plate: `ROW_VALUE_INK_ON` is near-black and would vanish here.
+        // Over a card's wash the value keeps the resting inks, a step behind the label.
         return match (row.dim, row.value_dim) {
             (true, _) => theme::TEXT_TERTIARY,
             (false, false) => theme::TEXT_SECONDARY,
@@ -1582,9 +1655,9 @@ fn row_value_ink(row: &Row, focused: bool, cards: bool) -> [f32; 4] {
 /// (spacing a Cyrillic or CJK run letter by letter is noise, not emphasis).
 fn spaced_caps(text: &str) -> String {
     if !text.is_ascii() {
-        return text.to_uppercase();
+        return crate::i18n::uppercase(text);
     }
-    text.to_uppercase()
+    crate::i18n::uppercase(text)
         .chars()
         .map(|c| c.to_string())
         .collect::<Vec<_>>()
@@ -1600,11 +1673,11 @@ mod selection_tone_tests {
     /// popover takes, so pinning its fill is what keeps them from drifting back.
     #[test]
     fn the_selected_row_fill_is_the_chrome_tone() {
-        assert_eq!(theme::CHROME_LIT[0], 0x73 as f32 / 255.0);
-        assert_eq!(theme::CHROME_LIT[1], 0x73 as f32 / 255.0);
-        assert_eq!(theme::CHROME_LIT[2], 0xcb as f32 / 255.0);
-        // The old warm plate must not come back as the default fill.
-        assert_ne!(theme::CHROME_LIT, theme::ACCENT);
+        assert_eq!(theme::CHROME_LIT[0], 0xaa as f32 / 255.0);
+        assert_eq!(theme::CHROME_LIT[1], 0x5c as f32 / 255.0);
+        assert_eq!(theme::CHROME_LIT[2], 0xc3 as f32 / 255.0);
+        // The one chrome tone is the mockup's accent now.
+        assert_eq!(theme::CHROME_LIT, theme::ACCENT);
     }
 }
 
@@ -1679,6 +1752,16 @@ mod tests {
         // over the focused pill a dim row's read-out takes the quiet rung
         let dim_plain = Row::new("Audio").value("English").dim(true);
         assert_eq!(row_value_ink(&dim_plain, true, false), theme::ROW_VALUE_INK_ON_DIM);
+    }
+
+    /// The focus plate is dark, so what a focused row prints beside or under its label is light
+    /// (#651). It was black at .6 from the days of the near-white pill, and could not be read.
+    #[test]
+    fn a_focused_rows_second_ink_reads_on_the_focus_plate() {
+        let ink = theme::ROW_VALUE_INK_ON;
+        let seen = theme::mix(theme::FOCUS_PLATE, theme::with_a(ink, 1.0), ink[3]);
+        let ratio = crate::ui::widgets::contrast(seen, theme::FOCUS_PLATE);
+        assert!(ratio >= 4.5, "contrast {ratio:.2}");
     }
 
     #[test]
@@ -1917,6 +2000,25 @@ mod tests {
              (frame_h={frame_h}, content_h={content_h}, scroll={})",
             t.scroll_pos()
         );
+    }
+
+    /// Changing a value rebuilds the list around the same row. It must not travel back to the top.
+    #[test]
+    fn a_list_rebuilt_around_the_same_row_keeps_its_scroll() {
+        let _serial = crate::testlock::serial();
+        let section = || (0..20).fold(Section::new("S"), |s, i| s.row(Row::new(format!("row {i}"))));
+        let mut t = TableView::new();
+        t.set_sections(vec![section()], 0, false);
+        t.move_sel(15);
+        for _ in 0..300 {
+            t.update(1.0 / 60.0, 300.0);
+        }
+        let at = t.scroll_pos();
+        assert!(at > 0.0);
+        t.set_sections(vec![section()], t.sel, false);
+        assert_eq!(t.scroll_pos(), at);
+        t.set_sections(vec![section()], 0, false);
+        assert_eq!(t.scroll_pos(), 0.0, "another row is another place");
     }
 
     /// Owner reports: the Settings table (issue 10) and the player's Quality popover (its last

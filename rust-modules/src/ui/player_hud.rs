@@ -24,7 +24,7 @@ fn hud_env() -> Env {
 // `theme::size::TITLE`, so it sits OUTSIDE the shared type scale as a documented carve-out (like the
 // subtitle caption in `draw_subtitles`). Both are media chrome with their own legibility contract and
 // both are already well above the couch floor; they're named here rather than left as bare literals.
-const HUD_TITLE_SZ: i32 = 54;
+const HUD_TITLE_SZ: i32 = 36;
 
 /// the shared playback clock ([`crate::ui::fmt::clock`]) with the HUD's leading '-' for remaining
 fn fmt_time(ns: i64, neg: bool) -> String {
@@ -64,8 +64,8 @@ fn wrap(s: &str, max: usize) -> Vec<String> {
 ///
 /// TWO producers, one renderer: an external (sidecar) selection is asked first — it is no
 /// demuxer track, so `desired_sub_idx` is -1 while one is up and the embedded store answers
-/// nothing — then the embedded cue store. `transcoding` silences the sidecar, because a
-/// transcode BURNS the selection into the picture and drawing it too would double the line.
+/// nothing; then the embedded cue store. `transcoding` admits the text of an EMBEDDED track the
+/// server extracted: a transcode's stream carries no subtitles, a direct play already has them.
 pub(crate) fn draw_subtitles(hud_up: bool, transcoding: bool) {
     let now_ns = crate::player::playpos_ns();
     // the sidecar is looked up on the SUBTITLE clock (the playhead less the viewer's timing
@@ -96,26 +96,108 @@ pub(crate) fn draw_subtitle_message(text: &str, hud_up: bool) {
     if lines.is_empty() {
         return;
     }
-    let sz = 36; // subtitle caption: media chrome, a documented carve-out from theme::size (see HUD_TITLE_SZ)
-    let lh = CAPTION_LINE_PITCH;
-    let n = lines.len() as f32;
+    let look = CaptionLook::current();
+    let texts: Vec<CString> = lines.into_iter().filter_map(|l| CString::new(l).ok()).collect();
     let cx = SCR_W * 0.5;
-    // sit near the bottom normally; lift above the scrubber/tabs while the HUD is up
-    let baseline = if hud_up { SUB_CEIL_Y } else { SUB_BASE_Y };
-    let block_top = baseline - n * lh;
+    let block_top = look.block_top(texts.len(), hud_up);
     let ink = subtitle_ink(); // white unless the viewer picked a dimmer tone (track menu)
     let outline = theme::scrim_black(0.85);
+    let role = crate::text::FontRole::Caption;
     let p = Painter::root();
-    for (i, ln) in lines.iter().enumerate() {
-        let top = block_top + i as f32 * lh;
-        if let Ok(cs) = CString::new(ln.as_str()) {
-            // dark outline (4 offsets) then the bold caption in its tone — legible over any scene
-            for (dx, dy) in [(-2.0f32, 0.0f32), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-                p.text(cs.as_ptr(), cx + dx, top + 4.0 + dy, sz, outline, 1, 1);
-            }
-            p.text(cs.as_ptr(), cx, top + 4.0, sz, ink, 1, 1);
+    if let Some(alpha) = look.box_alpha {
+        let w = texts
+            .iter()
+            .map(|t| crate::text::text_width_role(role, t.as_ptr(), look.size, 0))
+            .fold(0.0, f32::max);
+        let r = Rect::new(
+            cx - w * 0.5 - CAPTION_BOX_PAD_X,
+            block_top,
+            w + CAPTION_BOX_PAD_X * 2.0,
+            texts.len() as f32 * look.pitch(),
+        );
+        p.rrect(r, CAPTION_BOX_RADIUS, CAPTION_BOX_RADIUS, theme::scrim_black(alpha));
+    }
+    for (i, text) in texts.iter().enumerate() {
+        let top = block_top + i as f32 * look.pitch() + 4.0;
+        // dark outline (4 offsets) then the caption in its tone — legible over any scene
+        for (dx, dy) in [(-2.0f32, 0.0f32), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+            p.text_role(role, text.as_ptr(), cx + dx, top + dy, look.size, outline, 1, 0);
+        }
+        p.text_role(role, text.as_ptr(), cx, top, look.size, ink, 1, 0);
+    }
+}
+
+/// How plain captions are drawn: the viewer's size, position and background steps, resolved to
+/// pixels. Styled (ASS) text carries its author's look and is libass's job.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CaptionLook {
+    size: i32,
+    /// 0 at the bottom edge, 1 at the top.
+    rise: f32,
+    /// The box behind the text, when the viewer asked for one.
+    box_alpha: Option<f32>,
+}
+
+/// One face size per size step: 3, 4, 5, 6 and 7 % of the screen height. `Normal` is Litefin's
+/// default, 54 px.
+const CAPTION_SIZES: [i32; crate::route::SUBTITLE_SCALE_STEPS as usize] = [32, 43, 54, 65, 76];
+const CAPTION_BOX_PAD_X: f32 = 20.0;
+const CAPTION_BOX_RADIUS: f32 = 10.0;
+/// The highest a caption block starts, with the transport down and with it up (clear of the title).
+const CAPTION_TOP_Y: f32 = 60.0;
+const CAPTION_TOP_HUD_Y: f32 = 220.0;
+/// The lowest a plain caption reaches with the transport up: over the play disc, whose top is 747.
+const CAPTION_CEIL_Y: f32 = 730.0;
+
+impl CaptionLook {
+    fn current() -> Self {
+        Self::of(
+            crate::route::subtitle_scale_step(),
+            crate::route::subtitle_position_step(),
+            crate::route::subtitle_background_step(),
+        )
+    }
+
+    fn of(scale: u8, position: u8, background: u8) -> Self {
+        Self {
+            size: CAPTION_SIZES[usize::from(scale).min(CAPTION_SIZES.len() - 1)],
+            rise: f32::from(position) / f32::from(crate::route::SUBTITLE_POSITION_STEPS - 1),
+            box_alpha: match background {
+                1 => Some(0.5),
+                2 => Some(1.0),
+                _ => None,
+            },
         }
     }
+
+    /// The vertical pitch of one line: the face plus leading.
+    fn pitch(self) -> f32 {
+        (self.size as f32 * 1.25).round()
+    }
+
+    fn block_top(self, lines: usize, hud_up: bool) -> f32 {
+        let h = lines as f32 * self.pitch();
+        let top = |base: f32| (base - h) + (CAPTION_TOP_Y - (base - h)) * self.rise;
+        let resting = top(SUB_BASE_Y);
+        if hud_up {
+            // clear of the title above and of the scrubber and tabs below
+            resting.max(CAPTION_TOP_HUD_Y).min(CAPTION_CEIL_Y - h)
+        } else {
+            resting
+        }
+    }
+
+    /// The Timing capsule's bottom y: over the tallest block this look can draw, or at the bottom
+    /// edge once the viewer has raised the captions off it. Never the live cue's own height, which
+    /// would make the capsule jump under a viewer's thumb mid-hold.
+    fn capsule_bottom(self) -> f32 {
+        if self.rise > 0.0 { SUB_BASE_Y } else { self.block_top(MAX_CAPTION_LINES, false) }
+    }
+}
+
+/// See [`CaptionLook::capsule_bottom`].
+pub(crate) fn capsule_bottom_y() -> f32 {
+    CaptionLook::current().capsule_bottom()
 }
 
 /// The ink both subtitle draws use this frame: the viewer's tone ([`crate::player::subtitle_tone`])
@@ -140,17 +222,8 @@ const SUB_BASE_Y: f32 = SCR_H - 100.0;
 const SUB_CEIL_Y: f32 = SCR_H - 300.0;
 
 /// The most caption lines [`draw_subtitle_message`] ever stacks (the rest of a longer cue is
-/// dropped), and the reason the Timing capsule's y is fixed rather than following the caption
-/// block (`ui::timing_capsule`, plan `subtitle-menu-capsule` §4): a live cue's line count changes
-/// frame to frame, and a capsule that tracked it would jump under a viewer's thumb mid-hold.
+/// dropped).
 const MAX_CAPTION_LINES: usize = 3;
-/// The vertical pitch of one caption line in [`draw_subtitle_message`] — its 36 px face plus
-/// leading.
-const CAPTION_LINE_PITCH: f32 = 48.0;
-/// The Timing capsule's bottom y — [`SUB_BASE_Y`] cleared by the tallest caption block this app
-/// ever draws ([`MAX_CAPTION_LINES`] at [`CAPTION_LINE_PITCH`]), so the capsule never overlaps
-/// even a three-line cue.
-pub(crate) const CAPSULE_BOTTOM_Y: f32 = SUB_BASE_Y - MAX_CAPTION_LINES as f32 * CAPTION_LINE_PITCH;
 
 /// Map a decoded image-subtitle rect from the stream's `cw`×`ch` authoring canvas onto the video
 /// rect — which is always the full panel here (the video track is authored 1920×1080; see the
@@ -343,14 +416,67 @@ impl SubtitleBitmaps {
 // scrubber (and title, and the bottom tab pills) left margin — the app's own, not a second copy of
 // it: this was a literal 90 and so stayed put when `MARGIN_X` moved to the overscan-safe 96
 const SB_X: f32 = crate::ui::consts::MARGIN_X;
+/// One clock's box: the reference draws the elapsed time and the total at the ends of the bar
+/// (`width: 110px` each, `gap: 32px`).
+const CLOCK_W: f32 = 110.0;
+const CLOCK_GAP: f32 = 32.0;
+/// Where the BAR starts: after the left clock and its gap. `sb_w`, `scrub_frac_x` and the grab
+/// band all read these two, so narrowing the bar for the clocks moves the hit-test with it.
+const SB_BAR_X: f32 = SB_X + CLOCK_W + CLOCK_GAP;
 pub(crate) const fn sb_w() -> f32 {
-    SCR_W - 2.0 * SB_X
+    SCR_W - 2.0 * SB_X - 2.0 * (CLOCK_W + CLOCK_GAP)
 }
 const SB_Y: f32 = SCR_H - 198.0;
 const SB_H: f32 = 8.0;
-const BTN_S: f32 = 64.0; // right-side control button size (mockup ≈ 68)
-const BTN_GAP: f32 = 22.0;
-const BTN_Y: f32 = SCR_H - 288.0;
+/// The playhead knob's radius: the reference's 28px disc.
+const KNOB_R: f32 = 14.0;
+/// A chapter mark's width: the reference's `3px` tick.
+const TICK_W: f32 = 3.0;
+/// The row's STAND-IN band: `ctrl_slot`'s height, the bottom tabs' pill height, and the 64px face
+/// a disc wore when the row was uniform. The row is NOT uniform any more (see the widths below),
+/// so this is the height of everything that takes the row's place, not of the discs themselves.
+const BTN_S: f32 = 64.0;
+/// **The player's own back disc**: the reference's 64px circle at the TOP-LEFT, `MARGIN_Y` of air
+/// above it — the same corner the Detail page puts its own disc in (`detail_layout::BACK_DISC`),
+/// and not the shared `CHIP_FRAME`, which parks a bar-less page's crumb at the top RIGHT beside
+/// where the clock goes.
+pub(crate) const fn back_disc_rect() -> Rect {
+    Rect::new(
+        crate::ui::consts::MARGIN_X,
+        crate::ui::consts::MARGIN_Y,
+        crate::ui::widgets::BACK_DISC_D,
+        crate::ui::widgets::BACK_DISC_D,
+    )
+}
+/// The title column: right of the back disc, with the reference's 28px of air.
+const TITLE_X: f32 = crate::ui::consts::MARGIN_X + crate::ui::widgets::BACK_DISC_D + 28.0;
+/// The draw-y that puts a run's capitals on the back disc's centre line: the title and the clock.
+fn top_line_y(sz: i32, bold: i32) -> f32 {
+    crate::text::text_vcenter_y(sz, bold, back_disc_rect().cy())
+}
+/// The kicker's top, under the title.
+fn kicker_y() -> f32 {
+    top_line_y(HUD_TITLE_SZ, 1) + 47.0
+}
+/// **The row's one centre line.** Every item is centred on it whatever its diameter, so a 108px
+/// Play disc and a 72px tool sit level rather than sharing a top edge.
+///
+/// It is 22px above where the old 64px band's centre sat, because the Play disc is 108 tall and
+/// has to clear the rail below: 108/2 + 26 of air lands its bottom edge 26px above `SB_Y`.
+const CTRL_CY: f32 = SCR_H - 278.0;
+const BTN_Y: f32 = CTRL_CY - BTN_S * 0.5;
+/// The reference's own widths: a 76px seek disc either side of a 108px Play disc, 76px chapter
+/// discs, and 72px tools. They are SQUARE, so a width is also that item's height.
+const W_SEEK: f32 = 76.0;
+const W_PLAY: f32 = 108.0;
+const W_CHAPTER: f32 = 76.0;
+const W_TOOL: f32 = 72.0;
+/// The gap inside the transport cluster (the reference's `gap: 14px`) and inside the tool cluster.
+const CLUSTER_GAP: f32 = 14.0;
+const TOOL_GAP: f32 = 12.0;
+/// How many items the row holds before the tool cluster: seek back, Play, seek forward, previous
+/// chapter, next chapter — always all five.
+const TRANSPORT_N: i32 = 5;
 
 // The control row, exported for `skip_pill` — while a marker is under the playhead the Skip button
 // STANDS IN for the two discs, and it has to land on exactly their row and right edge or the
@@ -365,13 +491,17 @@ pub(crate) const CTRL_Y: f32 = BTN_Y;
 /// track and `…` panels were aligned to the same 80 (`track_menu`/`more_menu`). All three moved onto
 /// `MARGIN_X` together on 2026-08-23 — they are one right edge by design, so they take one number.
 pub(crate) const CTRL_RIGHT: f32 = SCR_W - crate::ui::consts::MARGIN_X;
-/// How many control discs the row can hold: Play/Pause, Stop, Skip to next episode, Subtitles,
-/// Audio, More.
+/// How many items the row can hold: five transport discs (seek back, Play/Pause, seek forward,
+/// previous chapter, next chapter) and four tools (Skip to next episode, Subtitles, Audio, More).
 ///
-/// **The row is not a fixed size any more.** A movie, or the last episode of a series, has nowhere
-/// to skip to, so it draws five; [`ControlSlot::Discs { next: false }`] carries that as data and
+/// **There is no Stop disc.** Leaving the item is the remote's Back, one key everyone already has
+/// and one the row cannot improve on; a second control that did the same thing only spent a slot
+/// and read as a riskier way to do it (#519).
+///
+/// **The row is not a fixed size.** A movie, or the last episode of a series, has nowhere to skip
+/// to, so it draws eight; [`ControlSlot::Discs { next: false }`] carries that as data and
 /// [`disc_count`]/[`disc_action`] are the one place the resulting index order is written down.
-const BTN_N: i32 = 6;
+const BTN_N: i32 = 9;
 
 /// The CONTROL ROW's focus pop — one spring per item ([`crate::ui::widgets::CtlPop`]), so the
 /// control being left shrinks while the arriving one grows instead of both snapping.
@@ -513,10 +643,17 @@ pub(crate) const BTN_MORE: i32 = BTN_N - 1;
 /// [`disc_action`] is what the draw, the hit map, the focus cursor and `app::playback` all read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DiscAction {
+    /// Back ten seconds — one discrete hop, not a held rewind.
+    SeekBack,
     /// Toggles the transport: Play when paused, Pause when playing. The mark follows the state.
     PlayPause,
-    /// Leaves the item (back to wherever the player was entered from).
-    Stop,
+    /// Forward ten seconds. The pair straddles Play, as the reference draws it.
+    SeekForward,
+    /// The start of this chapter, or of the one before when already into it (see
+    /// [`chapter_target`]).
+    PrevChapter,
+    /// The start of the next chapter.
+    NextChapter,
     /// Starts the next episode. Only ever present when the queue has a successor.
     Next,
     Subtitles,
@@ -524,7 +661,7 @@ pub(crate) enum DiscAction {
     More,
 }
 
-/// How many discs this row holds: six on a series with another episode queued, five otherwise.
+/// How many discs this row holds: nine on a series with another episode queued, eight otherwise.
 pub(crate) const fn disc_count(next: bool) -> i32 {
     if next {
         BTN_N
@@ -533,21 +670,37 @@ pub(crate) const fn disc_count(next: bool) -> i32 {
     }
 }
 
+/// How many tools the right-hand cluster holds: Skip to next episode is the conditional one, so
+/// four with a successor and three without. The transport cluster is always [`TRANSPORT_N`].
+pub(crate) const fn tool_count(next: bool) -> i32 {
+    if next {
+        BTN_N - TRANSPORT_N
+    } else {
+        BTN_N - 1 - TRANSPORT_N
+    }
+}
+
 /// Which action disc `idx` performs. `next` shifts the whole row by one, because the skip disc is
 /// drawn FIRST: the three controls that leave or start playback sit together at the left of the
 /// row, and the three that open a panel keep the right edge they have always had.
 pub(crate) fn disc_action(idx: i32, next: bool) -> Option<DiscAction> {
-    const WITH_NEXT: [DiscAction; 6] = [
+    const WITH_NEXT: [DiscAction; 9] = [
+        DiscAction::SeekBack,
         DiscAction::PlayPause,
-        DiscAction::Stop,
+        DiscAction::SeekForward,
+        DiscAction::PrevChapter,
+        DiscAction::NextChapter,
         DiscAction::Next,
         DiscAction::Subtitles,
         DiscAction::Audio,
         DiscAction::More,
     ];
-    const NO_NEXT: [DiscAction; 5] = [
+    const NO_NEXT: [DiscAction; 8] = [
+        DiscAction::SeekBack,
         DiscAction::PlayPause,
-        DiscAction::Stop,
+        DiscAction::SeekForward,
+        DiscAction::PrevChapter,
+        DiscAction::NextChapter,
         DiscAction::Subtitles,
         DiscAction::Audio,
         DiscAction::More,
@@ -559,8 +712,10 @@ pub(crate) fn disc_action(idx: i32, next: bool) -> Option<DiscAction> {
     table.get(idx as usize).copied()
 }
 
-/// width the disc row occupies at its widest, the floor for anything replacing it
-pub(crate) const CTRL_ROW_W: f32 = BTN_N as f32 * BTN_S + (BTN_N as f32 - 1.0) * BTN_GAP;
+/// width the TOOL cluster occupies at its widest (five tools), the floor for anything replacing
+/// the row. The transport cluster is wider, but a stand-in replaces the row from its right edge —
+/// the tools' — and the Skip pill / Up Next pair live there.
+pub(crate) const CTRL_ROW_W: f32 = 5.0 * W_TOOL + 4.0 * TOOL_GAP;
 
 /// The shared control-row slot for anything that STANDS IN for the disc pair: right-aligned to the
 /// discs' own edge, and never narrower than the pair it replaces so the row does not visibly shrink
@@ -603,7 +758,7 @@ fn ctrl_slot_measure(label: &str, measure: &dyn crate::ui::machine::Measure) -> 
 /// separate if-chains, with nothing to keep them agreeing and nothing to test.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlSlot {
-    /// The ordinary transport row — Play/Pause, Stop, [Skip to next], Subtitles, Audio, More.
+    /// The ordinary transport row — Play/Pause, [Skip to next], Subtitles, Audio, More.
     ///
     /// `next` is whether the skip disc is in the row: only a series with another episode queued
     /// has one. It is DATA on the occupant rather than a sixth disc drawn dead on a movie, because
@@ -666,7 +821,7 @@ impl ControlSlot {
             return None;
         }
         Some(match self {
-            ControlSlot::Discs { .. } => disc_hit_rect(idx),
+            ControlSlot::Discs { next } => disc_rect(idx, next)?,
             ControlSlot::Skip(pr) => {
                 let w = ctrl_slot_w(row, pr.label(), measure);
                 Rect::new(CTRL_RIGHT - w, CTRL_Y, w, CTRL_H)
@@ -708,10 +863,21 @@ pub(crate) fn slot(ps: &crate::route::PlaybackSession, meta: crate::metadata::Me
     // server-marked credits segment is still skippable) or to the discs, and no synthetic tail is
     // invented for a card nobody will see.
     let has_next = crate::route::up_next(ps).is_some() && crate::route::up_next_offered();
+    let card = has_next && ps.sleep.choice() != crate::route::SleepChoice::EndOfVideo;
     // Server marker first; the synthesized tail only exists where credits DETECTION does not
     // (a feature of the server's paid tier). See `metadata::synthesized_tail_marker`.
-    let m = meta.active_marker(ps).or_else(|| meta.synthesized_tail_marker(ps, has_next));
-    slot_for(m, has_next)
+    let m = meta.active_marker(ps).or_else(|| meta.synthesized_tail_marker(ps, card));
+    slot_with(m, has_next, card)
+}
+
+/// [`slot_for`] where the Up Next card may be held back (`card`) while there is a next episode: the
+/// sleep timer set to the end of this video takes the card away and leaves the Next disc, whose
+/// press is still the viewer's own.
+fn slot_with(marker: Option<crate::metadata::Marker>, has_next: bool, card: bool) -> ControlSlot {
+    match slot_for(marker, card) {
+        ControlSlot::Discs { .. } => ControlSlot::Discs { next: has_next },
+        standin => standin,
+    }
 }
 
 /// PURE edge: has a stand-in just vanished OUT FROM UNDER the focus ring, so the ring has to go
@@ -1182,6 +1348,11 @@ pub(crate) const ELEM_SCRUB: u32 = 0;
 /// `+ 0..items()` for whatever occupies the row — the discs, the Skip pill, or both Up Next
 /// buttons, each at its own rect ([`ControlSlot::item_rect`]).
 pub(crate) const ELEM_ROW_BASE: u32 = 10;
+/// The scale of row item `i`: its focus spring's, or the small zoom of a control the pointer is
+/// over while focus is elsewhere.
+pub(crate) fn pointed_scale(pop: f32, focused: bool, pointed: Option<u32>, i: i32) -> f32 {
+    if !focused && pointed == Some(ELEM_ROW_BASE + i as u32) { pop * theme::DISC_FOCUS_SCALE } else { pop }
+}
 /// `+ 0..=1` — Info, then Chapters when the item has any.
 pub(crate) const ELEM_TAB_BASE: u32 = 20;
 /// `+ 0..actions().len()` — the failure read-out's row, one element per
@@ -1196,12 +1367,33 @@ pub(crate) const ELEM_FAILURE_END: u32 = ELEM_FAILURE_BASE + crate::ui::widgets:
 /// every control over the band outranks it (issue #162); it was `scrub_hit`'s own rectangle until phase 12 made
 /// the hit map the one thing that tests it.
 pub(crate) fn scrub_hit_rect() -> Rect {
-    Rect::new(SB_X, SCR_H - 270.0, sb_w(), 160.0)
+    Rect::new(SB_BAR_X, SCR_H - 270.0, sb_w(), 160.0)
 }
 
-/// One disc's rect — [`icon_hit`]'s own per-button geometry, exposed for registration.
-pub(crate) fn disc_hit_rect(idx: i32) -> Rect {
-    Rect::new(btn_x(idx), BTN_Y, BTN_S, BTN_S)
+/// **One item of the transport row, at the rect it is DRAWN at** — the one geometry the draw, the
+/// pointer hit-test, `Focusable::place` and the element registry all read.
+///
+/// The row has two pinned ends, exactly as the reference draws it: the TRANSPORT cluster is laid
+/// out leftwards from the app margin ([`SB_X`]) in fixed widths, and the TOOL cluster is laid out
+/// rightwards from [`CTRL_RIGHT`], so a movie's four tools and a series' five share one right edge
+/// instead of the whole row sliding. Everything is square and centred on [`CTRL_CY`].
+pub(crate) fn disc_rect(idx: i32, next: bool) -> Option<Rect> {
+    if idx < 0 || idx >= disc_count(next) {
+        return None;
+    }
+    let (x, d) = if idx < TRANSPORT_N {
+        const WIDTHS: [f32; TRANSPORT_N as usize] = [W_SEEK, W_PLAY, W_SEEK, W_CHAPTER, W_CHAPTER];
+        let mut x = SB_X;
+        for w in WIDTHS.iter().take(idx as usize) {
+            x += w + CLUSTER_GAP;
+        }
+        (x, WIDTHS[idx as usize])
+    } else {
+        let i = idx - TRANSPORT_N;
+        let right = CTRL_RIGHT - (tool_count(next) - 1 - i) as f32 * (W_TOOL + TOOL_GAP);
+        (right - W_TOOL, W_TOOL)
+    };
+    Some(Rect::new(x, CTRL_CY - d * 0.5, d, d))
 }
 
 /// **The control row's band at its floor width** ([`CTRL_ROW_W`]) — the row GROUP's extent only.
@@ -1212,7 +1404,11 @@ pub(crate) fn disc_hit_rect(idx: i32) -> Rect {
 /// left *Watch Credits* (drawn left of it) unclickable and made a click on *Next Episode* land on
 /// item 0, *Watch Credits* (issue #162's audit).
 pub(crate) fn ctrl_row_hit_rect() -> Rect {
-    Rect::new(CTRL_RIGHT - CTRL_ROW_W, CTRL_Y, CTRL_ROW_W, CTRL_H)
+    // **The whole row's extent, not the tool cluster's.** It is the focus GROUP's geometry — what
+    // the spatial map answers "which group is above/below the scrubber" with — and the row now
+    // runs from the app margin to the right edge. Sized on the TALLEST item, so the Play disc's
+    // ring counts as part of the row it visibly belongs to.
+    Rect::new(SB_X, CTRL_CY - W_PLAY * 0.5, CTRL_RIGHT - SB_X, W_PLAY)
 }
 
 /// One bottom tab's rect, matching the left-to-right layout [`draw_hud`] lays the pills out with.
@@ -1291,27 +1487,22 @@ fn draw_failed_readout(
     FailureReadout::now(ps).draw(p, focus, measure);
 }
 
-/// x of control button `idx`, left to right — see [`disc_action`] for what each one does.
-///
-/// The row is RIGHT-anchored — the LAST disc's edge is `CTRL_RIGHT` — so adding a button pushes
-/// the existing ones left instead of moving the row's right margin, which is what keeps the discs
-/// and every stand-in (`ctrl_slot`) sharing one edge.
-fn btn_x(idx: i32) -> f32 {
-    CTRL_RIGHT - BTN_S - (BTN_N - 1 - idx) as f32 * (BTN_S + BTN_GAP)
-}
-
 /// which control button a pointer at (cx,cy) is over, as its index in the row, or None. The single
 /// source of truth for the button rects, shared with draw_hud.
 ///
 /// `slot` is passed in rather than re-derived: while a stand-in owns the row the discs are not on
 /// screen, and a click in that band must not open a track menu the user cannot see.
 pub(crate) fn icon_hit(slot: ControlSlot, cx: f32, cy: f32) -> Option<i32> {
-    if !slot.is_discs() || cy < BTN_Y || cy > BTN_Y + BTN_S {
+    let ControlSlot::Discs { next } = slot else {
+        return None;
+    };
+    // The band is the TALLEST item's (the Play disc), so a click on the empty ring around a
+    // smaller disc still lands on the row it visibly belongs to.
+    if cy < CTRL_CY - W_PLAY * 0.5 || cy > CTRL_CY + W_PLAY * 0.5 {
         return None;
     }
-    (0..slot.items()).find(|&idx| {
-        let x = btn_x(idx);
-        cx >= x && cx <= x + BTN_S
+    (0..disc_count(next)).find(|&idx| {
+        disc_rect(idx, next).is_some_and(|r| cx >= r.x && cx <= r.x + r.w)
     })
 }
 
@@ -1329,25 +1520,27 @@ pub(crate) fn icon_hit(slot: ControlSlot, cx: f32, cy: f32) -> Option<i32> {
 /// vertically, which is why `PlayerScreen::handle_drag` never re-tests the hit once a click has
 /// seated the gesture.
 pub(crate) fn scrub_frac_x(mx: f32) -> f32 {
-    ((mx - SB_X) / sb_w()).clamp(0.0, 1.0)
+    ((mx - SB_BAR_X) / sb_w()).clamp(0.0, 1.0)
 }
 
-// ---- the rail carries NO marks ------------------------------------------------------------
-// Nothing is drawn on the scrubber but the track, the watched fill and the playhead. Two kinds of
-// mark have been tried here and both were removed, for the same reason and by the same judgement:
+// ---- the rail carries CHAPTER marks, and no segment bands --------------------------------
+// The scrubber draws the track, the watched fill, the playhead and a tick at every chapter start
+// (`draw_playbar`). Two judgements, kept apart because they were made for different reasons:
 //
-//   * chapter-boundary ticks — the rail reads cleaner as one continuous bar. The chapter LIST is
-//     the affordance (`ui/chapters_panel.rs`, off `metadata::playing_chapters()`).
-//   * intro/credits segment bands — removed 2026-08-04. They were `RAIL_MARKER`, white at 0.42
-//     against a 0.20 track, so a credits band on a feature film was a bright unlabelled patch
-//     floating near the right end of an otherwise empty rail. Reviewed cold on a screenshot it
-//     read as a RENDERING ARTIFACT, not as information, which is a complete failure of the thing.
-//
-// Neither loses anything: the Skip Intro / Skip Credits pill (`screens/player/skip_pill.rs`) is driven from
-// the very same `metadata::playing_markers()` and appears exactly when a marker is reachable, so
-// the band was decoration duplicating a control that already announces itself. Do not re-add
-// either as a "cheap win" — the marker data is already in memory, which is precisely what makes
-// drawing it tempting and still wrong.
+//   * chapter-boundary ticks are DRAWN, since the Litefin reference (`Reproductor.dc.html`) draws
+//     them: 3x20 at 70% white on every chapter start. This reverses the earlier "the rail reads
+//     cleaner as one continuous bar" call, and the reason it reverses is the redesign itself —
+//     the reference is the single source of truth for this screen and it puts the marks there.
+//     The chapter LIST (`ui/chapters_panel.rs`, off `metadata::playing_chapters()`) stays the
+//     scrubbing affordance; the ticks only show where a chapter begins.
+//   * intro/credits segment bands stay REMOVED (2026-08-04). They were `RAIL_MARKER`, white at
+//     0.42 against a 0.20 track, so a credits band on a feature film was a bright unlabelled
+//     patch floating near the right end of an otherwise empty rail. Reviewed cold on a
+//     screenshot it read as a RENDERING ARTIFACT, not as information, which is a complete
+//     failure of the thing. The Skip Intro / Skip Credits pill
+//     (`screens/player/skip_pill.rs`) is driven from the very same `metadata::playing_markers()`
+//     and appears exactly when a marker is reachable, so the band was decoration duplicating a
+//     control that already announces itself.
 
 /// draw a clock string centred on `cx` as ONE label box, clamped so it stays inside [lo, hi].
 /// (The old last-':'-anchor read visibly lopsided once the clock grew to H:MM:SS — "1:05" left of
@@ -1411,6 +1604,11 @@ pub(crate) const SCRUB_LOST_MS: u32 = 400; // holding but no repeat this long �
 
 /// Where a scrub target may legally land: never before zero, and never inside the last three
 /// seconds, which is a seek past the point the pipeline can prime from.
+/// **One seek hop, in ns.** The two seek discs move by this, and so does a remote FastForward or
+/// Rewind arriving over Play On: a phone's fast-forward and the transport's own disc are the same
+/// request, and a second copy of the number is how they end up disagreeing by a second.
+pub(crate) const SEEK_NUDGE_NS: i64 = 10_000_000_000;
+
 pub(crate) fn scrub_clamp_target(ns: i64, duration_ns: i64) -> i64 {
     let cap = duration_ns - 3_000_000_000;
     let ns = ns.max(0);
@@ -1424,6 +1622,15 @@ pub(crate) fn scrub_clamp_target(ns: i64, duration_ns: i64) -> i64 {
 /// The transport's dark ground: transparent at its top edge, `theme::scrim_black(0.86)` at the
 /// panel bottom, [`SCRIM_H`] tall. Drawn under every transport, the player's and the trailer's.
 pub(crate) fn draw_scrim(p: Painter, back_focused: bool) {
+    // The reference's TOP ramp (220px, 75% black at the edge). The title block moved up there, and
+    // over a bright frame a 36px white line with no ground under it is unreadable.
+    p.rect(
+        Rect::new(0.0, 0.0, SCR_W, 220.0),
+        0.0,
+        theme::scrim_black(0.75),
+        theme::scrim_black(0.0),
+        0.0,
+    );
     p.rect(
         Rect::new(0.0, SCR_H - SCRIM_H, SCR_W, SCRIM_H),
         0.0,
@@ -1431,46 +1638,133 @@ pub(crate) fn draw_scrim(p: Painter, back_focused: bool) {
         theme::scrim_black(0.86),
         0.0,
     );
-    crate::ui::widgets::draw_back_control(p, back_focused);
+    crate::ui::widgets::draw_back_control_at(p, back_focused, back_disc_rect());
+    // **The wall clock, top right**, as the reference draws it beside the back disc. The SAME
+    // source the chrome's bar-less clock reads (`ui::fmt`), so a page with the bar and a page
+    // without it cannot disagree about what time it is.
+    if let Some(min) = crate::ui::fmt::wall_minutes() {
+        let text = crate::ui::fmt::wall_clock(min);
+        if let Ok(cs) = CString::new(text.as_str()) {
+            p.text(
+                cs.as_ptr(),
+                SCR_W - crate::ui::consts::MARGIN_X,
+                top_line_y(theme::size::BODY, 0),
+                theme::size::BODY,
+                theme::TEXT_SECONDARY,
+                2,
+                0,
+            );
+        }
+    }
 }
 
-/// The line over a transport's display title. Non-owning `*const c_char`, the `Label` rule
+/// The line under a transport's display title. Non-owning `*const c_char`, the `Label` rule
 /// (`ui/CLAUDE.md`): keep the `CString` (or the session's fixed buffer) alive across the draw.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kicker {
     /// an episode's own address and name ("S1, E1 · Pilot"): primary ink, bold — it IS the
-    /// episode's title, with the show's name as the display title under it
+    /// episode's title, with the show's name as the display title over it
     Episode(*const std::os::raw::c_char),
     /// a context label (`metadata::context_label`: an extra's kind, a movie's route ctxline):
     /// secondary ink, regular — it only says what the display title is
     Context(*const std::os::raw::c_char),
 }
 
-/// The title block above the playbar: the [`Kicker`] line over the [`HUD_TITLE_SZ`] display
-/// title. (Apple-TV layout.)
+/// The title block at the TOP of the frame: the [`HUD_TITLE_SZ`] display title, level with the back
+/// disc, over the [`Kicker`] line, at the app's own margin. (Apple-TV layout.)
 pub(crate) fn draw_title(p: Painter, kicker: Kicker, title: *const std::os::raw::c_char) {
     let (text, ink, bold) = match kicker {
         Kicker::Episode(text) => (text, theme::TEXT_PRIMARY, 1),
         Kicker::Context(text) => (text, theme::TEXT_SECONDARY, 0),
     };
-    p.text(
-        text,
-        SB_X,
-        SCR_H - 312.0,
-        theme::size::CAPTION,
-        ink,
-        0,
-        bold,
-    );
-    p.text(
-        title,
-        SB_X,
-        SCR_H - 278.0,
-        HUD_TITLE_SZ,
-        theme::TEXT_PRIMARY,
-        0,
-        1,
-    );
+    // **The title belongs at the TOP of the frame**, which is where the reference puts it: the
+    // bottom of the player is the transport's now, and a 54px title down there collided with the
+    // left-aligned discs the moment the row stopped being right-anchored.
+    p.text(title, TITLE_X, top_line_y(HUD_TITLE_SZ, 1), HUD_TITLE_SZ, theme::TEXT_PRIMARY, 0, 1);
+    p.text(text, TITLE_X, kicker_y(), theme::size::CAPTION, ink, 0, bold);
+}
+
+/// **The chapter under the playhead**, as its index and the chapter — `None` before the first
+/// start, which is a position the server should never publish but a seek can produce.
+pub(crate) fn current_chapter<'a>(
+    chapters: &'a [crate::metadata::Chapter],
+    pos_ms: i64,
+) -> Option<(usize, &'a crate::metadata::Chapter)> {
+    chapters
+        .iter()
+        .enumerate()
+        .rfind(|(_, c)| c.start_ms <= pos_ms)
+}
+
+/// **Where a chapter hop lands**, in nanoseconds — the reference's own rule: back goes to the start
+/// of THIS chapter, or to the previous one's when the playhead is already at its very beginning
+/// (the last three seconds' worth of "I pressed it twice"). Forward goes to the next chapter's
+/// start, and nowhere past the last one. `None` when there are no chapters, or no chapter in that
+/// direction — a hop that cannot happen must not silently seek to zero.
+pub(crate) fn chapter_target(
+    chapters: &[crate::metadata::Chapter],
+    pos_ns: i64,
+    forward: bool,
+) -> Option<i64> {
+    let pos_ms = pos_ns / 1_000_000;
+    let (i, cur) = current_chapter(chapters, pos_ms)?;
+    if forward {
+        chapters.get(i + 1).map(|c| c.start_ms * 1_000_000)
+    } else if pos_ms - cur.start_ms < 3_000 && i > 0 {
+        Some(chapters[i - 1].start_ms * 1_000_000)
+    } else {
+        Some(cur.start_ms * 1_000_000)
+    }
+}
+
+/// The reference's line beside the transport cluster: `Termina a las HH:MM`, then the chapter
+/// playing now. Drawn ONLY while the discs own the row — a Skip pill or the Up Next pair takes the
+/// line's place along with everything else.
+///
+/// Both times come from the live transport (`playpos_ns`/`duration_ns`) and the household's OWN
+/// wall clock ([`crate::ui::fmt::wall_minutes`]), which is the same clock the top bar reads: an
+/// "ends at" that ignored the television's offset would be wrong by an hour and confident about it.
+fn draw_transport_copy(p: Painter, meta: crate::metadata::MetadataView<'_>) {
+    /// The reference's `margin-left: 24px` off the last chapter disc.
+    const COPY_GAP: f32 = 24.0;
+    const RUN_GAP: f32 = 16.0;
+    let mut x = SB_X
+        + (W_SEEK + CLUSTER_GAP)
+        + (W_PLAY + CLUSTER_GAP)
+        + (W_SEEK + CLUSTER_GAP)
+        + (W_CHAPTER + CLUSTER_GAP)
+        + W_CHAPTER
+        + COPY_GAP;
+    let y = CTRL_CY - crate::text::text_height(theme::size::LABEL, 0) * 0.5;
+    let remaining_ms = crate::player::duration_ns() / 1_000_000 - crate::player::playpos_ns() / 1_000_000;
+    if let Some(now_min) = crate::ui::fmt::wall_minutes() {
+        let at = crate::ui::fmt::ends_at(now_min, remaining_ms);
+        let text = crate::i18n::msg::widgets_player_ends_at(&at);
+        if let Ok(cs) = CString::new(text.as_str()) {
+            x += p.text(cs.as_ptr(), x, y, theme::size::LABEL, theme::TEXT_PRIMARY, 0, 0) + RUN_GAP;
+        }
+    }
+    let chapters = meta.playing_chapters();
+    if let Some((i, ch)) = current_chapter(chapters, crate::player::playpos_ns() / 1_000_000) {
+        // An untitled chapter has an address and nothing else; that IS the mockup's
+        // `Capítulo N · name` with the name the server did not send.
+        let text = if ch.title.is_empty() {
+            crate::i18n::msg::widgets_chapters_number(i as i64 + 1)
+        } else {
+            crate::i18n::msg::widgets_player_chapter_now(i as i64 + 1, &ch.title)
+        };
+        if let Ok(cs) = CString::new(text.as_str()) {
+            p.text(
+                cs.as_ptr(),
+                x,
+                y,
+                theme::size::CAPTION,
+                theme::TEXT_SECONDARY,
+                0,
+                0,
+            );
+        }
+    }
 }
 
 /// How the playhead is drawn — see [`draw_playbar`].
@@ -1489,27 +1783,40 @@ pub(crate) enum Knob {
 /// differently: the player route from its own scrub gesture, seek target and focus ring
 /// ([`Playbar::live`]), and the detail page's full-trailer transport from a preview session that
 /// has none of the three.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Playbar {
+// `Clone`/`Copy` only: the chapter slice is borrowed from the item's metadata, which implements
+// neither `PartialEq` nor `Debug`, and nothing compares or prints a `Playbar`.
+#[derive(Clone, Copy)]
+pub(crate) struct Playbar<'a> {
     /// the DISPLAYED playhead (a seek target, a scrub preview or the published position)
     pub(crate) pos_ns: i64,
     pub(crate) dur_ns: i64,
     pub(crate) knob: Knob,
     /// the state read-out beside the elapsed clock, from [`transport_mark`]
     pub(crate) mark: TransportMark,
+    /// The playhead is a live scrub (a seek preview is being dragged), so the bar is showing a
+    /// DESTINATION rather than the published position. The trickplay preview rides this: no scrub,
+    /// no thumbnail.
+    pub(crate) scrubbing: bool,
+    /// The trickplay thumbnail that answers this frame's scrub position, when one has arrived.
+    pub(crate) preview: Option<crate::ui::trickplay_preview::Preview>,
     /// drives the inline spinner's rotation
     pub(crate) now: u32,
+    /// **Every chapter's start, in ms**, for the marks on the rail. Empty for a transport with no
+    /// chapters (the trailer's), which draws none.
+    pub(crate) chapters: &'a [crate::metadata::Chapter],
 }
 
-impl Playbar {
+impl<'a> Playbar<'a> {
     /// The player route's bar: the live scrub preview and seek target over the published
-    /// playhead, the knob from the HUD's own focus ring, and the four-state read-out.
+    /// playhead, the knob from the HUD's own focus ring, the four-state read-out, and the chapter
+    /// marks.
     fn live(
         ps: &crate::route::PlaybackSession,
         busy: Busy,
         focus: i32,
         since_play_ms: Option<u32>,
         now: u32,
+        chapters: &'a [crate::metadata::Chapter],
     ) -> Self {
         let scrub = crate::player::TX.scrub_ns.load(Relaxed);
         // while a seek is loading, freeze the playhead at the target (no wobble through the reopen);
@@ -1549,19 +1856,64 @@ impl Playbar {
             dur_ns: transport.duration_ns,
             knob,
             mark: transport_mark(paused, busy, scrub >= 0, dispos, livepos, since_play_ms),
+            scrubbing: scrub >= 0,
+            preview: None,
             now,
+            chapters,
         }
     }
 }
 
+/// **Where a chapter's mark goes on the rail**, in screen x — `None` when it would say nothing.
+///
+/// A chapter that starts at 0 draws exactly on the bar's own origin, so it is skipped. A zero
+/// duration has no fraction to state either. Everything else is `start / duration` along the bar,
+/// CLAMPED: a server whose last chapter starts past the reported duration would otherwise draw a
+/// mark outside the rail.
+fn chapter_tick_x(start_ms: i64, dur_ns: i64, sx: f32, sw: f32) -> Option<f32> {
+    if start_ms <= 0 || dur_ns <= 0 {
+        return None;
+    }
+    let f = (start_ms as f64 * 1_000_000.0 / dur_ns as f64).clamp(0.0, 1.0) as f32;
+    Some(sx + sw * f)
+}
+
+/// Width of the scrub preview, in screen pixels. The tile is usually 320 px wide; scaling it to
+/// 240 keeps it a preview rather than a second poster and stays crisp on the 1080p canvas.
+const PREVIEW_W: f32 = 240.0;
+/// Gap between the preview's bottom edge and the rail's top edge.
+const PREVIEW_GAP: f32 = 16.0;
+
+/// Draw the trickplay still above the playhead: centred on it, clamped so it never leaves the
+/// rail, and lifted clear of the bar. `frac` is the same 0..1 the rail uses, so knob and picture
+/// cannot disagree.
+fn draw_scrub_preview(
+    p: Painter,
+    preview: crate::ui::trickplay_preview::Preview,
+    sx: f32,
+    sw: f32,
+    frac: f64,
+    sy: f32,
+) {
+    if preview.tex == 0 || preview.w == 0 || preview.h == 0 {
+        return;
+    }
+    let h = (PREVIEW_W * preview.h as f32 / preview.w as f32).round();
+    let cx = sx + sw * frac as f32;
+    let max_x = (sx + sw - PREVIEW_W).max(sx);
+    let x = (cx - PREVIEW_W / 2.0).clamp(sx, max_x).round();
+    let y = (sy - h - PREVIEW_GAP).round();
+    p.tex(preview.tex, Rect::new(x, y, PREVIEW_W, h), 4.0, [1.0, 1.0, 1.0, 1.0]);
+}
+
 /// The playbar: scrubber, playhead knob, elapsed/remaining clocks and the state read-out. The
 /// player HUD and the detail page's full-trailer transport both draw it, so the two cannot drift.
-pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn crate::ui::machine::Measure) {
+pub(crate) fn draw_playbar(p: Painter, bar: Playbar<'_>, measure: &dyn crate::ui::machine::Measure) {
     let e = hud_env();
     let white = theme::TEXT_PRIMARY;
     let dim = theme::TEXT_SECONDARY;
     let track = theme::RAIL_TRACK;
-    let sx = SB_X;
+    let sx = SB_BAR_X;
     let sw = sb_w();
     let sy = SB_Y;
     let sh = SB_H;
@@ -1573,18 +1925,30 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn crate::ui::ma
     } else {
         0.0
     };
-    // Trickplay thumbnail (issue #65) - the preview still that would sit ABOVE the playhead while
-    // scrubbing, fed from the scrub fraction `frac`. NOT drawn here: the data layer exists
-    // (Jellyfin `jellyfin::client::trickplay_info`), but drawing it needs (1) an async fetch plus
-    // a decode of the one frame, `/Videos/{id}/Trickplay/{width}/{index}.jpg`, which must not
-    // block this draw thread, and (2) a cached texture just above `(hx, sy)` shown only while
-    // `bar.knob` is `Held`. Until that lands the scrubber keeps its numeric clock only.
+    // Trickplay thumbnail (issue #463): the preview still that sits ABOVE the playhead while
+    // scrubbing, centred on it and clamped to the rail. The fetch and the decode happen on the
+    // preview worker; this draw only uploads (once per crossed thumbnail) and blits the texture
+    // that answers the CURRENT scrub position.
+    if bar.scrubbing {
+        if let Some(preview) = bar.preview {
+            draw_scrub_preview(p, preview, sx, sw, frac, sy);
+        }
+    }
     p.rect(Rect::new(sx, sy, sw, sh), sh * 0.5, track, track, 0.0);
     let fw = (sw as f64 * frac) as f32;
     if fw > sh * 0.5 {
-        p.rrect(Rect::new(sx, sy, fw, sh), sh * 0.5, 0.0, white);
+        p.rrect(Rect::new(sx, sy, fw, sh), sh * 0.5, 0.0, theme::accent());
     } else if fw > 0.0 {
-        p.rrect(Rect::new(sx, sy, fw, sh), fw * 0.5, 0.0, white);
+        p.rrect(Rect::new(sx, sy, fw, sh), fw * 0.5, 0.0, theme::accent());
+    }
+    // **A chapter's start is a mark on the rail**: the reference's 3x20 tick at 70% white, centred
+    // on the boundary and drawn OVER the fill so it reads in both states. The first chapter starts
+    // at 0 and would draw on the bar's own origin, where it says nothing.
+    let ink = [1.0f32, 1.0, 1.0, 0.7];
+    for ch in bar.chapters {
+        if let Some(x) = chapter_tick_x(ch.start_ms, dur, sx, sw) {
+            p.rect(Rect::new(x - TICK_W * 0.5, sy - 6.0, TICK_W, 20.0), 0.0, ink, ink, 0.0);
+        }
     }
     // playhead: a focus-glowing knob when the scrubber is focused, a plain knob while scrubbing,
     // else a thin tick.
@@ -1599,17 +1963,19 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn crate::ui::ma
             glow,
             0.0,
         );
+        // The reference's knob is a 28px white disc at every state; focus adds the glow around
+        // it, never a second size.
         p.rect(
-            Rect::new(hx - 11.0, cy - 11.0, 22.0, 22.0),
-            11.0,
+            Rect::new(hx - KNOB_R, cy - KNOB_R, KNOB_R * 2.0, KNOB_R * 2.0),
+            KNOB_R,
             white,
             white,
             0.0,
         );
     } else if bar.knob == Knob::Held {
         p.rect(
-            Rect::new(hx - 9.0, cy - 9.0, 18.0, 18.0),
-            9.0,
+            Rect::new(hx - KNOB_R, cy - KNOB_R, KNOB_R * 2.0, KNOB_R * 2.0),
+            KNOB_R,
             white,
             white,
             0.0,
@@ -1624,41 +1990,23 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn crate::ui::ma
         );
     }
 
-    // elapsed under the playhead (':' centered on the knob, clamped to the bar); remaining at the
-    // right — hidden once the moving elapsed label would overlap it (near the end of the movie).
-    let ty = sy + 30.0;
+    // **The two clocks sit at the ENDS of the bar**, the reference's own row: elapsed on the left,
+    // the item's total on the right, both on the bar's own line. They used to ride with the
+    // playhead, which is why the remaining clock needed a collision guard.
+    let ty = cy - crate::text::text_height(theme::size::CAPTION, 1) * 0.5;
     let (el_l, el_r) = draw_clock(
         p,
         &fmt_time(dispos, false),
-        hx,
+        SB_X + CLOCK_W * 0.5,
         ty,
         theme::size::CAPTION,
         white,
-        sx,
-        sx + sw,
+        SB_X,
+        SB_X + CLOCK_W,
         measure,
     );
-    let rem = fmt_time(dur - dispos, true);
-    // MEASURE the label, never estimate it. `chars * CAPTION * 0.52` was an Arial-calibrated
-    // constant guarding a real behaviour — the remaining clock hides before the moving elapsed
-    // clock can reach it — and it only ever worked because it over-estimated: under Arial it
-    // returned ~99.8px against a true ~85px. Under the shipped Inter that margin had already
-    // halved, and freezing tabular figures (which the clock's own template idiom requires, see
-    // `draw_clock`) widens numerals further, leaving about a pixel of slack. At that point the
-    // guard stops guarding and the two clocks can overlap near the end of a long item.
-    // Same '0'-template `draw_clock` uses, so the two agree by construction: with tabular figures
-    // the template's width IS the real string's width at every tick.
-    let rem_tmpl: String = rem
-        .chars()
-        .map(|c| if c.is_ascii_digit() { '0' } else { c })
-        .collect();
-    let rem_w = measure.width_str(&rem_tmpl, theme::size::CAPTION, true);
-    let rem_l = sx + sw - rem_w;
-    let rem_shown = el_r + 20.0 < rem_l;
-    if rem_shown {
-        if let Ok(cs) = CString::new(rem.as_str()) {
-            p.text(cs.as_ptr(), sx + sw, ty, theme::size::CAPTION, dim, 2, 0);
-        }
+    if let Ok(cs) = CString::new(fmt_time(dur, false).as_str()) {
+        p.text(cs.as_ptr(), SCR_W - SB_X, ty, theme::size::CAPTION, dim, 2, 0);
     }
     // transport state indicator just past the elapsed clock — the four-state READ-OUT resolved by
     // [`transport_mark`] (rewind / pause / fast-forward / play, plus the narrowed spinner), and
@@ -1708,7 +2056,9 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn crate::ui::ma
         // it is leaving. The right-hand placement still falls back to the left when the remaining
         // label or the screen edge crowds it, which is the case this branch was originally for.
         let need = (ink.1 - ink.0) * bs + 6.0;
-        let room_right = el_r + GAP + need < if rem_shown { rem_l - 8.0 } else { sx + sw };
+        // The right end of the bar now belongs to the TOTAL clock, so the mark clears that
+        // clock's own box instead of a remaining-time label it can no longer collide with.
+        let room_right = el_r + GAP + need < sx + sw;
         let on_left = mark == TransportMark::Rewind || !room_right;
         // Placed by ink on whichever side it lands: the trailing edge sits GAP before the clock's
         // left, or the leading edge GAP after the clock's right.
@@ -1748,6 +2098,9 @@ pub(crate) fn draw_hud(
     tab: i32,
     now: u32,
     transport: bool,
+    // Which transport disc the pointer is over, if any (#493). `None` = none; `draw_hud` gives
+    // that control its distinct pointed face, by element id.
+    pointed: Option<u32>,
     measure: &dyn crate::ui::machine::Measure,
     meta: crate::metadata::MetadataView<'_>,
     back_focused: bool,
@@ -1800,6 +2153,21 @@ pub(crate) fn draw_hud(
             if let Ok(title) = CString::new(n.title.clone()) {
                 draw_title(p, Kicker::Episode(kicker.as_ptr()), title.as_ptr());
             }
+        } else if let Some(n) = meta.now_playing() {
+            // **`Name (year)`**, the reference's own top line. The year is the server's; when it
+            // is missing the title is drawn as it came rather than as a dangling `()`.
+            let title = if n.year > 0 {
+                format!("{} ({})", n.title, n.year)
+            } else {
+                n.title.clone()
+            };
+            if let Ok(title) = CString::new(title) {
+                draw_title(
+                    p,
+                    Kicker::Context(crate::route::ctxline_cptr(ps)),
+                    title.as_ptr(),
+                );
+            }
         } else {
             draw_title(
                 p,
@@ -1812,10 +2180,10 @@ pub(crate) fn draw_hud(
         // keypress activates are the same value, not two derivations of it.
         match slot {
             ControlSlot::UpNext(_) => {
-                crate::ui::up_next::draw(ps, row, up, p, focus == 1, btn, now, measure);
+                crate::ui::up_next::draw(ps, row, up, p, focus == 1, btn, pointed, now, measure);
             }
             ControlSlot::Skip(pr) => {
-                crate::screens::player::skip_pill::draw(row, p, pr, focus == 1, measure);
+                crate::screens::player::skip_pill::draw(row, p, pr, focus == 1, pointed, measure);
             }
             ControlSlot::Discs { next } => {
                 // The Play/Pause disc's mark follows the live transport state. Read once, here, so
@@ -1825,6 +2193,7 @@ pub(crate) fn draw_hud(
                 for i in 0..disc_count(next) {
                     let pop = row.scale(i);
                     let icon = match disc_action(i, next) {
+                        Some(DiscAction::SeekBack) => crate::ui::icons::Icon::SeekBack,
                         Some(DiscAction::PlayPause) => {
                             if paused {
                                 crate::ui::icons::Icon::Play
@@ -1832,13 +2201,16 @@ pub(crate) fn draw_hud(
                                 crate::ui::icons::Icon::Pause
                             }
                         }
-                        Some(DiscAction::Stop) => crate::ui::icons::Icon::Stop,
+                        Some(DiscAction::SeekForward) => crate::ui::icons::Icon::SeekForward,
+                        Some(DiscAction::PrevChapter) => crate::ui::icons::Icon::ChapterBack,
+                        Some(DiscAction::NextChapter) => crate::ui::icons::Icon::ChapterNext,
                         Some(DiscAction::Next) => crate::ui::icons::Icon::SkipNext,
                         Some(DiscAction::Subtitles) => crate::ui::icons::Icon::Cc,
-                        Some(DiscAction::Audio) => crate::ui::icons::Icon::Audio,
-                        Some(DiscAction::More) | None => crate::ui::icons::Icon::More,
+                        Some(DiscAction::Audio) => crate::ui::icons::Icon::Note,
+                        Some(DiscAction::More) | None => crate::ui::icons::Icon::Gauge,
                     };
-                    TransportButton::new(i, Rect::new(btn_x(i), BTN_Y, BTN_S, BTN_S))
+                    let Some(frame) = disc_rect(i, next) else { continue };
+                    TransportButton::new(i, frame)
                         .icon(icon)
                         .focused(focus == 1 && btn == i)
                         // The whole control row stands on the VIDEO PLANE — see `ControlGround`. It is
@@ -1846,13 +2218,30 @@ pub(crate) fn draw_hud(
                         // unkeyed face legal: the picture is unreadable, but the ground under these
                         // discs is known to be dark.
                         .ground(ControlGround::Unkeyed)
+                        .pointed(pointed == Some(ELEM_ROW_BASE + i as u32))
                         .scale(pop)
                         .draw(&e, p);
                 }
+                draw_transport_copy(p, meta);
             }
         }
 
-        draw_playbar(p, Playbar::live(ps, busy, focus, row.since_play_ms(now), now), measure);
+        let mut bar = Playbar::live(ps, busy, focus, row.since_play_ms(now), now, meta.playing_chapters());
+        // Trickplay preview (issue #463): asked for while the playhead is a live scrub, answered
+        // from a worker, drawn only when the still on the GPU is the one THIS position maps to.
+        // The signed-in Jellyfin client is the only server whose sheets can be addressed here.
+        if bar.scrubbing
+            && crate::jellyfin::client().is_some()
+            && crate::route::cur_sid(ps) == crate::jellyfin::SERVER_ID
+        {
+            let item = crate::route::cur_rk(ps);
+            let ms = (bar.pos_ns / 1_000_000).max(0);
+            let source = crate::route::cur_media_source_id(ps);
+            let seq = crate::ui::trickplay_preview::request(&item, &source, ms);
+            crate::ui::trickplay_preview::prepare();
+            bar.preview = crate::ui::trickplay_preview::texture_for(seq);
+        }
+        draw_playbar(p, bar, measure);
     } // end `if transport`
 
     // bottom tabs as pills — Chapters only appears when the item actually has chapters
@@ -1873,6 +2262,7 @@ pub(crate) fn draw_hud(
             TabPill::new(cs.as_ptr(), theme::size::BODY, Rect::new(px, py, pw, ph))
                 .focused(focused)
                 .selected(selected)
+                .pointed(pointed == Some(ELEM_TAB_BASE + i as u32))
                 // Same row band, same ramp, same ground as the transport discs — everything the
                 // HUD draws stands on the video plane (`ControlGround`).
                 .ground(ControlGround::Unkeyed)
@@ -1893,7 +2283,7 @@ pub(crate) fn draw_hud(
 /// the audit is about here is the row's left edge and its BOTTOM, and both are font-independent.
 #[cfg(test)]
 pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
-    out.push(("player scrubber", Rect::new(SB_X, SB_Y, sb_w(), SB_H)));
+    out.push(("player scrubber", Rect::new(SB_BAR_X, SB_Y, sb_w(), SB_H)));
     out.push((
         "player control row",
         Rect::new(CTRL_RIGHT - CTRL_ROW_W, CTRL_Y, CTRL_ROW_W, CTRL_H),
@@ -1909,6 +2299,39 @@ pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_plain_caption_is_54_px_by_default_and_follows_the_three_settings() {
+        use super::CaptionLook as L;
+        let normal = L::of(crate::route::SUBTITLE_SCALE_FACTORY, 0, 0);
+        assert_eq!((normal.size, normal.box_alpha), (54, None));
+        assert_eq!(normal.block_top(1, false) + normal.pitch(), super::SUB_BASE_Y);
+        let sizes: Vec<i32> = (0..5).map(|s| L::of(s, 0, 0).size).collect();
+        assert!(sizes.windows(2).all(|w| w[0] < w[1]), "{sizes:?}");
+        let tops: Vec<f32> = (0..5).map(|p| L::of(2, p, 0).block_top(2, false)).collect();
+        assert!(tops.windows(2).all(|w| w[0] > w[1]), "{tops:?}");
+        assert_eq!(tops[4], super::CAPTION_TOP_Y);
+        assert_eq!(L::of(2, 0, 1).box_alpha, Some(0.5));
+        assert_eq!(L::of(2, 0, 2).box_alpha, Some(1.0));
+    }
+
+    #[test]
+    fn captions_clear_the_transport_and_the_timing_capsule_at_every_step() {
+        use super::CaptionLook as L;
+        for scale in 0..5 {
+            for position in 0..5 {
+                let look = L::of(scale, position, 0);
+                for lines in 1..=super::MAX_CAPTION_LINES {
+                    let h = lines as f32 * look.pitch();
+                    let up = look.block_top(lines, true);
+                    assert!(up >= 0.0 && up + h <= super::CAPTION_CEIL_Y, "{look:?} {lines}");
+                    let (top, bottom) = (look.block_top(lines, false), look.capsule_bottom());
+                    let capsule_top = bottom - crate::ui::timing_capsule::CAPSULE_H;
+                    assert!(top + h <= capsule_top || top >= bottom, "{look:?} {lines}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chapter_panel_retains_selection_without_borrowing_hud_focus() {
         assert_eq!(super::hud_tab_state(false, 2, 1, 1), (false, true));
         assert_eq!(super::hud_tab_state(false, 2, 1, 0), (false, false));
@@ -1921,6 +2344,49 @@ mod tests {
     use super::*;
     use crate::metadata::{Marker, MarkerKind};
     use crate::screens::player::skip_pill::SkipAction;
+
+    /// The sleep timer holds the card back and keeps the Next disc and the credits skip.
+    #[test]
+    fn a_held_back_card_leaves_the_next_disc_and_the_skip() {
+        let credits = Marker { kind: MarkerKind::Credits, start_ms: 0, end_ms: 1_000, final_seg: false };
+        assert!(matches!(slot_with(Some(credits), true, true), ControlSlot::UpNext(_)));
+        assert!(matches!(slot_with(Some(credits), true, false), ControlSlot::Skip(_)));
+        assert!(slot_with(None, true, false) == ControlSlot::Discs { next: true });
+        assert!(slot_with(None, false, false) == ControlSlot::Discs { next: false });
+    }
+
+    /// The back disc, the title and the clock share one centre line, and the kicker clears the title.
+    #[test]
+    fn the_title_and_the_clock_are_level_with_the_back_disc() {
+        for (sz, bold) in [(HUD_TITLE_SZ, 1), (theme::size::BODY, 0)] {
+            let (top, base) = crate::text::text_cap_band(sz, bold);
+            let centre = top_line_y(sz, bold) + (top + base) * 0.5;
+            assert!((centre - back_disc_rect().cy()).abs() < 0.5, "{sz}: {centre}");
+        }
+        let title_base = top_line_y(HUD_TITLE_SZ, 1) + crate::text::text_cap_band(HUD_TITLE_SZ, 1).1;
+        let kicker_top = kicker_y() + crate::text::text_cap_band(theme::size::CAPTION, 0).0;
+        assert!(kicker_top > title_base, "the kicker overlaps the title");
+    }
+
+    /// **A chapter's mark lands where that chapter starts**, and the two chapter starts that would
+    /// not say anything (the item's own origin, a rail with no length) draw nothing.
+    #[test]
+    fn a_chapter_mark_lands_at_its_start_and_the_origin_draws_none() {
+        let (sx, sw) = (100.0, 1000.0);
+        let dur = 600_000_000_000; // ten minutes in ns
+        assert_eq!(super::chapter_tick_x(0, dur, sx, sw), None, "chapter 1 starts at the origin");
+        assert_eq!(super::chapter_tick_x(300_000, 0, sx, sw), None, "no duration, no fraction");
+        assert_eq!(
+            super::chapter_tick_x(300_000, dur, sx, sw),
+            Some(sx + sw * 0.5),
+            "half way through the item is half way along the rail"
+        );
+        assert_eq!(
+            super::chapter_tick_x(900_000, dur, sx, sw),
+            Some(sx + sw),
+            "a start past the reported duration clamps to the rail's end"
+        );
+    }
 
     /// **The playbar's clocks come from ONE snapshot of the transport** (`player::readout`): the
     /// position, the duration and the pause state are read together, so a clock cannot state a
@@ -1958,7 +2424,7 @@ mod tests {
         crate::player::TX.paused.store(true, Relaxed);
 
         let ps = crate::route::PlaybackSession::default();
-        let bar = super::Playbar::live(&ps, super::Busy::None, 1, None, 0);
+        let bar = super::Playbar::live(&ps, super::Busy::None, 1, None, 0, &[]);
         assert_eq!(bar.pos_ns, 120_000_000_000, "the elapsed clock states the snapshot's playhead");
         assert_eq!(bar.dur_ns, 7_200_000_000_000, "…and the snapshot's duration beside it");
         assert!(
@@ -2008,54 +2474,56 @@ mod tests {
     const SW: f32 = 1000.0;
     const DUR: i64 = 1_000;
 
-    /// The disc row's geometry and its hit-test are ONE definition (`icon_hit` is documented as the
-    /// single source of the rects, shared with the draw), so the property worth asserting is that
-    /// they agree: every disc's own centre must hit-test back to that disc. Added when the row grew
-    /// a third disc — the `…` overflow — because the previous shape hard-coded two positions and a
-    /// `(0..2)` scan, and a third button that draws but cannot be clicked is exactly the kind of
-    /// half-wired control this file's `ControlSlot` note exists to prevent.
-    ///
-    /// Both widths are walked: a movie's five discs and a series' six. The count is the row's own
-    /// (`ControlSlot::items`), so a hit map that scanned a constant would pass on the wide row and
-    /// silently answer past the last disc on the narrow one.
+    /// The row's geometry and its hit-test are ONE definition (`disc_rect` is documented as the
+    /// single source of the rects), so the property worth asserting is that they agree: every
+    /// item's own centre must hit-test back to that item. Both widths are walked — a movie's nine
+    /// items and a series' ten — because the count is the row's own (`ControlSlot::items`), and a
+    /// hit map that scanned a constant would pass on the wide row and silently answer past the last
+    /// item on the narrow one.
     #[test]
     fn every_disc_hit_tests_back_to_itself() {
-        let cy = BTN_Y + BTN_S * 0.5;
         for next in [false, true] {
             let slot = ControlSlot::Discs { next };
             for i in 0..slot.items() {
-                let cx = btn_x(i) + BTN_S * 0.5;
-                assert_eq!(icon_hit(slot, cx, cy), Some(i), "disc {i} centre, next={next}");
+                let r = disc_rect(i, next).expect("a drawn item has a rect");
+                assert_eq!(
+                    icon_hit(slot, r.x + r.w * 0.5, r.y + r.h * 0.5),
+                    Some(i),
+                    "item {i} centre, next={next}"
+                );
             }
         }
     }
 
     /// **The row's order, which three surfaces read**: the draw, the hit map and the OK handler.
-    /// Play/Pause is first because it is the one disc a viewer reaches for without looking, the
-    /// skip disc sits beside it, and the three that open a panel keep the right edge they had
-    /// before the transport controls arrived.
+    /// The reference's transport cluster leads (seek back, Play, seek forward, previous chapter,
+    /// next chapter), then the tools close on the right edge with the panel discs LAST, which is
+    /// what keeps Subtitles/Audio/`…` on `CTRL_RIGHT` when the conditional skip disc comes and
+    /// goes.
     #[test]
-    fn the_disc_row_puts_the_transport_controls_first_and_keeps_the_panel_discs_right() {
+    fn the_disc_row_puts_the_transport_cluster_first_and_keeps_the_panel_discs_right() {
         use DiscAction::*;
-        assert_eq!(disc_count(false), 5);
-        assert_eq!(disc_count(true), 6);
+        assert_eq!(disc_count(false), 8);
+        assert_eq!(disc_count(true), 9);
+        assert_eq!(tool_count(false), 3);
+        assert_eq!(tool_count(true), 4);
         assert_eq!(
             (0..disc_count(false)).map(|i| disc_action(i, false).unwrap()).collect::<Vec<_>>(),
-            vec![PlayPause, Stop, Subtitles, Audio, More],
-            "a movie: no disc to skip to"
+            vec![SeekBack, PlayPause, SeekForward, PrevChapter, NextChapter, Subtitles, Audio, More],
+            "a movie: no disc to skip to, and no Stop: Back leaves the player"
         );
         assert_eq!(
             (0..disc_count(true)).map(|i| disc_action(i, true).unwrap()).collect::<Vec<_>>(),
-            vec![PlayPause, Stop, Next, Subtitles, Audio, More],
+            vec![SeekBack, PlayPause, SeekForward, PrevChapter, NextChapter, Next, Subtitles, Audio, More],
             "a series with another episode queued"
         );
         // Past the last disc there is no action, on either width — the OK handler falls through to
         // a no-op rather than acting on an index the row never drew.
-        assert_eq!(disc_action(5, false), None);
-        assert_eq!(disc_action(6, true), None);
+        assert_eq!(disc_action(8, false), None);
+        assert_eq!(disc_action(10, true), None);
         assert_eq!(disc_action(-1, true), None);
-        // The panel discs are the LAST three whatever the width, which is what keeps them on
-        // `CTRL_RIGHT`: the row is right-anchored, so an insertion on the right would move them.
+        // The panel discs are the LAST three whatever the width, and they are TOOLS: the row is
+        // anchored at both ends, so an insertion in the middle would move them off that edge.
         for next in [false, true] {
             let n = disc_count(next);
             assert_eq!(disc_action(n - 1, next), Some(More));
@@ -2064,78 +2532,94 @@ mod tests {
         }
     }
 
-    /// The row is right-anchored and does not overlap itself: the LAST disc ends exactly at
-    /// `CTRL_RIGHT`, each disc sits a full `BTN_GAP` clear of its neighbour, and the whole span is
-    /// `CTRL_ROW_W` — which is the floor `ctrl_slot` gives a stand-in, so a drifting span would
-    /// silently let the Skip pill shrink the row.
+    /// **Both ends are pinned and one line is shared.** The transport cluster starts at the app
+    /// margin in the reference's widths; the tool cluster ends at `CTRL_RIGHT`; every item is
+    /// square and centred on `CTRL_CY`; and the 108px Play disc — the tallest, and the reason
+    /// `CTRL_CY` sits where it does — clears the rail below it. A row that shared a TOP edge
+    /// instead would drop the Play disc onto the scrubber.
     #[test]
-    fn the_disc_row_is_right_anchored_and_spans_ctrl_row_w() {
-        assert_eq!(
-            btn_x(BTN_N - 1) + BTN_S,
-            CTRL_RIGHT,
-            "last disc must end at the row's edge"
-        );
-        for i in 1..BTN_N {
-            assert_eq!(
-                btn_x(i) - (btn_x(i - 1) + BTN_S),
-                BTN_GAP,
-                "gap before disc {i}"
-            );
+    fn the_row_pins_its_two_ends_and_its_play_disc_clears_the_rail() {
+        assert_eq!(disc_rect(0, false).unwrap().x, SB_X, "the row starts at the app margin");
+        for i in 1..TRANSPORT_N {
+            let (a, b) = (disc_rect(i - 1, false).unwrap(), disc_rect(i, false).unwrap());
+            assert_eq!(b.x - (a.x + a.w), CLUSTER_GAP, "gap before item {i}");
         }
-        assert_eq!(
-            CTRL_RIGHT - btn_x(0),
-            CTRL_ROW_W,
-            "drawn span vs the stand-in floor"
+        for next in [false, true] {
+            let last = disc_rect(disc_count(next) - 1, next).unwrap();
+            assert_eq!(last.x + last.w, CTRL_RIGHT, "the tools end at the row's edge");
+            for i in (TRANSPORT_N + 1)..disc_count(next) {
+                let (a, b) = (disc_rect(i - 1, next).unwrap(), disc_rect(i, next).unwrap());
+                assert_eq!(b.x - (a.x + a.w), TOOL_GAP, "tool gap before item {i}, next={next}");
+            }
+            for i in 0..disc_count(next) {
+                let r = disc_rect(i, next).unwrap();
+                assert_eq!(r.y + r.h * 0.5, CTRL_CY, "item {i} on the row's centre line");
+            }
+        }
+        let play = disc_rect(1, false).unwrap();
+        assert_eq!((play.w, play.h), (W_PLAY, W_PLAY), "Play is the big disc");
+        assert!(
+            play.y + play.h <= SB_Y - 20.0,
+            "the Play disc must clear the rail: its bottom is {} and the rail starts at {SB_Y}",
+            play.y + play.h
         );
+    }
+
+    /// **A chapter hop lands on a chapter's own start, and nowhere when there is no chapter in
+    /// that direction.** The back disc is the reference's rule: into a chapter it goes to that
+    /// chapter's start, and the second press — once the playhead is already at the very beginning —
+    /// goes to the previous one. Forward at the last chapter does NOT seek: a disc that cannot do
+    /// its job must do nothing, not jump to zero.
+    #[test]
+    fn a_chapter_hop_lands_on_a_start_and_nowhere_past_the_ends() {
+        let ch = |start_ms: i64| crate::metadata::Chapter {
+            index: 1,
+            start_ms,
+            title: String::new(),
+            thumb: String::new(),
+        };
+        let chs = [ch(0), ch(60_000), ch(120_000)];
+        assert_eq!(chapter_target(&chs, 0, false), Some(0), "at the first start it stays there");
+        assert_eq!(chapter_target(&chs, 30_000_000_000, false), Some(0), "into chapter 1");
+        assert_eq!(chapter_target(&chs, 61_000_000_000, false), Some(0), "1s into chapter 2, so the one before");
+        assert_eq!(chapter_target(&chs, 65_000_000_000, false), Some(60_000_000_000), "5s into chapter 2, so its own start");
+        assert_eq!(chapter_target(&chs, 65_000_000_000, true), Some(120_000_000_000));
+        assert_eq!(chapter_target(&chs, 130_000_000_000, true), None, "nowhere past the last chapter");
+        assert_eq!(chapter_target(&[], 1_000_000_000, true), None, "no chapters at all");
     }
 
     /// A point in the row's band but in a GAP, or past either end, belongs to no disc — the click
     /// path falls through to the scrubber there, so a gap that answered `Some` would open a track
-    /// menu from a press on empty chrome.
+    /// menu from a press on empty chrome. The vertical band is the TALLEST item's, so the ring
+    /// around a small disc still belongs to the row it visibly sits in.
     #[test]
     fn gaps_and_the_row_ends_belong_to_no_disc() {
-        let cy = BTN_Y + BTN_S * 0.5;
-        assert_eq!(
-            icon_hit(ControlSlot::Discs { next: false }, btn_x(0) - 1.0, cy),
-            None,
-            "left of the row"
-        );
-        assert_eq!(
-            icon_hit(ControlSlot::Discs { next: false }, CTRL_RIGHT + 1.0, cy),
-            None,
-            "right of the row"
-        );
-        for i in 1..disc_count(false) {
-            let mid = btn_x(i) - BTN_GAP * 0.5;
+        let slot = ControlSlot::Discs { next: false };
+        let first = disc_rect(0, false).unwrap();
+        assert_eq!(icon_hit(slot, first.x - 1.0, CTRL_CY), None, "left of the row");
+        assert_eq!(icon_hit(slot, CTRL_RIGHT + 1.0, CTRL_CY), None, "right of the row");
+        for i in 1..TRANSPORT_N {
+            let (a, b) = (disc_rect(i - 1, false).unwrap(), disc_rect(i, false).unwrap());
             assert_eq!(
-                icon_hit(ControlSlot::Discs { next: false }, mid, cy),
+                icon_hit(slot, (a.x + a.w + b.x) * 0.5, CTRL_CY),
                 None,
-                "gap before disc {i}"
+                "gap before item {i}"
             );
         }
-        // and the band itself is bounded vertically
-        let cx = btn_x(0) + BTN_S * 0.5;
-        assert_eq!(
-            icon_hit(ControlSlot::Discs { next: false }, cx, BTN_Y - 1.0),
-            None,
-            "above the row"
-        );
-        assert_eq!(
-            icon_hit(ControlSlot::Discs { next: false }, cx, BTN_Y + BTN_S + 1.0),
-            None,
-            "below the row"
-        );
+        let cx = first.x + first.w * 0.5;
+        assert_eq!(icon_hit(slot, cx, CTRL_CY - W_PLAY * 0.5 - 1.0), None, "above the row");
+        assert_eq!(icon_hit(slot, cx, CTRL_CY + W_PLAY * 0.5 + 1.0), None, "below the row");
     }
 
     /// While a stand-in owns the row the discs are not on screen, so nothing in that band may
     /// report a disc — the rule `icon_hit`'s `slot` parameter exists for.
     #[test]
     fn a_stand_in_owning_the_row_hides_every_disc_from_the_hit_test() {
-        let cy = BTN_Y + BTN_S * 0.5;
         let slot = slot_for(Some(marker(MarkerKind::Intro, false)), false);
         for i in 0..BTN_N {
+            let r = disc_rect(i, true).unwrap();
             assert_eq!(
-                icon_hit(slot, btn_x(i) + BTN_S * 0.5, cy),
+                icon_hit(slot, r.x + r.w * 0.5, r.y + r.h * 0.5),
                 None,
                 "disc {i} under a stand-in"
             );
@@ -2574,7 +3058,7 @@ mod tests {
             &[A::Repair, A::Back],
         ];
         let mut out = Vec::new();
-        for language in [Preference::En, Preference::Es, Preference::Be] {
+        for &language in Preference::ALL {
             let _guard = language_on_this_thread_for_test(language);
             for row in rows {
                 let labels: Vec<&'static std::ffi::CStr> = row.iter().map(|a| failure_action_label(*a)).collect();
@@ -2597,7 +3081,7 @@ mod tests {
         use crate::fontcov::advances::{ShippedMeasure, HEADROOM};
         use crate::i18n::{language_on_this_thread_for_test, msg, Preference};
         let mut out = Vec::new();
-        for language in [Preference::En, Preference::Es, Preference::Be] {
+        for &language in Preference::ALL {
             let _guard = language_on_this_thread_for_test(language);
             for s in [msg::widgets_verdict_forced_no_original(), msg::widgets_verdict_forced_container(),
                 msg::widgets_verdict_forced_video(), msg::widgets_verdict_forced_audio(),

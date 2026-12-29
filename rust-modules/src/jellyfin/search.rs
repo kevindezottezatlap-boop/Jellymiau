@@ -29,8 +29,8 @@ use crate::search::{Item, Kind, Projection, TagHit};
 ///
 /// The people fetch failing degrades its shelf to empty rather than failing the query — see
 /// [`JfClient::search_people`].
-pub(crate) fn search(c: &JfClient, terms: &str, limit: i64) -> Option<Projection> {
-    let res = c.search_media(terms, limit)?;
+pub(crate) fn search(c: &JfClient, terms: &str, limit: i64, include_types: Option<&str>) -> Option<Projection> {
+    let res = c.search_media(terms, limit, include_types)?;
     let mut out: Projection = Default::default();
     for it in &res.items {
         match it.kind.as_str() {

@@ -1,0 +1,9 @@
+{
+  "expected": "0x4044cdc202cb3900",
+  "first_frame": 1,
+  "from_state_fp": 4681595154773872401,
+  "got": "0xf6d622eaf02903ad",
+  "preceding_event_kinds": [],
+  "reason": "The profile chip is published in the order it is drawn, last in the bar, so RIGHT from Search reaches it and LEFT stops at Home (#718).",
+  "to_state_fp": 4681595154773872401
+}

@@ -90,6 +90,10 @@ pub(crate) fn movie_from_dto_source(
     let (vcodec, acodec) = selected_source
         .map(|source| codecs_in_source(source))
         .unwrap_or_else(|| codecs(it));
+    // The quality chip's frame: the SELECTED file's first video stream, or the payload's first
+    // source. Zero when the server sent no `MediaSources` (a hub asked without them), which the
+    // badge reads as "no claim".
+    let (width, height) = video_frame(selected_source, it);
     let blur = blur_corners(it);
 
     Some(CatalogMovie {
@@ -98,6 +102,9 @@ pub(crate) fn movie_from_dto_source(
         title: it.name.clone(),
         year: it.year.unwrap_or(0) as c_int,
         rating: it.official_rating.clone().unwrap_or_default(),
+        genres: it.genres.clone(),
+        width,
+        height,
         aired: String::new(),
         dur_ns,
         // The MediaSource id is what phase 3's PlaybackInfo is addressed by; with no sources in
@@ -134,12 +141,20 @@ pub(crate) fn movie_from_dto_source(
         child_count: 0,
         unwatched,
         watched,
+        favorite: it.user_data.as_ref().is_some_and(|ud| ud.is_favorite),
+        streams: super::detail::stream_counts(it),
     })
 }
 
 /// `/Items/{id}/Images/{kind}` with the server's cache tag when the payload named one. An image
 /// the server says does not exist becomes an EMPTY path — the poster store already treats "" as
 /// "no art", and requesting a nonexistent image would burn a worker on a 404 per tile.
+/// An item's Primary image path, or empty when it has none — for the listing tiles (genres,
+/// studios) that are not catalog items of their own.
+pub(crate) fn primary_image_path(it: &BaseItemDto) -> String {
+    image_path(it, "Primary", it.image_tags.get("Primary"))
+}
+
 fn image_path(it: &BaseItemDto, kind: &str, tag: Option<&String>) -> String {
     match tag {
         Some(t) => format!("/Items/{}/Images/{kind}?tag={t}", it.id),
@@ -193,6 +208,20 @@ pub(crate) fn codecs(it: &BaseItemDto) -> (String, String) {
         }
     }
     (v, a)
+}
+
+/// The frame of the file this row would play: its first `Video` stream's width and height.
+fn video_frame(selected: Option<&super::dto::MediaSourceDto>, it: &super::dto::BaseItemDto)
+    -> (c_int, c_int) {
+    let frame = |source: &super::dto::MediaSourceDto| {
+        source.streams.iter().find(|stream| stream.kind == "Video").map(|stream| {
+            (stream.width.unwrap_or(0) as c_int, stream.height.unwrap_or(0) as c_int)
+        })
+    };
+    selected
+        .and_then(frame)
+        .or_else(|| it.media_sources.as_ref().and_then(|sources| sources.first()).and_then(frame))
+        .unwrap_or((0, 0))
 }
 
 fn codecs_in_source(source: &super::dto::MediaSourceDto) -> (String, String) {

@@ -37,6 +37,14 @@ pub(crate) enum Playstate {
     PlayPause,
     Stop,
     Seek(u64),
+    /// A ten-second hop, the same one the transport's two seek discs make.
+    Rewind,
+    FastForward,
+    /// A chapter hop. Jellyfin names these for a queue this client does not have; the nearest
+    /// thing an item has is its chapter list, which is also what the HUD's two chapter discs
+    /// move through, so a phone's skip lands where the remote's skip would.
+    PreviousTrack,
+    NextTrack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +132,12 @@ fn parse_playstate(data: Option<&Value>) -> Result<Option<Action>, ProtocolError
                 .ok_or(ProtocolError::PositionOverflow)?;
             Playstate::Seek(position)
         }
+        "Rewind" => Playstate::Rewind,
+        "FastForward" => Playstate::FastForward,
+        "PreviousTrack" => Playstate::PreviousTrack,
+        "NextTrack" => Playstate::NextTrack,
+        // The nine names above are the whole of Jellyfin's PlaystateCommand. Anything else is a
+        // newer server than this build knows, and is dropped rather than guessed at.
         _ => return Ok(None),
     };
     Ok(Some(Action::Playstate(state)))
@@ -190,8 +204,4 @@ fn optional_i32(value: Option<&Value>) -> Result<Option<i32>, ProtocolError> {
     }
 }
 
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-}
+use crate::jellyfin::valid_id;

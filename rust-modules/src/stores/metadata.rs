@@ -4,7 +4,7 @@
 //! **The Detail store's read/write contract, frozen for restructure phase 7** (spec §13: "7a read/
 //! write split of `DetailView`" — this module IS that split; the split is a DOCUMENTED BOUNDARY
 //! over `crate::metadata`'s existing functions, not a rewrite of them). This is the barrier: every
-//! other phase-7 package (the Detail/Person/Filmography screens, their reconcile ladders) builds
+//! other phase-7 package (the Detail/Person screens, their reconcile ladders) builds
 //! against what is written here rather than re-deciding it, exactly as `docs/stores-as-machines.md`
 //! is the contract every other store's migration already builds against.
 //!
@@ -131,8 +131,8 @@
 //! screens share (one `NavStack<H, T>` holds every `Entry<H>`, so it cannot carry a different
 //! concrete memory type per screen). `Screen<H>::memory_at(focus)` receives the engine's current
 //! focus at request-time capture. `AppHost::Memory` is `screens::registry::PageMemory`; Detail
-//! contributes `DetailMemory`, containing its `Spot` and stable item-key registry. Person and
-//! Filmography contribute their own identity/return payloads. The container hashes these even
+//! contributes `DetailMemory`, containing its `Spot` and stable item-key registry. Person
+//! contributes its own identity/return payload. The container hashes these even
 //! after eviction, and delivers `RestoreMemory` before `Enter(Restored)` for both live and
 //! remounted bodies. Hosts without screen-specific state still use `()`.
 //! `a_detail_return_names_the_item_that_was_mounted` is unaffected by any of this — it graded
@@ -232,6 +232,15 @@ pub(crate) enum MetadataCmd {
     /// **The local intros** (#370): read the clips the Local Intros plugin would play before this
     /// item. Read-only, and asked once per mount by the pre-playback window.
     IntrosLoad { sid: ServerId, rk: String },
+    /// **The playing item's subtitle list, re-read.** A provider download is ACCEPTED by the server
+    /// and indexed later, so the record the track menu reads is stale the moment the POST returns.
+    /// `source` is the played version (`route::cur_media_source`): one item's versions carry
+    /// separate stream lists, and reading the first source's list would republish another file's.
+    RefreshPlayingSubs {
+        sid: ServerId,
+        rk: String,
+        source: String,
+    },
 }
 
 /// One Metadata owner: logical state, the worker adapter every current fetch captures, and
@@ -326,7 +335,8 @@ impl MetadataStore {
         let identify = self.pump_identify(gate);
         let images = self.pump_images(gate);
         let intros = self.pump_intros(gate);
-        detail || season || alt || identify || images || intros
+        let subs = self.pump_playing_subs(gate);
+        detail || season || alt || identify || images || intros || subs
     }
 
     /// The async detail landing alone — `app/run.rs`'s own call site, pumped before season.
@@ -371,6 +381,18 @@ impl MetadataStore {
     /// download's verdict.
     pub(crate) fn pump_images(&mut self, gate: &crate::ui::landgate::Gate) -> bool {
         let changed = crate::metadata::pump_images(&mut self.state, &self.adapter, gate);
+        if changed { self.bump(); }
+        changed
+    }
+
+    /// The items whose artwork the server has just replaced.
+    pub(crate) fn take_changed_images(&mut self) -> Vec<String> {
+        crate::metadata::take_changed_images(&self.state, &self.adapter)
+    }
+
+    /// The playing item's subtitle list, re-read after a provider download was accepted.
+    pub(crate) fn pump_playing_subs(&mut self, gate: &crate::ui::landgate::Gate) -> bool {
+        let changed = crate::metadata::pump_playing_subs(&mut self.state, &self.adapter, gate);
         if changed { self.bump(); }
         changed
     }

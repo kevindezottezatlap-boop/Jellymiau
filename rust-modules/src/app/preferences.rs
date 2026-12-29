@@ -53,9 +53,57 @@ pub(super) fn execute(command: PreferenceCmd) {
                 crate::ui::idle::invalidate();
             });
         }
+        PreferenceCmd::StillWatching { episodes, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_still_watching(episodes));
+                crate::ui::idle::invalidate();
+            });
+        }
         PreferenceCmd::MarkerPolicy { policy, reply } => {
             let _ = crate::storage_worker::submit_retained(move || {
                 let _ = reply.send(crate::route::set_marker_policy(policy));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::TextScale { step, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_text_scale(step));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::CardLabels { mode, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_card_labels(mode));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::BackdropBlur { on, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_backdrop_blur(on));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::ShowClock { on, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_show_clock(on));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::TrailerAutoplay { on, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_trailer_autoplay(on));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::Theme { index, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_theme_index(index));
+                crate::ui::idle::invalidate();
+            });
+        }
+        PreferenceCmd::Accent { index, reply } => {
+            let _ = crate::storage_worker::submit_retained(move || {
+                let _ = reply.send(crate::route::set_accent_index(index));
                 crate::ui::idle::invalidate();
             });
         }

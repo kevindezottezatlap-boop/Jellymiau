@@ -41,17 +41,34 @@ fn mounting_the_surface_names_its_root_page() {
 /// "no están los ajustes como el mockup"; the Interface group went when the language became the
 /// television's and the licence and About documents stayed in the repository.
 #[test]
-fn the_root_is_the_mockups_one_page_of_three_groups() {
+fn the_root_is_the_mockups_seven_sections_one_at_a_time() {
     let _g = crate::testlock::serial();
     let _sess = scratch_session("jellyfin-root-rows");
-    let root = RootPage::new(EntryId(0));
-    let headers: Vec<&str> = root.table.sections.iter().map(|s| s.header.as_str()).collect();
-    assert_eq!(headers.len(), 3, "servidor, reproducción, audio y subtítulos");
-    assert_eq!(root.table.sections[0].rows.len(), 3, "server, add another, disconnect");
-    assert_eq!(root.table.sections[2].rows.len(), 3, "the three subtitle rows");
-    assert!(root.table.sections[1].rows.len() >= 7,
-        "quality, direct play, audio sync, next episode, skip, recently added, screensaver");
-    assert_eq!(root.table.cols(), 2, "the mockup's two-column grid");
+    let mut root = RootPage::new(EntryId(0));
+    assert_eq!(root.section(), Group::Account.index(),
+        "the page opens on the first rail stop");
+    let rows = |root: &RootPage| -> usize {
+        root.table.sections.iter().map(|s| s.rows.len()).sum()
+    };
+    assert_eq!(rows(&root), 2, "profile and server, disconnect");
+    assert!(root.table.sections.iter().all(|s| s.header.is_empty()),
+        "the section name is the page's own h2");
+    let want = [
+        (Group::Account, 2),
+        (Group::Appearance, 0),
+        (Group::Home, 1),      // show collections
+        (Group::Playback, 6),  // quality, direct play, audio sync, next episode, window, skip
+        (Group::Subtitles, 3),
+    ];
+    for (group, n) in want {
+        root.show_section(group);
+        if group == Group::Playback {
+            assert!(rows(&root) >= 5, "quality, direct play, audio sync, next episode, skip");
+        } else {
+            assert_eq!(rows(&root), n, "{group:?}");
+        }
+        assert_eq!(root.table.cols(), 1, "one column of cards beside the rail");
+    }
 }
 
 #[test]
@@ -135,26 +152,6 @@ fn a_pop_from_servers_restores_focus_to_the_row_that_opened_it() {
     assert_eq!(reseat, Some(server_row));
 }
 
-#[test]
-fn quick_connect_requests_the_jellyfin_flow_without_pushing_a_settings_page() {
-    let _g = crate::testlock::serial();
-    let _sess = scratch_session("root-quick-connect");
-    let mut root = RootPage::new(EntryId(0));
-    let mut out = Vec::new();
-    let mut present = Present::new();
-    let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
-    root.activate(row_of(&root, crate::i18n::msg::settings_servers_add()) as usize, &mut fx);
-    let requests: Vec<_> = out
-        .iter()
-        .filter_map(|st| match &st.fx {
-            Fx::App(AppFx::Loop(req)) => Some(*req),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(requests, vec![LoopReq::JfQuickConnect]);
-    assert!(!out.iter().any(|st| matches!(st.fx, Fx::Nav(_))));
-}
-
 /// The page's one navigation row pushes the page the family already had, and the account
 /// rows still go through the loop's own requests.
 #[test]
@@ -162,7 +159,7 @@ fn navigation_rows_push_their_existing_pages_and_sign_out_disconnects() {
     let _g = crate::testlock::serial();
     let _sess = scratch_session("root-preference-actions");
     for (label, wanted) in [
-        (crate::i18n::msg::settings_servers_current(), SettingsPage::Servers),
+        (crate::i18n::msg::settings_servers_manage(), SettingsPage::Servers),
     ] {
         let mut root = RootPage::new(EntryId(0));
         let mut out = Vec::new();
@@ -180,8 +177,11 @@ fn navigation_rows_push_their_existing_pages_and_sign_out_disconnects() {
     let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
     let sign_out = row_of(&root, crate::i18n::msg::settings_servers_disconnect());
     root.activate(sign_out as usize, &mut fx);
-    assert!(out.iter().any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::JfDisconnectServer)))),
-        "the disconnect row uses the existing disconnect flow");
+    // **Desconectar asks first** (2026-12-14): the press opens the destructive confirmation and
+    // requests nothing yet; the existing disconnect flow runs only on the alert's affirmative.
+    assert!(!out.iter().any(|st| matches!(st.fx, Fx::App(AppFx::Loop(LoopReq::JfDisconnectServer)))),
+        "one press must not sign the television out");
+    assert!(root.asking_to_disconnect(), "the press opens the Desconectar question");
     assert!(!out.iter().any(|st| matches!(st.fx, Fx::Nav(_))));
 }
 

@@ -237,6 +237,9 @@ impl Pslot {
 /// plaintext window, which is over within a second — and the cap keeps a server that is really
 /// down from being asked more than twice a minute per tile.
 fn retry_backoff(attempts: u8) -> Duration {
+    if attempts == REFUSED {
+        return Duration::from_secs(600);
+    }
     let secs = 1u64 << attempts.saturating_sub(1).min(5);
     Duration::from_secs(secs.min(30))
 }
@@ -359,9 +362,23 @@ fn invalidate_due_evictions(slots: &mut [Pslot; PT_CAP], now: u32) {
     }
 }
 
-/// Park one transient result and request the draw that assigns its main-thread deadline.
-fn park_retry(s: &mut Pslot) {
-    s.attempts = s.attempts.saturating_add(1);
+/// [`Pslot::attempts`] of a picture the server said it does not have. It is asked for again after
+/// minutes rather than never, because a logo's address does not change when one is added.
+const REFUSED: u8 = u8::MAX;
+
+/// Is this answer about the picture itself? Anything else (no answer, a 401, a 5xx) can change on
+/// its own and keeps the short ladder.
+fn is_refusal(status: Option<i32>) -> bool {
+    matches!(status, Some(400 | 404 | 410))
+}
+
+/// Park one failed fetch and request the draw that assigns its main-thread deadline.
+fn park_retry(s: &mut Pslot, refused: bool) {
+    s.attempts = match s.attempts {
+        _ if refused => REFUSED,
+        REFUSED => 1,
+        n => (n + 1).min(REFUSED - 1),
+    };
     s.retry_at = None;
     s.retry_wake_sent = false;
     s.state = P_RETRY;
@@ -482,6 +499,34 @@ fn reset_key_memo() {
     unsafe { *std::ptr::addr_of_mut!(KEY_MEMO) = None };
 }
 
+thread_local! {
+    /// How many times this session replaced each item's artwork (*Edit images*). The server keeps
+    /// ONE address per item and kind, and the cache tag some paths carry was read before the change,
+    /// so without this every tile already on a screen would keep the old picture until its own list
+    /// happened to be fetched again. Empty until a picture is changed. MAIN thread, like the memo.
+    static ART_REV: std::cell::RefCell<std::collections::HashMap<String, u32>> = Default::default();
+}
+
+/// The server has a new picture for `item`: every key naming one of its images is rebuilt, and a
+/// rebuilt key is a new fetch, wherever it is drawn. MAIN thread.
+pub(crate) fn image_changed(item: &str) {
+    ART_REV.with(|m| *m.borrow_mut().entry(item.to_owned()).or_default() += 1);
+}
+
+/// How many times the item an image path belongs to has had its artwork replaced.
+fn art_rev(path: &str) -> u32 {
+    ART_REV.with(|m| {
+        let m = m.borrow();
+        if m.is_empty() {
+            return 0;
+        }
+        path.strip_prefix("/Items/")
+            .and_then(|rest| rest.split_once("/Images/"))
+            .and_then(|(item, _)| m.get(item).copied())
+            .unwrap_or(0)
+    })
+}
+
 /// The built request path for `(srv, path, w, h, png)` — the store key — memoised. `None` for an
 /// unknown server, an empty path, or a path the slot array cannot hold ([`KEY_MAX`]: a path that
 /// cannot survive the round trip is worse than no path, since the stored key would never equal
@@ -504,23 +549,31 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
     };
     // The Jellyfin flavor builds the key from ITS client's image path — same discipline (the
     // built path is the LRU key AND the fetch path, token baked in), different query vocabulary.
-    // `token_gen` is 0: a Jellyfin client has no token rotation, so the memo invalidates on
-    // (server, path, size) alone, which is exactly when the bytes could change.
+    // A Jellyfin client has no token rotation, so the memo's generation is the item's artwork
+    // revision ([`ART_REV`]): (server, path, size, revision) is exactly when the bytes could change.
     //
     // The arm engages only when a Jellyfin client is INSTALLED, not on the slot number alone:
     // slot 0 is also what a host test's `register_for_test` hands out, and without the guard a
     // fixture registered at slot 0 would take this arm.
     if srv == crate::jellyfin::SERVER_ID && crate::jellyfin::client().is_some() {
         let c = crate::jellyfin::client()?;
-        let s = memo.get_or_build(srv.raw(), path, w, h, png, 0, || {
+        let rev = art_rev(path);
+        let s = memo.get_or_build(srv.raw(), path, w, h, png, rev, || {
             // A metadata provider's remote image (*Edit images*, issue #369) arrives as an
             // absolute URL on the provider's own host. There is no image path to build and no
-            // token to add: `get_bytes` dials it as it stands, headerless.
-            if crate::jellyfin::client::absolute_http_url(path).is_some() {
-                return path.to_owned();
-            }
+            // token to add: `get_bytes` dials it as it stands, headerless. Nor is there a server to
+            // scale it, so the box rides along as a fragment and the worker reduces the picture to
+            // it ([`provider_box`]): a dozen originals would overrun the texture budget between
+            // them and be fetched again for as long as they stayed on screen.
             let n = crate::surface::render_scale() as i64;
-            c.image_path(path, w as i64 * n, h as i64 * n, png).unwrap_or_default()
+            if crate::jellyfin::client::absolute_http_url(path).is_some() {
+                return format!("{path}#{}x{}", w as i64 * n, h as i64 * n);
+            }
+            let mut key = c.image_path(path, w as i64 * n, h as i64 * n, png).unwrap_or_default();
+            if rev > 0 && !key.is_empty() {
+                key.push_str(&format!("&rev={rev}"));
+            }
+            key
         });
         if s.len() > KEY_MAX {
             warn_key_refused(s.len());
@@ -531,6 +584,19 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
     // The retired arm (`registry::client_for` + the `/photo/:/transcode` path builder) went with
     // the wire layer: the Jellyfin slot is the only server this adapter can ever be handed.
     None
+}
+
+/// A provider key's two halves: the URL to dial, and the box its picture is reduced to. A server
+/// path has no box, since the server already scaled what it sends.
+fn provider_box(key: &str) -> (&str, Option<(u32, u32)>) {
+    if crate::jellyfin::client::absolute_http_url(key).is_none() {
+        return (key, None);
+    }
+    let parsed = key.rsplit_once('#').and_then(|(url, size)| {
+        let (w, h) = size.split_once('x')?;
+        Some((url, (w.parse().ok()?, h.parse().ok()?)))
+    });
+    parsed.map_or((key, None), |(url, fit)| (url, Some(fit)))
 }
 
 /// A refused key logs ONCE per process, with both ceilings and the length that missed them.
@@ -1344,7 +1410,7 @@ fn warn_fetch_failed(srv: ServerId, cause: ArtFail) {
     // the one that flipped the bit may write the line.
     if word.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         crate::log(&format!(
-            "posters: art fetch FAILED on server {} - {} (permanent responses are final; transient failures retry with backoff while the tile is on screen; further ones like this are silent)",
+            "posters: art fetch FAILED on server {} - {} (asked again while the tile is on screen, after minutes when the server has no such picture; further ones like this are silent)",
             srv.raw(),
             cause.why()
         ));
@@ -1400,6 +1466,7 @@ fn poster_worker() {
         let mut px: *mut std::os::raw::c_uchar = std::ptr::null_mut();
 
         let mut transient = false;
+        let mut refused = false;
         // The Jellyfin slot fetches through ITS client: the key was built by `image_path` and is
         // already a complete token-bearing path, which is what `get_bytes` dials as-is. The
         // installed-client guard is `built_key`'s: slot 0 alone must not pick this arm (a host
@@ -1410,19 +1477,20 @@ fn poster_worker() {
         let jellyfin_slot = false;
         if jellyfin_slot {
             match crate::jellyfin::client() {
-                Some(client) => match client.get_bytes(&key_s) {
-                    Some(b) if !b.is_empty() => {
-                        px = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut w, &mut h);
+                Some(client) => { let (url, fit) = provider_box(&key_s); match client.get_bytes(url) {
+                    Ok(b) if !b.is_empty() => {
+                        px = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, fit, &mut w, &mut h);
                     }
-                    Some(_) => {
+                    Ok(_) => {
                         transient = true;
                         warn_fetch_failed(srv, ArtFail::Empty);
                     }
-                    None => {
+                    Err(status) => {
                         transient = true;
+                        refused = is_refusal(status);
                         warn_fetch_failed(srv, ArtFail::NoResponse);
                     }
-                },
+                } },
                 None => {
                     transient = cache_gen == crate::imgcache::generation();
                     warn_fetch_failed(srv, ArtFail::NoServer);
@@ -1445,7 +1513,7 @@ fn poster_worker() {
                     s.state = P_DECODED;
                     true
                 } else {
-                    if transient && cache_gen == crate::imgcache::generation() { park_retry(s); }
+                    if transient && cache_gen == crate::imgcache::generation() { park_retry(s, refused); }
                     else { s.state = P_FAILED; }
                     false
                 }
@@ -1519,6 +1587,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_provider_key_dials_its_url_and_keeps_the_box() {
+        assert_eq!(provider_box("https://img.example/a.jpg?x=1#295x166"),
+            ("https://img.example/a.jpg?x=1", Some((295, 166))));
+        assert_eq!(provider_box("https://img.example/a.jpg"), ("https://img.example/a.jpg", None));
+        assert_eq!(provider_box("/Items/1/Images/Primary?fillWidth=9"), ("/Items/1/Images/Primary?fillWidth=9", None));
+    }
+
+    #[test]
     fn demand_waits_for_decoded_bytes_in_both_queues_to_drain() {
         let mut slots = [Pslot::ZERO; PT_CAP];
         assert!(decode_admitted(&slots, 0));
@@ -1582,6 +1658,28 @@ mod tests {
             "",
             "an empty source must not become a request"
         );
+    }
+
+    /// **A replaced picture is a new key for every path that names it** (issue #620): the tagged
+    /// poster a grid row carries, the bare backdrop and the logo, and no other item's.
+    #[test]
+    fn a_replaced_picture_is_fetched_again_wherever_it_is_drawn() {
+        let (_g, sid, _) = one_server();
+        let paths = ["/Items/a1/Images/Primary?tag=old", "/Items/a1/Images/Backdrop/0", "/Items/a1/Images/Logo"];
+        let other = "/Items/a12/Images/Primary?tag=old";
+        let key = |p: &str| key_for(sid, p, 300, 450, 0);
+        let before = paths.map(key);
+        let bystander = key(other);
+        image_changed("a1");
+        let after = paths.map(key);
+        for (b, a) in before.iter().zip(&after) {
+            assert!(!b.is_empty() && a != b, "{b} must not serve the old picture");
+        }
+        assert_eq!(after, paths.map(key), "and the new key is stable from frame to frame");
+        assert_eq!(key(other), bystander, "another item keeps its own");
+        image_changed("a1");
+        assert_ne!(key(paths[1]), after[1], "a second change is a second key");
+        ART_REV.with(|m| m.borrow_mut().clear());
     }
 
     /// The store's precondition, asserted where it actually lives.
@@ -2782,12 +2880,29 @@ mod tests {
             ..Pslot::ZERO
         };
 
-        park_retry(&mut s);
+        park_retry(&mut s, false);
 
         assert_eq!(s.state, P_RETRY);
         assert_eq!(s.attempts, 3);
         assert_eq!(s.retry_at, None, "only a draw may read the loop clock and schedule");
         assert_eq!(crate::ui::idle::take_local_damage(), 1);
+    }
+
+    /// A picture the server does not have is left alone for minutes, not asked for every half
+    /// minute while its card is on screen. A television that lost the network still recovers fast.
+    #[test]
+    fn a_missing_picture_waits_far_longer_than_a_lost_connection() {
+        let _g = crate::testlock::serial();
+        assert!([400, 404, 410].iter().all(|s| is_refusal(Some(*s))));
+        assert!(![None, Some(401), Some(429), Some(503)].iter().any(|s| is_refusal(*s)));
+        let mut s = Pslot { state: P_LOADING, attempts: REFUSED - 1, ..Pslot::ZERO };
+        park_retry(&mut s, false);
+        assert_eq!(retry_backoff(s.attempts), Duration::from_secs(30), "the ladder never becomes a refusal");
+        park_retry(&mut s, true);
+        assert_eq!(retry_backoff(s.attempts), Duration::from_secs(600));
+        park_retry(&mut s, false);
+        assert_eq!(retry_backoff(s.attempts), Duration::from_secs(1));
+        crate::ui::idle::reset_for_test();
     }
 
     /// **The test the whole prefetch rests on.** `Touch::Warm` writes `use_ = 0` and a frame stamp

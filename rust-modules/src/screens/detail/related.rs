@@ -14,6 +14,10 @@ pub(crate) const RELATED_GROUP: GroupId = GroupId(3);
 /// 60 a Home or Library shelf puts between its heading and its posters. It was a local 46, so the
 /// one object this page shares with every browsing screen sat 14px tighter here than anywhere else.
 pub(crate) const LABEL_H: f32 = crate::ui::consts::TITLE_DY + crate::ui::consts::CARD_DY;
+/// The shelf's own landscape style. The owner's #501 pass moved Related off portrait posters onto
+/// the item's backdrop (16:9), so this is the shared episode-still style's geometry — 420x236, the
+/// same landscape lattice every other 16:9 shelf in the app uses.
+pub(crate) const STYLE: RowStyle = RowStyle::EPISODE;
 
 pub(crate) fn elem(index: usize) -> Option<u32> {
     (index < (RELATED_ELEM_RANGE_END - RELATED_ELEM_RANGE_START) as usize)
@@ -50,15 +54,15 @@ pub(crate) fn rect(row: &CardRow, index: usize, top: f32, at_drawn: bool) -> Rec
     let base = card_row::tile_rect(
         index,
         crate::ui::consts::MARGIN_X,
-        RowStyle::HOME.w + RowStyle::HOME.gap,
+        STYLE.w + STYLE.gap,
         row.scroll_x(),
         top + LABEL_H,
-        (RowStyle::HOME.w, RowStyle::HOME.h),
+        (STYLE.w, STYLE.h),
     );
     if at_drawn {
         base.scaled(row.scale(index))
     } else {
-        base.scaled(RowStyle::HOME.focus_scale)
+        base.scaled(STYLE.focus_scale)
     }
 }
 
@@ -67,7 +71,7 @@ pub(crate) fn rect(row: &CardRow, index: usize, top: f32, at_drawn: bool) -> Rec
 /// shelf that holds no focus draws no label, so it gives the room back and the next section's
 /// heading rises to the design system's own region gap behind it.
 pub(crate) fn block_h(band: f32) -> f32 {
-    LABEL_H + RowStyle::HOME.h + card_row::under_band(band)
+    LABEL_H + STYLE.h + card_row::under_band(band)
 }
 
 pub(crate) fn draw(
@@ -107,11 +111,11 @@ pub(crate) fn draw_strip(
         items.len(),
         focused.map(|i| i as i32).unwrap_or(-1),
         top + LABEL_H,
-        (RowStyle::HOME.w, RowStyle::HOME.h),
-        RowStyle::HOME.w + RowStyle::HOME.gap,
-        &RowStyle::HOME,
+        (STYLE.w, STYLE.h),
+        STYLE.w + STYLE.gap,
+        &STYLE,
         crate::ui::consts::SCR_W,
-        |i| Art::Poster(items.get(i)),
+        |i| Art::Landscape(items.get(i)),
         |i| items.get(i).and_then(|m| m.resume_frac()),
         |i| card_row::TileLabel::title(&items[i].title),
         |_, _, _, _| {},
@@ -147,21 +151,21 @@ pub(crate) fn draw_focused_in(
     let base = card_row::tile_rect(
         index,
         crate::ui::consts::MARGIN_X,
-        RowStyle::HOME.w + RowStyle::HOME.gap,
+        STYLE.w + STYLE.gap,
         row.scroll_x(),
         top + LABEL_H,
-        (RowStyle::HOME.w, RowStyle::HOME.h),
+        (STYLE.w, STYLE.h),
     );
     let scale = row.scale(index) * press;
     card_row::draw_focused(
         p,
-        Art::Poster(Some(item)),
+        Art::Landscape(Some(item)),
         base.scaled(scale),
         scale,
-        &RowStyle::HOME,
+        &STYLE,
         item.resume_frac(),
         &card_row::TileLabel::title(&item.title)
-            .settling(row.settle_lag(items.len(), index, &RowStyle::HOME)),
+            .settling(row.settle_lag(items.len(), index, &STYLE)),
         measure,
     );
 }
@@ -181,16 +185,16 @@ mod tests {
     fn the_related_menus_anchor_is_the_tile_the_shelf_drew() {
         let mut row = CardRow::new();
         for _ in 0..120 {
-            row.update(12, Some(11), &RowStyle::HOME, 1.0 / 60.0);
+            row.update(12, Some(11), &STYLE, 1.0 / 60.0);
         }
         for i in 0..12 {
             let expected = card_row::tile_rect(
                 i,
                 crate::ui::consts::MARGIN_X,
-                RowStyle::HOME.w + RowStyle::HOME.gap,
+                STYLE.w + STYLE.gap,
                 row.scroll_x(),
                 200.0 + LABEL_H,
-                (RowStyle::HOME.w, RowStyle::HOME.h),
+                (STYLE.w, STYLE.h),
             )
             .scaled(row.scale(i));
             let actual = rect(&row, i, 200.0, true);

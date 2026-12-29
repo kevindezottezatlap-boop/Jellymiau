@@ -291,6 +291,10 @@ impl Decoder {
                     }
                 }
                 0x9 => frames.push(Frame::Ping(payload.to_vec())),
+                // A Pong is nobody's business here: we answer Pings, but the server's own
+                // keep-alive sends unsolicited Pongs (ASP.NET, every KeepAliveInterval). Treating
+                // one as an error closed the session socket every two minutes.
+                0xa => {}
                 _ => return Err(FrameError::Protocol("unsupported opcode")),
             }
             consumed = start + len;

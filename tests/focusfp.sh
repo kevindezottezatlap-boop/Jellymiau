@@ -32,7 +32,7 @@
 #   9  player-readout             Play -> the player's failure read-out (no video off-device)
 #   10 root-back                  SKIP on the simulator: a root BACK is a television flow
 #   11 pointer-stops              pointer clicks on every stop class, one clipped, one on the track
-#   12 filmography-detail-return  a credit opens Detail, BACK restores Filmography and the Person
+#   12 person-detail-return       a Person tile opens Detail, BACK restores the tile
 #
 # Runs nothing, and exits 2 so a script that still calls it fails loudly instead of quietly passing.
 set -euo pipefail

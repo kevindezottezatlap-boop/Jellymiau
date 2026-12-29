@@ -1,0 +1,5 @@
+<!-- The mirror of `seek-back.svg` — SEEK FORWARD 10 SECONDS.
+
+     Mirror rather than redraw, so the two arrows keep one weight, one radius and one gap. See
+     `seek-back.svg` for why this family exists at all. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><path d="M16.04 4.41A8.6 8.6 0 1 0 20.59 11.7L18 11.79A6 6 0 1 1 14.82 6.7zM12.43 7.92L13.12 1.36L15.98 5.88z"/></svg>

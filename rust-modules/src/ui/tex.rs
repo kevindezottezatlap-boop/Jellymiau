@@ -308,7 +308,22 @@ pub fn prepare(b: &mut Budget, up: &mut dyn Uploader, present: &mut PresentHandl
 }
 
 /// Unuploaded pixels, published after queue mutations and readable by demand workers.
+///
+/// **In a test build this answers for the CALLING thread's cache**, because the cache underneath is
+/// thread-local and the atomic is not: another test thread that reaches a global tex mutator
+/// between one test's two statements overwrites the snapshot with ITS queue's bytes, and the
+/// assertion then grades a value it does not own. CI on #454 flaked exactly that way, in
+/// `pending_byte_snapshot_tracks_accept_upload_recycle_and_shutdown` (`left: 16, right: 0`), and the
+/// same commit passed on a rerun. The cross-thread reader the atomic exists for is the demand
+/// worker, which a host test never runs, and `testlock::serial` cannot close this on its own: it
+/// serialises the tests that take it, not the production paths that do not (#455).
+#[cfg(not(test))]
 pub fn pending_bytes() -> usize { PENDING_BYTES.load(Ordering::Acquire) }
+
+#[cfg(test)]
+pub fn pending_bytes() -> usize {
+    CACHE.with(|c| c.borrow().pending.iter().map(|(_, d)| d.rgba.len()).sum())
+}
 
 /// Whether the upload queue holds work — what forces a present (§3.3 step 8).
 pub fn has_pending() -> bool {
@@ -754,9 +769,9 @@ mod tests {
         assert_eq!(prepare(&mut budget, &mut up, &mut PresentHandle(&mut present), || 0), 3);
         assert_eq!(pending_bytes(), 32, "the fourth image waits beyond the upload quota");
         assert_eq!(resident_bytes(), 28, "GPU byte eviction is independent of pending bytes");
-        // `pending_bytes` reads the process-global PENDING_BYTES snapshot that `mutate_cache`
-        // publishes after every queue mutation, so a demand worker on another thread sees the main
-        // thread's pending bytes rather than its own empty thread-local cache.
+        // A test build answers this from the CALLING thread's cache (see `pending_bytes`), which is
+        // the queue this test replaced and has been grading all along; the atomic remains the
+        // production answer for the demand worker.
         accept(image(3, 8));
         assert_eq!(pending_bytes(), 40, "a replacement's pixels count while queued");
         free(PosterKey(3), &mut up);
@@ -764,6 +779,32 @@ mod tests {
         shutdown(&mut up);
         assert_eq!(pending_bytes(), 0, "shutdown releases the remaining queue");
         assert_eq!(resident_bytes(), 0);
+        mutate_cache(|c| *c = old_cache);
+    }
+
+    /// **The pending snapshot a test reads is ITS OWN thread's** (#455).
+    ///
+    /// The cache is `thread_local!` and the published snapshot is a process-global atomic, so
+    /// another test thread reaching a global tex mutator writes the number this one then reads.
+    /// CI on #454 failed exactly that way, once, in
+    /// `pending_byte_snapshot_tracks_accept_upload_recycle_and_shutdown` (`left: 16, right: 0`) and
+    /// passed on the rerun. This drives the collision on purpose — a foreign thread queues pixels
+    /// and publishes them — and asserts the reading is still this thread's, which is what every
+    /// caller in a test build means by "the pending bytes". Observed RED with the process-global
+    /// reader.
+    #[test]
+    fn pending_bytes_answers_for_the_calling_thread_not_the_process() {
+        let _guard = crate::testlock::serial();
+        let old_cache = mutate_cache(|c| std::mem::replace(c, TexCache::with_budget(8, 32)));
+        std::thread::spawn(|| {
+            accept(PosterReady {
+                key: PosterKey(77),
+                result: Ok(Decoded { w: 1, h: 1, rgba: vec![0; 16].into_boxed_slice() }),
+            });
+        })
+        .join()
+        .expect("the foreign thread queues one picture and publishes it");
+        assert_eq!(pending_bytes(), 0, "this thread queued nothing, whatever another thread did");
         mutate_cache(|c| *c = old_cache);
     }
 

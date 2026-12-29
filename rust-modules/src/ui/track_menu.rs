@@ -173,6 +173,10 @@ pub(crate) enum TrackOk {
     /// Open the Timing capsule overlay: `screens::player::overlay`'s `activate` dismisses the
     /// Tracks panel and asks for `OverlayKind::Timing` in its place.
     OpenTiming,
+    /// Open the online subtitle search, the same hand-off shape as [`TrackOk::OpenTiming`]:
+    /// `screens::player::overlay`'s `activate` dismisses this panel and asks for
+    /// `OverlayKind::Subtitles` in its place.
+    OpenSubtitles,
     /// The dim Timing row while subtitles are Off: OK does nothing, and so must not close the
     /// panel either.
     Inert,
@@ -201,6 +205,7 @@ impl TrackMenuState {
             sticky_audio_target: None,
             table: TableView::new(),
         };
+        s.table.label_size_regular(Some(theme::size::BODY));
         s.sync_item(ps, meta);
         s.rebuild(ps, meta, tab, false);
         s
@@ -390,6 +395,7 @@ impl TrackMenuState {
                 }
                 TrackOk::Commit { commit: TrackCommit::SubtitleTone(self.tone), keep_open: true }
             }
+            Some(RowTarget::Search) => TrackOk::OpenSubtitles,
             Some(RowTarget::Timing) if self.active_sub >= 0 => TrackOk::OpenTiming,
             Some(RowTarget::Timing) => TrackOk::Inert, // dim and inert while subtitles are Off
             target => {
@@ -412,7 +418,7 @@ impl TrackMenuState {
                 let sidecar = tracks(meta)
                     .filter(|_| new_sub >= 0)
                     .and_then(|t| t.subs.get(new_sub as usize))
-                    .filter(|s| s.sidecar_renderable());
+                    .filter(|s| s.text_fetchable());
                 TrackOk::Commit {
                     commit: TrackCommit::Subtitle {
                         render_ordinal: ridx,
@@ -441,39 +447,42 @@ impl TrackMenuState {
         let names = crate::player::SHARED.track_names.lock().unwrap();
         let mut targets = Vec::new();
         for (i, s) in d.audio.iter().enumerate() {
-            let lang = if s.lang.is_empty() {
-                crate::i18n::msg::widgets_tracks_unknown()
+            let lang = &if s.lang.is_empty() {
+                crate::i18n::msg::widgets_tracks_unknown().to_string()
             } else {
-                s.lang.as_str()
+                metadata::language_name(&s.lang)
             };
-            let label = if s.default {
+            let label = if s.original {
                 crate::i18n::msg::widgets_tracks_original(lang)
             } else {
                 lang.to_string()
             };
-            let mut row = Row::new(label).checked(i as c_int == self.active_audio());
-            // a per-track descriptor so sibling tracks in the same language are distinguishable
-            // (e.g. two Russian tracks: "Дубляж" vs "AC-3 5.1"). Prefer the stream title, else the
-            // codec + channel layout.
+            // The codec and channels, then whatever the title adds to them ("Дубляж").
             let name = track_label::track_name(
                 &s.title,
                 names.audio(crate::metadata::audio_ordinal(&d.audio, i)),
                 lang,
             );
-            let sub = if name.is_empty() {
-                audio_descriptor(s)
-            } else {
-                name
-            };
-            if !sub.is_empty() {
-                row = row.detail(sub);
+            let parsed = track_label::parse(&name, lang, false, false);
+            // Beside the language, where a long codec line cannot cut it.
+            let label = with_region(label, parsed.region(&s.language_tag).as_deref());
+            let mut row = Row::new(label).checked(i as c_int == self.active_audio());
+            let mut sub = audio_descriptor(s);
+            // Some files name Atmos in the title only. AC-3 cannot carry it, whatever a title says.
+            if s.has_atmos() || (s.codec != "ac3" && name.to_lowercase().contains("atmos")) {
+                sub = format!("{sub} Atmos").trim().to_string();
             }
+            if !parsed.source.is_empty() {
+                sub = if sub.is_empty() { parsed.source } else { format!("{sub} \u{b7} {}", parsed.source) };
+            }
+            row = row.detail(sub);
             if s.ad {
                 row = row.badge(Badge::Ad);
             }
             sec = sec.row(row);
             targets.push(AudioRowTarget::Track(i));
         }
+        tell_apart(&mut sec.rows, &d.audio);
         let mut sections = vec![sec];
         if let Some(shown) = self.enhance_shown {
             let enh = Section::new("")
@@ -492,9 +501,16 @@ impl TrackMenuState {
     fn layout(&self, ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> (Vec<Section>, Vec<RowTarget>) {
         let item = tracks(meta);
         let subs: &[metadata::Stream] = item.map(|t| t.subs.as_slice()).unwrap_or(&[]);
-        let offered = visible_subs(ps, meta);
+        let offered = visible_subs(meta);
         let names = crate::player::SHARED.track_names.lock().unwrap();
-        let model = sub_layout::sub_sections(subs, &offered, &names, &self.yours, !crate::route::is_transcoding(ps));
+        let model = sub_layout::sub_sections(
+            subs,
+            &offered,
+            &names,
+            &self.yours,
+            !crate::route::is_transcoding(ps),
+            search_online_here(ps),
+        );
         table_sections(&model, self.active_sub, self.offset_ms, self.tone)
     }
 
@@ -605,9 +621,14 @@ impl TrackMenuState {
 
         // frosted panel card — near-opaque dark (no true backdrop blur on the GLES plane, so a solid
         // dark card approximates it); only a hint of video shows through
-        p.rect(r, 28.0, theme::PANEL_TOP, theme::PANEL_BOT, 0.0);
+        // The reference's own panel: `border-radius: 24px` on a near-opaque dark card with a
+        // white-12% hairline. The WIDTH stays this app's (560/620): the reference's 520 has no
+        // source line and no badge column, and `the_subtitles_panel_fits_its_rows` measures that
+        // those two need the room on the television.
+        p.rect(r, 24.0, theme::panel_top(), theme::panel_bot(), 0.0);
+        p.rring(r, 24.0, 1.0, theme::MENU_PANEL_RIM);
 
-        self.table.draw(p, r, measure);
+        self.table.draw_over_video(p, r, measure);
     }
 }
 
@@ -745,21 +766,26 @@ fn tracks<'a>(meta: metadata::MetadataView<'a>) -> Option<&'a metadata::PlayingI
 fn n_audio(meta: metadata::MetadataView<'_>) -> c_int {
     tracks(meta).map(|t| t.audio.len()).unwrap_or(0) as c_int
 }
-/// Subtitle rows offered on this route: text sidecars can be drawn on direct play;
-/// all sidecars are offered during transcoding, when the server burns them.
-fn visible_subs(ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> Vec<usize> {
+/// Subtitle rows offered: every embedded track, and the external ones that are text. An external
+/// image file has nothing that could show it, on either route: the server never burns one.
+fn visible_subs(meta: metadata::MetadataView<'_>) -> Vec<usize> {
     tracks(meta)
         .map(|t| {
             t.subs
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| {
-                    !s.external || s.sidecar_renderable() || crate::route::is_transcoding(ps)
-                })
+                .filter(|(_, s)| !s.external || s.sidecar_renderable())
                 .map(|(i, _)| i)
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether the online provider search can run for THIS playback: the signed-in Jellyfin server
+/// (the only backend whose provider API this client speaks) with a live client. A row that opens a
+/// panel which cannot search is a row that does nothing, so the model does not get one.
+fn search_online_here(ps: &crate::route::PlaybackSession) -> bool {
+    crate::route::cur_sid(ps) == crate::jellyfin::SERVER_ID && crate::jellyfin::client().is_some()
 }
 
 /// Resolve the typed tone at the UI boundary; persisted values and technical logs stay stable.
@@ -788,7 +814,7 @@ fn sel_for_targets(targets: &[RowTarget], active_sub: c_int) -> c_int {
         .position(|t| match t {
             RowTarget::Off => active_sub < 0,
             RowTarget::Sub(i) => active_sub >= 0 && *i == active_sub as usize,
-            RowTarget::Timing | RowTarget::Color => false,
+            RowTarget::Timing | RowTarget::Color | RowTarget::Search => false,
         })
         .unwrap_or(0) as c_int
 }
@@ -819,6 +845,26 @@ fn audio_descriptor(s: &metadata::Stream) -> String {
     }
 }
 
+/// Rows that read the same get their bitrate, and a number if that is not enough either.
+fn tell_apart(rows: &mut [Row], audio: &[metadata::Stream]) {
+    fn twins(rows: &[Row]) -> Vec<bool> {
+        rows.iter().map(|r| rows.iter().filter(|o| o.label == r.label && o.detail == r.detail).count() > 1).collect()
+    }
+    fn add(row: &mut Row, text: String) {
+        row.detail = if row.detail.is_empty() { text } else { format!("{} \u{b7} {text}", row.detail) };
+    }
+    for (i, twin) in twins(rows).into_iter().enumerate() {
+        if let Some(rate) = crate::ui::track_facts::fmt_bitrate(audio[i].bitrate).filter(|_| twin) {
+            add(&mut rows[i], rate);
+        }
+    }
+    for (i, twin) in twins(rows).into_iter().enumerate() {
+        if twin {
+            add(&mut rows[i], crate::i18n::msg::widgets_tracks_track_ordinal(i as i64 + 1));
+        }
+    }
+}
+
 /// map an audioChannelLayout ("5.1(side)", "7.1") to a short "5.1"/"7.1"/"Stereo"
 fn channel_short(layout: &str) -> String {
     let base = layout.split('(').next().unwrap_or(layout).trim();
@@ -841,10 +887,18 @@ fn row_badge(b: &RowBadge) -> Badge {
     }
 }
 
-/// A flat row: label = language, detail = source/region (+ "Track N" when this track needed one),
+/// "Español · Latin America": the variant is what a viewer picks between.
+fn with_region(label: String, region: Option<&str>) -> String {
+    match region {
+        Some(region) => format!("{label} \u{b7} {region}"),
+        None => label,
+    }
+}
+
+/// A flat row: label = language and region, detail = source (+ "Track N" when this track needed one),
 /// one badge. Used for a single-track "yours" language, and for every "Other languages" row.
 fn flat_row(t: &SubTrack, active_sub: c_int) -> Row {
-    let mut row = Row::new(t.lang.clone()).checked(active_sub >= 0 && t.i == active_sub as usize);
+    let mut row = Row::new(with_region(t.lang.clone(), t.region.as_deref())).checked(active_sub >= 0 && t.i == active_sub as usize);
     let mut parts: Vec<String> = Vec::new();
     if !t.detail.is_empty() {
         parts.push(t.detail.clone());
@@ -857,6 +911,9 @@ fn flat_row(t: &SubTrack, active_sub: c_int) -> Row {
     }
     if let Some(b) = &t.badge {
         row = row.badge(row_badge(b));
+    }
+    if let Some(f) = &t.format {
+        row = row.badge(Badge::Text(f.clone()));
     }
     row
 }
@@ -881,7 +938,7 @@ fn in_lang_row(t: &SubTrack, active_sub: c_int) -> Row {
     } else {
         t.kind.fallback_label().to_string()
     };
-    let mut row = Row::new(label).checked(active_sub >= 0 && t.i == active_sub as usize);
+    let mut row = Row::new(with_region(label, t.region.as_deref())).checked(active_sub >= 0 && t.i == active_sub as usize);
     let drop_badge_for_kind = t.detail.is_empty()
         && t.ordinal.is_none()
         && matches!(t.badge, Some(RowBadge::Forced) | Some(RowBadge::Sdh));
@@ -889,6 +946,9 @@ fn in_lang_row(t: &SubTrack, active_sub: c_int) -> Row {
         if let Some(b) = &t.badge {
             row = row.badge(row_badge(b));
         }
+    }
+    if let Some(f) = &t.format {
+        row = row.badge(Badge::Text(f.clone()));
     }
     row
 }
@@ -931,6 +991,8 @@ fn table_sections(
                         .chevron(true)
                         .dim(active_sub < 0),
                     SubRow::Color => Row::new(msg::widgets_tracks_color()).value(tone_label(tone)),
+                    // A destination, like Timing: the chevron says a surface is behind the row.
+                    SubRow::Search => Row::new(msg::widgets_subs_provider_search()).chevron(true),
                 });
             }
             out
@@ -979,7 +1041,7 @@ mod tests {
         tone: SubtitleTone,
     ) -> (Vec<Section>, Vec<RowTarget>) {
         let yours: Vec<String> = yours.iter().map(|y| y.to_string()).collect();
-        let model = sub_layout::sub_sections(subs, offered, names, &yours, show_timing);
+        let model = sub_layout::sub_sections(subs, offered, names, &yours, show_timing, false);
         table_sections(&model, active_sub, offset_ms, tone)
     }
 
@@ -1026,6 +1088,26 @@ mod tests {
         assert_eq!(sections[0].rows.len(), 2, "Off + the one track");
         assert_eq!(sections[0].rows[1].label, "Spanish");
         assert_eq!(targets[1], RowTarget::Sub(0));
+    }
+
+    /// Jellyfin sends the ISO code as the language. The menu prints the language's own name, as
+    /// Track information and the pre-play window do, and a title that only repeats it adds nothing.
+    #[test]
+    fn a_language_code_reads_as_the_languages_own_name() {
+        let subs = vec![
+            stream(1, 0, "spa", "spa", ""),
+            stream(2, 1, "eng", "eng", "English"),
+            stream(3, 2, "eng", "eng", "SDH"),
+        ];
+        let names = TrackNames::new();
+        let (sections, _) =
+            sub_layout(&subs, &[0, 1, 2], &names, &["spa", "eng"], -1, true, 0, SubtitleTone::White);
+        assert_eq!(sections[0].rows[1].label, "Español");
+        assert!(sections[1].header.to_lowercase().starts_with("english"), "{}", sections[1].header);
+
+        let store = store_with_audio(vec![stream(4, 3, "spa", "spa", "")]);
+        let (audio, _) = TrackMenuState::new(&crate::route::PlaybackSession::default(), store.view(), 0, Vec::new()).build_audio(store.view());
+        assert_eq!(audio[0].rows[0].label, "Español");
     }
 
     // ---- sub_layout: a nameless track reads as its kind, with no badge ------------------------
@@ -1147,7 +1229,7 @@ mod tests {
         let offered: Vec<usize> = (0..subs.len()).collect();
         let names = TrackNames::new();
         let mut out = Vec::new();
-        for language in [Preference::En, Preference::Es, Preference::Be] {
+        for &language in Preference::ALL {
             let _guard = language_on_this_thread_for_test(language);
             let (sections, _) =
                 sub_layout(&subs, &offered, &names, &["rus"], 1, true, -30_000, SubtitleTone::LightGrey);
@@ -1484,6 +1566,63 @@ mod tests {
     /// `CarriedAudio::from_stream` builds from the row's own `metadata::Stream` — not a bare
     /// stream id, which is what the pre-refactor `TrackCommit::Audio(i32, String, i64, i64)`
     /// forced every caller to reassemble by hand.
+    #[test]
+    fn an_audio_row_says_its_language_once_and_original_only_of_the_original() {
+        let track = |index: i64, lang: &str, title: &str, codec: &str, kbps: i64| {
+            let mut s = stream(index, index, lang, lang, title);
+            (s.codec, s.layout, s.channels, s.bitrate) = (codec.into(), "5.1".into(), 6, kbps);
+            s
+        };
+        let mut dub = track(1, "spa", "Castellano DTS 5.1", "dts", 1509);
+        dub.default = true;
+        let mut english = track(4, "eng", "Ingles DD 5.1", "ac3", 448);
+        english.original = true;
+        let meta = store_with_audio(vec![
+            dub,
+            track(2, "spa", "Castellano DD 5.1", "ac3", 640),
+            track(3, "spa", "Castellano DD 5.1", "ac3", 256),
+            english,
+            track(5, "spa", "Español Latino DD+ 5.1 Atmos", "eac3", 768),
+        ]);
+        let ps = crate::route::PlaybackSession::default();
+        let menu = TrackMenuState::new(&ps, meta.view(), 0, Vec::new());
+        let rows: Vec<(String, String)> = menu.table.sections[0].rows.iter().map(|r| (r.label.clone(), r.detail.clone())).collect();
+        let want = [
+            ("Español \u{b7} Spain", "DTS 5.1"),
+            ("Español \u{b7} Spain", "Dolby Digital 5.1 \u{b7} 640 kbps"),
+            ("Español \u{b7} Spain", "Dolby Digital 5.1 \u{b7} 256 kbps"),
+            ("Original: English", "Dolby Digital 5.1"),
+            ("Español \u{b7} Latin America", "Dolby Digital Plus 5.1 Atmos"),
+        ];
+        assert_eq!(rows, want.map(|(l, d)| (l.to_string(), d.to_string())));
+    }
+
+    /// The Croods, as the server sends it: two forced and two full tracks, text and image.
+    #[test]
+    fn a_spanish_release_reads_by_kind_and_format() {
+        let mut subs = Vec::new();
+        for (i, title, codec, forced) in [
+            (1, "Castellano forzados [PLANOS]", "subrip", true),
+            (2, "Castellano forzados (PGS)", "PGSSUB", true),
+            (3, "Castellano completos [PLANOS]", "subrip", false),
+            (4, "Castellano completos (PGS)", "PGSSUB", false),
+        ] {
+            let mut s = stream(i, i, "spa", "spa", title);
+            (s.codec, s.forced) = (codec.into(), forced);
+            subs.push(s);
+        }
+        let offered: Vec<usize> = (0..subs.len()).collect();
+        let model = sub_layout::sub_sections(&subs, &offered, &Default::default(), &["spa".to_string()], false, false);
+        let (sections, _) = table_sections(&model, -1, 0, SubtitleTone::default());
+        let rows: Vec<(String, Vec<String>)> = sections[1]
+            .rows
+            .iter()
+            .map(|r| (r.label.clone(), r.badges.iter().map(|b| b.text().to_string()).collect()))
+            .collect();
+        let row = |l: &str, b: &[&str]| (l.to_string(), b.iter().map(|b| b.to_string()).collect::<Vec<_>>());
+        assert_eq!(rows, [row("Full \u{b7} Spain", &[]), row("Full \u{b7} Spain", &["PGS"]), row("Forced \u{b7} Spain", &[]), row("Forced \u{b7} Spain", &["PGS"])]);
+    }
+
     #[test]
     fn audio_commit_carries_carried_audio() {
         let ps = crate::route::PlaybackSession::IDLE;
@@ -2009,7 +2148,7 @@ mod enhancement_menu_tests {
     #[test]
     fn enh_locale_values_never_name_the_paid_tier() {
         use crate::i18n::{language_on_this_thread_for_test, Preference};
-        for language in [Preference::En, Preference::Es, Preference::Be] {
+        for &language in Preference::ALL {
             let _guard = language_on_this_thread_for_test(language);
             for value in [
                 crate::i18n::msg::widgets_tracks_boost_dialog(),
@@ -2035,7 +2174,7 @@ mod enhancement_menu_tests {
         use crate::fontcov::advances::{ShippedMeasure, HEADROOM};
         use crate::i18n::{language_on_this_thread_for_test, Preference};
         let mut out = Vec::new();
-        for language in [Preference::En, Preference::Es, Preference::Be] {
+        for &language in Preference::ALL {
             let _g = crate::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             let (menu, ps) = audio_tab(EnhTestFixture {

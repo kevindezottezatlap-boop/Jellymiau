@@ -156,8 +156,7 @@ pub(crate) struct RouteGround {
 /// and wrong for one 72px line of display type, where 1.32 puts 95px of box under a 52px cap. On a
 /// one-line title every pixel of that surplus becomes air between the title and the copy, because
 /// [`RouteLayout::draw_narrative`] stacks the copy at `title_h + space::MD`: the family's stated
-/// 24px gap was arriving as ~43 (owner report on the Filmography route, 2026-09-06, which is simply
-/// where it was noticed — every route in this family drew it). On a WRAPPED title it is also the
+/// 24px gap was arriving as ~43 (owner report, 2026-09-06; every route in this family drew it). On a WRAPPED title it is also the
 /// pitch between the two lines, and the same argument applies there: display type sets tight.
 const TITLE_LEADING: f32 = theme::size::HERO as f32 * 1.05;
 
@@ -268,14 +267,14 @@ impl RouteGround {
     /// line; laying this colour over the cut at a falling alpha dissolves it instead. The constant
     /// a caller would otherwise guess cannot work here — the ground is keyed to the host page's
     /// artwork, so it is a different colour on every person's page. Before the first latch this is
-    /// `theme::SURFACE_APP` everywhere, the same flat answer an unlatched field's own [`Role::Ground`]
+    /// `theme::surface_app()` everywhere, the same flat answer an unlatched field's own [`Role::Ground`]
     /// draw falls back to — [`UnderlayField::sample`] has no such guard of its own (an unlatched
     /// field's cells are zero, not the surface), so it belongs here rather than being forwarded raw.
     pub(crate) fn sample(&self, x: f32, y: f32) -> [f32; 3] {
         if self.field.is_latched() {
             self.field.sample(x, y)
         } else {
-            SURFACE_APP_RGB
+            surface_app_rgb()
         }
     }
 
@@ -283,7 +282,7 @@ impl RouteGround {
         ControlPalette::ambient(if self.field.is_latched() {
             self.field.key()
         } else {
-            SURFACE_APP_RGB
+            surface_app_rgb()
         })
     }
 
@@ -292,11 +291,10 @@ impl RouteGround {
     }
 }
 
-const SURFACE_APP_RGB: [f32; 3] = [
-    theme::SURFACE_APP[0],
-    theme::SURFACE_APP[1],
-    theme::SURFACE_APP[2],
-];
+fn surface_app_rgb() -> [f32; 3] {
+    let c = theme::surface_app();
+    [c[0], c[1], c[2]]
+}
 
 /// The one nested-route transition of the Settings family: the surface's page push
 /// (`screens::settings::RouteSurface`) and a page's own in-place submenu (the Settings page's
@@ -747,6 +745,10 @@ pub(crate) struct RouteLayout {
     /// measured line box. `0.0` = flow. The Settings page needs this: the mockup gives the title a
     /// 62px BOX while a 44px Fraunces line measures 72, so a flowing copy lands 20px low.
     pub(crate) copy_y: f32,
+    /// **The most copy lines this route's narrative can hold**, which is a geometry fact and not a
+    /// style: the Settings page's narrative is the rail's own 340px column, so its copy runs out at
+    /// the first section stop rather than off the bottom of the screen.
+    pub(crate) copy_lines: u32,
 }
 
 impl RouteLayout {
@@ -759,9 +761,7 @@ impl RouteLayout {
     ///
     /// The default is the Home hero's editorial measure (660), which is right for a screen whose
     /// COPY is the screen: Settings' narrative column carries the sentence that explains the list
-    /// beside it. A route whose LIST is the screen can prefer a narrower measure: Filmography
-    /// starts at 480, then `screen_for_title` accommodates its translated title, reclaiming space (`Person Screen.dc.html`, 2026-09-06:
-    /// "titles were truncating while half the frame held a static heading").
+    /// beside it. A route whose LIST is the screen can prefer a narrower one.
     ///
     /// **The REGION GAP does not move with it.** `COLUMN_GAP` is what makes the two columns read as
     /// related rather than as two screens side by side, and it is the one number here that belongs
@@ -780,6 +780,7 @@ impl RouteLayout {
             action,
             copy_gap: theme::space::MD,
             copy_y: 0.0,
+            copy_lines: 12,
         }
     }
 
@@ -789,6 +790,35 @@ impl RouteLayout {
     /// root rather than the second column of a different layout.
     pub(crate) const SETTINGS_MEASURE: f32 = 1616.0;
 
+    /// **The Settings rail's column width** — the reference's own `flex: 0 0 460px`.
+    pub(crate) const SETTINGS_RAIL_W: f32 = 460.0;
+    /// Where the rail's first stop starts: the mockup's `nav` at 32 below the bar, its 48px
+    /// `h1` with 24 under it → 245.
+    pub(crate) const SETTINGS_RAIL_TOP: f32 = 245.0;
+    /// One stop's plate height, and the step from one stop's top to the next: the reference's
+    /// 72px button with 6px of air.
+    pub(crate) const SETTINGS_RAIL_H: f32 = 72.0;
+    pub(crate) const SETTINGS_RAIL_PITCH: f32 = 78.0;
+
+    /// The rail's panel box: the mockup's `nav`, full height below the shared bar, 460 wide.
+    pub(crate) fn settings_rail() -> Rect {
+        let top = crate::ui::widgets::TOP_BAR_H;
+        Rect::new(0.0, top, Self::SETTINGS_RAIL_W, 1080.0 - top)
+    }
+
+    /// **One rail stop's plate**: 72 high, one pitch apart, with a small margin at each side — the
+    /// hover plate never runs to the screen edge (owner, 2026-12-17: "al pasar por encima el hover
+    /// un poco de margen a la izquierda pero no hasta el borde de la pantalla").
+    pub(crate) const SETTINGS_RAIL_SIDE: f32 = 16.0;
+    pub(crate) fn settings_rail_stop(i: usize) -> Rect {
+        Rect::new(
+            Self::SETTINGS_RAIL_SIDE,
+            Self::SETTINGS_RAIL_TOP + Self::SETTINGS_RAIL_PITCH * i as f32,
+            Self::SETTINGS_RAIL_W - 2.0 * Self::SETTINGS_RAIL_SIDE,
+            Self::SETTINGS_RAIL_H,
+        )
+    }
+
     /// **The Settings page's box, measured off the redesign mockup's DOM** (1920x1080): margins of
     /// 56 — the same 56 the top bar's avatar and clock already sit on — the title at 120, the
     /// sub-line at 182 and the card grid at 230, with the page's 80px foot.
@@ -797,27 +827,23 @@ impl RouteLayout {
     /// comp whose own gutter is 56, and the bar it sits under was already moved there. The trade is
     /// recorded in `plans/butaca-mockup-fidelity/plan.md` beside the bar's fixed material.
     pub(crate) fn settings() -> Self {
-        const MARGIN: f32 = 56.0;
-        const W: f32 = 1920.0 - 2.0 * MARGIN;
-        /// The mockup's `.page-title` BOX is at 120; its caps start 12 lower, and the label draws
-        /// cap-top at the rect it is handed, so the narrative rect carries the ink's own y.
-        const TITLE_INK_Y: f32 = 132.0;
-        /// The mockup's `.page-title` box: 44px of display type plus its 8px foot.
-        const TITLE_H: f32 = 62.0;
-        /// `.page-sub`: two 24px lines under the title.
-        const SUB_H: f32 = 48.0;
-        const GRID_Y: f32 = 230.0;
-        const FOOT: f32 = 80.0;
+        /// The mockup's `main`: below the bar, padding 40 top, 72 sides.
+        const PAD_X: f32 = 72.0;
+        const RAIL_W: f32 = RouteLayout::SETTINGS_RAIL_W;
+        let content = Rect::new(
+            RAIL_W + PAD_X,
+            crate::ui::widgets::TOP_BAR_H + 40.0,
+            1920.0 - PAD_X - (RAIL_W + PAD_X),
+            1080.0 - (crate::ui::widgets::TOP_BAR_H + 40.0),
+        );
         Self {
-            narrative: Rect::new(MARGIN, TITLE_INK_Y, W, TITLE_H),
-            content: Rect::new(MARGIN, GRID_Y, W, 1080.0 - FOOT - GRID_Y),
-            // This page draws no action row; the band is where the ladder puts it so a future
-            // status overlay still lands inside the page's own box.
-            action: Rect::new(MARGIN, 1080.0 - FOOT - ACTION_H, W, ACTION_H),
-            copy_gap: 10.0,
-            // `.page-sub`'s ink sits at 186 on the comp; the copy block draws its first line's cap
-            // top at the rect it is handed, so the rect carries the ink's y.
-            copy_y: 186.0,
+            // The rail's `h1` "Ajustes": 72 in from the edge, cap-top at 160 on the reference.
+            narrative: Rect::new(72.0, 163.0, RAIL_W - 72.0 - 24.0, 48.0),
+            content,
+            action: Rect::new(PAD_X, 1080.0 - 80.0 - ACTION_H, 1920.0 - 2.0 * PAD_X, ACTION_H),
+            copy_gap: 0.0,
+            copy_y: 0.0,
+            copy_lines: 0,
         }
     }
 
@@ -850,27 +876,7 @@ impl RouteLayout {
         let action = Rect::new(x, top + head, w, ACTION_H);
         let content_top = top + head + theme::space::MD;
         let content = Rect::new(x, content_top, w, (bottom - content_top).max(0.0));
-        Self { narrative, content, action, copy_gap: theme::space::MD, copy_y: 0.0 }
-    }
-
-    /// Allocate enough narrative width for an unbreakable title word at HERO size, while
-    /// preserving the caller's minimum content width. Short titles keep the preferred measure.
-    /// This is shared layout: tabs, rows, focus and paint must all consume the returned columns.
-    pub(crate) fn screen_for_title(
-        preferred_copy_w: f32,
-        min_content_w: f32,
-        title: &str,
-        measure: &dyn Measure,
-    ) -> Self {
-        let longest_word = title
-            .split(|c: char| c.is_whitespace() && c != '\u{a0}')
-            .map(|word| measure.width_str(word, theme::size::HERO, true))
-            .fold(0.0f32, f32::max);
-        let max_copy_w = (SAFE.w - COLUMN_GAP - min_content_w).max(0.0);
-        // Keep a short feature name on one line when possible, including expansion markers.
-        // Longer multiword titles use the bounded column and the shared title's wrapping policy.
-        let title_width = measure.width_str(title, theme::size::HERO, true);
-        Self::screen_with_copy_w(preferred_copy_w.max(longest_word).max(title_width).ceil().min(max_copy_w))
+        Self { narrative, content, action, copy_gap: theme::space::MD, copy_y: 0.0, copy_lines: 12 }
     }
 
     /// Keep a complete disclosure above its peer actions, reclaiming unused narrative width
@@ -1061,7 +1067,9 @@ impl RouteLayout {
             // one would put its own edge inside the overscan exclusion zone, which is the defect
             // `CHIP_FRAME` records for the profile chip. The chevron's bearing supplies the lead.
             let w = (self.crumb_rect(back_to, measure).w + theme::space::XS).min(self.narrative.w);
-            p.rrect(Rect::new(self.narrative.x, top, w, h), h * 0.5, h * 0.5, theme::CHROME_LIT);
+            let r = Rect::new(self.narrative.x, top, w, h);
+            p.rrect(r, h * 0.5, h * 0.5, theme::FOCUS_PLATE);
+            p.rring(r, h * 0.5, theme::FOCUS_RIM_W, theme::FOCUS_RIM);
         }
         icons::draw(
             p,
@@ -1173,7 +1181,7 @@ impl RouteLayout {
         let copy_bottom = self.action.y;
         TextView::new(copy, copy_size, theme::TEXT_READING)
             .leading(copy_size as f32 + theme::space::XS)
-            .max_lines(12)
+            .max_lines(self.copy_lines as usize)
             .draw(
                 p,
                 Rect::new(
@@ -1226,7 +1234,7 @@ mod tests {
 
     #[test]
     fn a_pre_home_ground_is_latched_from_its_explicit_seed_before_drawing() {
-        let rgb = [super::theme::SURFACE_APP[0], super::theme::SURFACE_APP[1], super::theme::SURFACE_APP[2]];
+        let rgb = [super::theme::surface_app()[0], super::theme::surface_app()[1], super::theme::surface_app()[2]];
         let seed = [rgb; 4];
         let ground = super::RouteGround::for_home(Some(seed));
         assert!(ground.is_latched());
@@ -1277,42 +1285,7 @@ mod tests {
     /// leading is given, which is a pitch for PROSE. The difference is 19.4px, and on a one-line
     /// title all of it lands between the title and the copy — `draw_narrative` stacks the copy at
     /// `title_h + space::MD`, so the family's stated 24px gap was drawing as ~43. This is the whole
-    /// of that correction as arithmetic, and it is here rather than in `filmography.rs` because the
-    /// route that noticed it is not the only one that drew it.
-    #[test]
-    fn translated_route_titles_grow_without_taking_the_content_minimum() {
-        struct TitleMeasure;
-        impl Measure for TitleMeasure {
-            fn width(&self, text: &std::ffi::CStr, size: i32, _bold: bool) -> f32 {
-                text.to_string_lossy().chars().count() as f32 * size as f32 * 0.6
-            }
-            fn cap_h(&self, size: i32) -> f32 { size as f32 * 0.7 }
-            fn line_h(&self, size: i32) -> f32 { size as f32 * 1.2 }
-        }
-        let measure = TitleMeasure;
-        let min_content = RouteLayout::screen().content.w;
-        for preference in [crate::i18n::Preference::En, crate::i18n::Preference::Es, crate::i18n::Preference::Be] {
-            let locale = crate::i18n::LocaleContext::resolve(preference, None, None, None, None);
-            let title = crate::i18n::msg::browse_person_filmography_in(&locale);
-            let layout = RouteLayout::screen_for_title(480.0, min_content, title, &measure);
-            let full_width = measure.width_str(title, theme::size::HERO, true);
-            assert!(layout.narrative.w >= full_width, "route label must fit in full: {title}");
-            assert!(layout.content.w >= min_content);
-            assert!(inside_safe(layout.content));
-            assert!(inside_safe(layout.narrative));
-            if preference == crate::i18n::Preference::Be {
-                assert!(layout.narrative.w > 480.0, "exercise the clipped screenshot's narrow column");
-            }
-        }
-        // Expansion beyond available width must wrap, never steal the content column.
-        let title = "ФільмаграфіяФільмаграфія";
-        let layout = RouteLayout::screen_for_title(480.0, min_content, title, &measure);
-        assert_eq!(layout.content.w, min_content);
-        let view = RouteLayout::narrative_title(title).with_measure(&measure);
-        assert!(view.measure_h(layout.narrative.w) > TITLE_LEADING);
-        assert!(!view.truncates(layout.narrative.w));
-    }
-
+    /// of that correction as arithmetic, and it is here because every route draws it.
     #[test]
     fn the_narrative_title_sets_at_the_design_systems_own_line_height() {
         assert!(
@@ -1323,7 +1296,7 @@ mod tests {
         // Asserting the constant alone is a tautology — deleting `.leading(TITLE_LEADING)` from the
         // builder reverts the entire correction and leaves that assertion green.
         assert!(
-            (RouteLayout::narrative_title("Filmography").line_h() - TITLE_LEADING).abs() < 0.01,
+            (RouteLayout::narrative_title("Settings").line_h() - TITLE_LEADING).abs() < 0.01,
             "the drawn title must set at TITLE_LEADING, not at TextView's derived reading pitch"
         );
         // …and the default it replaces, named so the size of the bug stays legible.
@@ -1353,7 +1326,7 @@ mod tests {
         }
         let measure = QuestionMeasure;
         let layout = RouteLayout::screen();
-        for preference in [crate::i18n::Preference::En, crate::i18n::Preference::Es, crate::i18n::Preference::Be] {
+        for &preference in crate::i18n::Preference::ALL {
             let locale = crate::i18n::LocaleContext::resolve(preference, None, None, None, None);
             for question in [crate::i18n::msg::settings_consent_crash_title_in(&locale),
                 crate::i18n::msg::settings_consent_product_title_in(&locale)] {
@@ -1970,7 +1943,7 @@ mod tests {
 
     /// **The regression this fallback shipped with**: a device capture of first-run consent read as
     /// "no ambient light" because three of the four authored stops sat within ~15 8-bit codes of
-    /// `theme::SURFACE_APP` in both hue and luminance — a wash with almost no wash in it. A real
+    /// `theme::surface_app()` in both hue and luminance — a wash with almost no wash in it. A real
     /// keyed hero ground gets its contrast from an actual photograph; this one has to author its
     /// own, so it is pinned directly: the brightest and darkest corners must differ by a real
     /// multiple (not `AmbientWash`'s own ~1.8x floor, which a near-uniform fallback could still
@@ -2014,7 +1987,7 @@ mod tests {
     fn every_fallback_corner_is_visibly_apart_from_the_app_surface() {
         for (i, corner) in theme::ROUTE_GROUND_FALLBACK.iter().enumerate() {
             let d: f32 = (0..3)
-                .map(|ch| (corner[ch] - theme::SURFACE_APP[ch]).abs())
+                .map(|ch| (corner[ch] - theme::surface_app()[ch]).abs())
                 .sum::<f32>()
                 / 3.0;
             assert!(

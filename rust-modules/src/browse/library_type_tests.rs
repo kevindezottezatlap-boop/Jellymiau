@@ -20,7 +20,7 @@ mod tests {
             key: "addedAt".into(), title: "Date Added".into(), default_desc: true,
         }]);
         current.sort_desc = true;
-        current.genre = Some(Arc::new(GenreEntry { id: "7".into(), title: "Drama".into() }));
+        current.genre_filter = vec![Arc::new(GenreEntry { id: "7".into(), title: "Drama".into() })];
         current.genres_done = true;
         current.letters = Arc::new(vec![("A".into(), 1), ("B".into(), 1)]);
         current.letters_done = true;
@@ -39,7 +39,7 @@ mod tests {
         assert!(listing.view().item(0).is_none());
         assert!(listing.view().sorts().is_empty());
         assert!(!listing.view().sort_desc());
-        assert!(listing.view().genre().is_none());
+        assert!(listing.view().genres_on().is_empty());
         assert!(listing.view().letters().is_empty());
         assert!(listing.view().cursor().is_none());
         assert!(listing.view().unwatched());
@@ -82,12 +82,12 @@ mod tests {
         assert!(!state.set_library_type(LibraryType::Seasons), "a movie library has no seasons");
         assert_eq!(state.query_gen(), gen);
         state.set_unwatched(true);
-        state.states[0].genre = Some(Arc::new(GenreEntry { id: "7".into(), title: "Drama".into() }));
+        state.states[0].genre_filter = vec![Arc::new(GenreEntry { id: "7".into(), title: "Drama".into() })];
         assert!(state.set_library_type(LibraryType::Collections));
         assert_ne!(state.query_gen(), gen);
         let listing = state.listing_snapshot();
         assert_eq!(listing.view().library_type(), LibraryType::Collections);
-        assert!(!listing.view().unwatched() && listing.view().genre().is_none(),
+        assert!(!listing.view().unwatched() && listing.view().genres_on().is_empty(),
             "neither filter reads as applied to a collections listing");
         assert!(!state.set_genre_by_id(Some("7")), "genres are the primary listing's");
 
@@ -102,9 +102,35 @@ mod tests {
     #[test]
     fn an_other_videos_library_has_its_own_labels() {
         let _en = crate::i18n::language_on_this_thread_for_test(crate::i18n::Preference::En);
-        assert_eq!(LibraryType::Primary.title(SecKind::Video), "Other Videos");
         assert_eq!(LibraryType::Primary.empty_readout(SecKind::Video, "Home Clips"), "No videos in Home Clips");
         assert_eq!(count_line(12, SecKind::Video), "12 videos");
         assert_eq!(count_line(-1, SecKind::Video), "Videos");
+    }
+
+    /// **The Géneros popover is a radio**: choosing a row REPLACES the whole genre filter, and
+    /// "All Genres" clears it. A genre the section never advertised is refused.
+    #[test]
+    fn the_genre_menu_replaces_the_set() {
+        let _guard = crate::testlock::serial();
+        let mut state = BrowseState::default();
+        seed_two_source_table_for_owner_test(&mut state);
+        state.set_cur(0);
+        state.states[0].genres = Arc::new(vec![
+            GenreEntry { id: "g1".into(), title: "Accion".into() },
+            GenreEntry { id: "g2".into(), title: "Comedia".into() },
+            GenreEntry { id: "g3".into(), title: "Drama".into() },
+        ]);
+        state.states[0].genres_done = true;
+        let query_gen = state.query_gen();
+        assert!(state.set_genre_by_id(Some("g1")));
+        assert_eq!(state.listing_snapshot().view().genres_on().len(), 1);
+        assert_ne!(state.query_gen(), query_gen, "a new filter is a new query");
+        assert!(state.set_genre_by_id(Some("g2")));
+        let replaced: Vec<String> = state.listing_snapshot().view().genres_on().iter()
+            .map(|genre| genre.id.clone()).collect();
+        assert_eq!(replaced, ["g2"], "the radio replaces, never combines");
+        assert!(!state.set_genre_by_id(Some("nope")), "a genre the section never advertised is refused");
+        assert!(state.set_genre_by_id(None));
+        assert!(state.listing_snapshot().view().genres_on().is_empty());
     }
 }

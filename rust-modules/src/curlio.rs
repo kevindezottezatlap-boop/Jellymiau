@@ -123,6 +123,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::checkpoint::{self, Checkpoint, NoCheckpoint, Pacer};
+use crate::origin::Origin;
 
 pub(crate) type CURL = c_void;
 pub(crate) type CURLM = c_void;
@@ -503,6 +504,14 @@ struct Xfer {
     range_start: i64,
     /// The final response's header block is complete: the point at which an open may return.
     headers_done: bool,
+    /// The origin this transfer may never leave, set when the caller confined the source
+    /// ([`CurlSource::open_reserved_on_origin`]). `None` leaves libcurl's own redirect following
+    /// in charge, which is what a progressive direct-play open and its CDN redirect want.
+    permitted: Option<Origin>,
+    /// A `Location` named a host outside [`permitted`](Xfer::permitted). The header callback
+    /// refuses the transfer at that point rather than let libcurl dial the next hop: the access
+    /// token travels in the query, so the hop itself is the disclosure.
+    refused: bool,
 }
 
 impl Xfer {
@@ -515,6 +524,8 @@ impl Xfer {
             range_total: -1,
             range_start: -1,
             headers_done: false,
+            permitted: None,
+            refused: false,
         }
     }
     fn reset(&mut self) {
@@ -525,6 +536,8 @@ impl Xfer {
         self.range_total = -1;
         self.range_start = -1;
         self.headers_done = false;
+        // `permitted` outlives a reset: a reopen or a seek is the same confined source.
+        self.refused = false;
     }
     fn pending(&self) -> usize {
         self.buf.len() - self.pos
@@ -607,7 +620,10 @@ impl CurlSource {
     }
 
     /// A reserved open whose every blocking wait consults `checkpoint`, with or without a caller
-    /// deadline — the HLS segment open, which must never drop its acquisition's checkpoint.
+    /// deadline, and UNCONFINED. Every caller in the app is confined to its playback origin
+    /// ([`open_reserved_on_origin`](Self::open_reserved_on_origin)); this is the host suite's way
+    /// to grade the checkpoint contract on its own.
+    #[cfg(test)]
     pub(crate) fn open_reserved_checked(
         url: &str,
         at: i64,
@@ -615,7 +631,33 @@ impl CurlSource {
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
     ) -> Result<Box<CurlSource>, OpenErr> {
-        Self::open_with_reservation_range_until(url, at, None, reservation, deadline, checkpoint)
+        Self::open_with_reservation_range_until(url, at, None, reservation, deadline, checkpoint, None)
+    }
+
+    /// [`open_reserved_checked`](Self::open_reserved_checked) confined to `origin`: this source's
+    /// opens, reopens and seeks may only address that origin, and a redirect naming any other is
+    /// refused before the next hop is dialled.
+    ///
+    /// The HLS path over TLS asks for this. Its URLs carry the access token in the query, and the
+    /// playlists and segments all belong to the playback server, so a hop elsewhere is a token
+    /// disclosure rather than a CDN handoff. A progressive direct-play open stays unconfined: its
+    /// redirect to a CDN is the normal way a server hands the bytes over.
+    pub(crate) fn open_reserved_on_origin(
+        url: &str,
+        origin: &Origin,
+        reservation: OpenReservation,
+        deadline: Option<std::time::Instant>,
+        checkpoint: &mut dyn Checkpoint,
+    ) -> Result<Box<CurlSource>, OpenErr> {
+        Self::open_with_reservation_range_until(
+            url,
+            0,
+            None,
+            reservation,
+            deadline,
+            checkpoint,
+            Some(origin),
+        )
     }
 
     /// [`open`](Self::open) with the availability verdict injected, so the host suite can grade
@@ -651,6 +693,7 @@ impl CurlSource {
             reservation,
             deadline,
             &mut NoCheckpoint,
+            None,
         )
     }
 
@@ -662,8 +705,9 @@ impl CurlSource {
         reservation: OpenReservation,
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
+        permitted: Option<&Origin>,
     ) -> Result<Box<CurlSource>, OpenErr> {
-        if !media_url_allowed(url) {
+        if !media_url_allowed(url) || !url_on_origin(url, permitted) {
             return Err(OpenErr::Local);
         }
         // The resolve pin, by this URL's host and port — see `net::resolve` for why the media
@@ -695,7 +739,10 @@ impl CurlSource {
             range: None,
             resolve_entry,
             resolve: std::ptr::null_mut(),
-            xfer: Box::new(Xfer::new()),
+            xfer: Box::new(Xfer {
+                permitted: permitted.cloned(),
+                ..Xfer::new()
+            }),
             abort: Arc::clone(&abort),
             off: 0,
             size: -1,
@@ -722,7 +769,9 @@ impl CurlSource {
         if self.abort.is_set() {
             return Err(OpenErr::Aborted);
         }
-        if !media_url_allowed(url) {
+        // A confined source stays confined across reopens: the HLS playlist and its segments are
+        // reopened on the same multi handle, and each of them is a fresh URL to grade.
+        if !media_url_allowed(url) || !url_on_origin(url, self.xfer.permitted.as_ref()) {
             return Err(OpenErr::Local);
         }
         let (origin, _) = crate::origin::split(url);
@@ -1008,6 +1057,16 @@ impl CurlSource {
     ) -> Result<(), OpenErr> {
         if self.abort.is_set() {
             return Err(OpenErr::Aborted);
+        }
+        // Graded BEFORE the transport verdict: refusing a hop aborts the transfer from the header
+        // callback, so libcurl's own rc describes the abort, not the server. No URL, host or query
+        // in this line — naming the host would re-log what was refused.
+        if self.xfer.refused {
+            crate::player::log(&format!(
+                "curlio: redirect {} REFUSED: this request may not leave its origin",
+                self.xfer.status
+            ));
+            return Err(OpenErr::Status(self.xfer.status));
         }
         if self.done && self.failed {
             if self.rc == CURLE_OPERATION_TIMEDOUT
@@ -1550,6 +1609,11 @@ extern "C" fn header_cb(ptr: *mut c_char, size: usize, nmemb: usize, ud: *mut c_
     let x = unsafe { &mut *(ud as *mut Xfer) };
     let line = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
     parse_header_line(x, line);
+    if x.refused {
+        // Short of the byte count, which is how a header callback tells libcurl to abort. Done
+        // HERE, while the 3xx block is still being read, so the next hop is never dialled.
+        return 0;
+    }
     n
 }
 
@@ -1583,6 +1647,41 @@ fn parse_header_line(x: &mut Xfer, line: &[u8]) {
         let (start, total) = parse_content_range(v);
         x.range_start = start;
         x.range_total = total;
+    } else if (300..400).contains(&x.status) {
+        if let Some(v) = header_value(t, b"location:") {
+            if let Some(permitted) = x.permitted.as_ref() {
+                x.refused = location_leaves_origin(permitted, v);
+            }
+        }
+    }
+}
+
+/// Is this request URL addressable by a source confined to `permitted`? Unconfined sources
+/// (`None`) admit every URL `media_url_allowed` already admits.
+fn url_on_origin(url: &str, permitted: Option<&Origin>) -> bool {
+    match permitted {
+        None => true,
+        Some(origin) => crate::stream::redirect::absolute_origin(url)
+            .is_some_and(|target| crate::stream::redirect::same_origin(origin, &target)),
+    }
+}
+
+/// Does this `Location` send the request to a different origin than the one it is confined to?
+///
+/// A RELATIVE location cannot change host, scheme or port, so it never leaves: only an absolute
+/// one is graded, and one whose authority cannot be read at all is refused rather than guessed.
+/// Bytes, not `&str`: a header value is not required to be UTF-8 and must not panic its way out.
+fn location_leaves_origin(permitted: &Origin, location: &[u8]) -> bool {
+    let lower: Vec<u8> = location.to_ascii_lowercase();
+    if !lower.starts_with(b"http://") && !lower.starts_with(b"https://") {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(location) else {
+        return true;
+    };
+    match crate::stream::redirect::absolute_origin(text) {
+        Some(next) => !crate::stream::redirect::same_origin(permitted, &next),
+        None => true,
     }
 }
 
@@ -2250,6 +2349,75 @@ mod tests {
         parse_header_line(&mut b, b"Server: caf\xC3\x28\r\n");
         parse_header_line(&mut b, b"Content-Length: 8\r\n");
         assert_eq!((b.status, b.body_len), (200, 8));
+    }
+
+    /// #552: the confined source's decision, with no libcurl and no socket in sight. A `Location`
+    /// is graded while the 3xx block is still arriving, so `refused` is what aborts the transfer
+    /// before the next hop is dialled with the token in the query.
+    #[test]
+    fn a_confined_transfer_refuses_a_location_that_leaves_its_origin() {
+        let origin = Origin::http("media.example", 8096);
+        let leaves = |loc: &str| location_leaves_origin(&origin, loc.as_bytes());
+        // Same origin, however it is spelled.
+        assert!(!leaves("http://media.example:8096/v2/master.m3u8?api_key=tok"));
+        assert!(!leaves("HTTP://MEDIA.EXAMPLE:8096/v2/master.m3u8"));
+        // Relative cannot change host, scheme or port, so it never leaves.
+        assert!(!leaves("/v2/master.m3u8"));
+        assert!(!leaves("segment-2.ts"));
+        // Another host, another port, another scheme: all off the origin.
+        assert!(leaves("http://cdn.example:8096/master.m3u8?api_key=tok"));
+        assert!(leaves("http://media.example:9000/master.m3u8"));
+        assert!(leaves("https://media.example:8096/master.m3u8"));
+        // Unreadable rather than guessed.
+        assert!(leaves("http://["));
+        assert!(leaves("http://media.example:0/x"));
+
+        // And the header callback is what carries that verdict into an abort.
+        let mut x = Xfer {
+            permitted: Some(origin.clone()),
+            ..Xfer::new()
+        };
+        parse_header_line(&mut x, b"HTTP/1.1 302 Found\r\n");
+        parse_header_line(&mut x, b"Location: http://cdn.example/seg.ts?api_key=tok\r\n");
+        assert!(x.refused, "the hop off the origin is refused");
+        assert_eq!(x.status, 302, "with the redirect's own status to report");
+
+        // An unconfined transfer is untouched: a progressive direct play follows its CDN redirect.
+        let mut free = Xfer::new();
+        parse_header_line(&mut free, b"HTTP/1.1 302 Found\r\n");
+        parse_header_line(&mut free, b"Location: http://cdn.example/seg.ts\r\n");
+        assert!(!free.refused, "an unconfined transfer follows the hop");
+
+        // A same-origin hop is followed, and a reset clears the verdict while keeping the confinement.
+        let mut same = Xfer {
+            permitted: Some(origin),
+            ..Xfer::new()
+        };
+        parse_header_line(&mut same, b"HTTP/1.1 302 Found\r\n");
+        parse_header_line(&mut same, b"Location: http://media.example:8096/v2.m3u8\r\n");
+        assert!(!same.refused);
+        same.refused = true;
+        same.reset();
+        assert!(!same.refused, "a reopen starts with no verdict");
+        assert!(same.permitted.is_some(), "and is still confined");
+    }
+
+    /// A confined source may not be ASKED for another origin either, which is what stops a
+    /// playlist whose child URL points elsewhere from being opened at all.
+    #[test]
+    fn a_confined_source_admits_only_its_own_origin() {
+        let origin = Origin::http("media.example", 8096);
+        assert!(url_on_origin(
+            "http://media.example:8096/hls/master.m3u8?api_key=tok",
+            Some(&origin)
+        ));
+        assert!(!url_on_origin("http://cdn.example:8096/seg.ts", Some(&origin)));
+        assert!(!url_on_origin("https://media.example:8096/seg.ts", Some(&origin)));
+        assert!(!url_on_origin("/relative/seg.ts", Some(&origin)));
+        assert!(
+            url_on_origin("http://anything.example/seg.ts", None),
+            "an unconfined source is unaffected"
+        );
     }
 
     #[test]

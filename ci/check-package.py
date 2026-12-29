@@ -936,6 +936,25 @@ if len(staged) != 1 and not REQUIRE_PACKAGE:
     # cheap path as well — which is the one `release.yml`'s `prepare` runs BEFORE it writes a tag.
     # Catching a missing note here costs a job; catching it after the build costs a tag that
     # points at a release nobody can publish.
+    # **The brand mark is ONE drawing, and the tile and the splash are composites of it.**
+    # `assets/logo-glyph.svg` is the armchair mark on transparency (what the splash lays down
+    # beside the wordmark); `assets/logo-mark.svg` re-states it on the launcher tile, because an
+    # SVG cannot include another reliably through `rsvg-convert`; `assets/splash.svg` is that same
+    # mark beside the wordmark (`assets/nombre.svg`). Copies of one drawing are exactly the drift
+    # this file exists to catch, and it would be silent: the launcher tile would keep an older
+    # mark than the app draws in its own splash.
+    _glyph = (ROOT / "assets/logo-glyph.svg").read_text(encoding="utf-8")
+    _tile = (ROOT / "assets/logo-mark.svg").read_text(encoding="utf-8")
+    _splash = (ROOT / "assets/splash.svg").read_text(encoding="utf-8")
+    _word = (ROOT / "assets/nombre.svg").read_text(encoding="utf-8")
+    # `\s` before the attribute: `id="brand"` also ends in `d="`, and matching that would compare
+    # the gradient ids rather than the geometry.
+    _paths = lambda text: set(re.findall(r'\sd="([^"]+)"', text))
+    check(bool(_paths(_glyph)) and _paths(_glyph) == _paths(_tile),
+          "the launcher tile's mark is the brand glyph's own path")
+    check(_paths(_splash) == _paths(_glyph) | _paths(_word),
+          "the splash is the brand mark plus the wordmark, and nothing else")
+
     if tracked_appinfo["id"] == flavor.STABLE_ID:
         print("== release documents (tracked) ==")
         _note = ROOT / f"docs/release-notes/v{v}.md"
@@ -1454,12 +1473,15 @@ print("== shipped fonts ==")
 # stop Monotype Arial coming back through a stale local copy, which is exactly how it would
 # return (the files are named appfont*.ttf, so nothing about the filename reveals the swap).
 ALLOWED = {"Inter", "Arimo", "Roboto", "Noto Sans", "Source Sans 3", "Noto Sans CJK KR",
-           "Manrope", "Fraunces"}
+           "Manrope", "Fraunces", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Thai",
+           "Noto Sans Devanagari"}
 for f in ("pkg/appfont.ttf", "pkg/appfont-bold.ttf", "pkg/appfont-cjk.ttf",
           "pkg/appfont-manrope-400.ttf", "pkg/appfont-manrope-600.ttf", "pkg/appfont-manrope-700.ttf",
           "pkg/appfont-brand-700.ttf", "pkg/appfont-clock-700.ttf", "pkg/appfont-manrope-800.ttf",
           "pkg/appfont-manrope-500.ttf", "pkg/appfont-manrope-500-sub.ttf",
-          "pkg/appfont-fraunces-600.ttf", "pkg/appfont-fraunces-700.ttf"):
+          "pkg/appfont-fraunces-600.ttf", "pkg/appfont-fraunces-700.ttf",
+          "pkg/appfont-arabic.ttf", "pkg/appfont-hebrew.ttf", "pkg/appfont-thai.ttf",
+          "pkg/appfont-devanagari.ttf"):
     fam = font_family(ROOT / f)
     check(fam in ALLOWED, f"{f} family={fam!r} is redistributable (allowed: {sorted(ALLOWED)})")
 # The fallback face, checked for PRESENCE separately: the payload assertion below only runs when
@@ -1542,7 +1564,9 @@ expected = {
     "appfont-manrope-400.ttf", "appfont-manrope-600.ttf", "appfont-manrope-700.ttf",
     "appfont-brand-700.ttf", "appfont-clock-700.ttf", "appfont-manrope-800.ttf",
     "appfont-manrope-500.ttf", "appfont-manrope-500-sub.ttf",
-    "appfont-fraunces-600.ttf", "appfont-fraunces-700.ttf", "OFL.txt",
+    "appfont-fraunces-600.ttf", "appfont-fraunces-700.ttf",
+    "appfont-arabic.ttf", "appfont-hebrew.ttf", "appfont-thai.ttf", "appfont-devanagari.ttf",
+    "OFL.txt",
     "THIRD-PARTY-NOTICES.md", "LICENSE", "LICENSING.md", "TRADEMARKS.md", *NEEDED_LICENCES,
 }
 data_blob = None

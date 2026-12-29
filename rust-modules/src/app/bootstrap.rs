@@ -1,11 +1,11 @@
 //! Controlled, pre-effect boot inputs. Resource handles never enter this private wire format.
-//! Home, Settings and the typed filmography-detail-return scenario have controlled inputs.
+//! Home, Settings and the typed person-detail-return scenario have controlled inputs.
 //! Other initial domains fail closed at preflight.
 
 use crate::ui::machine::{Canon, LogicalState};
 use crate::ui::rec::Recording;
 use serde::{Deserialize, Serialize};
-pub(crate) const CONTENT_SHAPE: &str = "ContentInitialV1{detail:str,detailsec:u32,detailok:bool,filmography:bool,personcredits:u32,nowan:bool};ContentResourcesV2{admission:Metadata(sid,rk,gen,client)|MetadataCancel(boundary,retired:DetailBatch)|Person(slot,gen,arg,guid,local?,client?,sid?),admitted:bool;result:DetailBatch(seq,req,terminal,Data(key,Option<Detail>)|Dropped(req)|Refused(req))|Person(slot,Mail(gen,Resolve|Media|Profile|Credits|Roles));PersonTerminal:slot+gen+kind-bound;DetailFloats:bits;ContentEffectsV1:complete_nav_store_request_return_memory}";
+pub(crate) const CONTENT_SHAPE: &str = "ContentInitialV2{detail:str,detailsec:u32,detailok:bool,nowan:bool};ContentResourcesV2{admission:Metadata(sid,rk,gen,client)|MetadataCancel(boundary,retired:DetailBatch)|Person(slot,gen,arg,guid,local?,client?,sid?),admitted:bool;result:DetailBatch(seq,req,terminal,Data(key,Option<Detail>)|Dropped(req)|Refused(req))|Person(slot,Mail(gen,Resolve|Media|Profile|Roles));PersonTerminal:slot+gen+kind-bound;DetailFloats:bits;ContentEffectsV1:complete_nav_store_request_return_memory}";
 pub(crate) mod effects;
 pub(crate) mod stores;
 #[cfg(test)]
@@ -180,8 +180,6 @@ pub(crate) struct ContentInitial {
     pub detail: String,
     pub detailsec: u32,
     pub detailok: bool,
-    pub filmography: bool,
-    pub personcredits: u32,
     pub nowan: bool,
 }
 
@@ -306,15 +304,14 @@ impl Initial {
             != crate::dev::listed(&self.triggers, "settings") {
             return Err("incoherent initial Settings input");
         }
-        let content_triggers = ["detail", "detailsec", "detailok", "filmography", "personcredits", "nowan"];
+        let content_triggers = ["detail", "detailsec", "nowan"];
         if let Some(content) = &self.content {
             // **`nowan` is a RECORDED FACT about the world, not a switch**, so a world that had the
             // resolver alive validates the same as one that did not. It used to be pinned to
             // `true`, which meant a re-recordable world could not exist at all: the fixture's own
             // world refused name lookups, and every detail and person result had to come from a
             // replay rather than from a server (issue #416).
-            if !content_detail_ok(&content.detail) || content.detailsec != 1 || !content.detailok
-                || !content.filmography || content.personcredits != 9
+            if !content_detail_ok(&content.detail) || content.detailsec != 1
                 || self.settings.is_some() {
                 return Err("unsupported initial content input");
             }
@@ -323,6 +320,10 @@ impl Initial {
             if self.content.is_some() != crate::dev::listed(&self.triggers, name) {
                 return Err("incoherent initial content input");
             }
+        }
+        if self.content.as_ref().is_some_and(|content| content.detailok)
+            != crate::dev::listed(&self.triggers, "detailok") {
+            return Err("incoherent initial content input");
         }
         match self.entropy {
             Entropy::Captured(Some(bytes)) if crate::server::session::client_id_from_entropy(bytes) != s.persisted.client_id =>
@@ -367,8 +368,7 @@ impl LogicalState for Initial {
         c.u32(self.primary_client).bool(self.automated);
         c.option(self.settings.as_ref(), |c, value| { c.str(value); });
         if let Some(v) = &self.content {
-            c.str("ContentInitialV1").str(&v.detail).u32(v.detailsec).bool(v.detailok)
-                .bool(v.filmography).u32(v.personcredits).bool(v.nowan);
+            c.str("ContentInitialV2").str(&v.detail).u32(v.detailsec).bool(v.detailok).bool(v.nowan);
         }
         c.seq(self.triggers.len());
         for trigger in &self.triggers { c.str(trigger); }

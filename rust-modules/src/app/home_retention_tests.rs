@@ -200,16 +200,16 @@ fn hero_edge_keys_page_without_seating_a_pager_or_leaving_the_control() {
     let selected = |rig: &Bridge, d: &Dispatcher<AppHost>| rig.with_home(d,
         |home, cx, _| home.hero_item::<AppHost>(cx).unwrap().rk.clone()).unwrap();
     let mut i = 2;
-    for (direction, control) in [(Key::Left, 0), (Key::Right, 1), (Key::Right, 1)] {
-        if control == 1 && d.focus().unwrap().elem == 0 {
-            frame(&mut d, &mut rig, AppArg::Home, tick(i), script_key(Key::Right, tick(i)));
-            i += 1;
-        }
+    for (direction, control) in [(Key::Left, 0), (Key::Right, 0), (Key::Right, 0)] {
         let before = selected(&rig, &d);
         frame(&mut d, &mut rig, AppArg::Home, tick(i), script_key(direction, tick(i)));
         i += 1;
         assert_eq!(d.focus().unwrap().elem, control);
         assert_ne!(selected(&rig, &d), before, "the delivered edge must page, not just report an edge");
+        for _ in 0..30 {
+            frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]);
+            i += 1;
+        }
         rig.with_home(&d, |home, cx, _| {
             let mut draw = DrawFrame::new(cx, crate::ui::Painter::root());
             home.record_stops(&mut draw, cx.views.hubs);
@@ -217,10 +217,6 @@ fn hero_edge_keys_page_without_seating_a_pager_or_leaving_the_control() {
             keys.sort();
             assert_eq!(keys, vec![0, 1], "pager chevron/dots are not hit stops");
         }).unwrap();
-        for _ in 0..30 {
-            frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]);
-            i += 1;
-        }
     }
 }
 
@@ -368,7 +364,7 @@ fn library_publishes_the_actual_container_strip() {
     bridge.capture_chrome(&mut dispatcher);
     let base = crate::ui::dispatch::STRIP_BASE;
     assert_eq!(dispatcher.nav.tabs.strip.iter().map(|member| member.elem).collect::<Vec<_>>(),
-        vec![base + 4, base, base + 1, base + 2, base + 6, base + 3, base + 7, base + 8]);
+        vec![base, base + 1, base + 2, base + 6, base + 3, base + 4]);
     assert_eq!(dispatcher.nav.tabs.strip_fallback, Some(base));
 }
 
@@ -387,7 +383,7 @@ fn favorites_publishes_the_container_strip_with_its_own_pill() {
     bridge.capture_chrome(&mut dispatcher);
     let base = crate::ui::dispatch::STRIP_BASE;
     assert_eq!(dispatcher.nav.tabs.strip.iter().map(|member| member.elem).collect::<Vec<_>>(),
-        vec![base + 4, base, base + 1, base + 2, base + 6, base + 3, base + 7, base + 8]);
+        vec![base, base + 1, base + 2, base + 6, base + 3, base + 4]);
     assert_eq!(dispatcher.nav.tabs.strip_fallback, Some(base + 6),
         "Favorites is the selected destination, not Home");
 }
@@ -467,6 +463,30 @@ fn removing_the_pressed_home_item_cancels_instead_of_activating_its_replacement(
     frame(&mut d, &mut rig, AppArg::Home, tick(42), vec![release_input(tick(42))]);
     for i in 43..80 { frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]); }
     assert!(rig.take_home_reqs().is_empty(), "a removed arm must not become a press on the replacement cursor");
+}
+
+/// Through the real key path: a tap on Play plays, holding it opens the film's page instead.
+#[test]
+fn ok_on_play_plays_and_holding_it_opens_the_films_page() {
+    let _guard = crate::testlock::serial();
+    for (held_frames, opens_page) in [(4, false), (60, true)] {
+        let mut d = Dispatcher::<AppHost>::new();
+        let mut rig = Bridge::for_test(|| 0);
+        rig.stores.hubs.seed_for_test(3, crate::catalog::HubState::Ready);
+        for i in 0..4 { frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]); }
+        assert_eq!(d.focus().unwrap().elem, 0, "Home opens on Play");
+        let mut down = script_key(Key::Ok, tick(4));
+        down.truncate(1);
+        frame(&mut d, &mut rig, AppArg::Home, tick(4), down);
+        for i in 5..5 + held_frames { frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]); }
+        let up = 5 + held_frames;
+        frame(&mut d, &mut rig, AppArg::Home, tick(up), vec![release_input(tick(up))]);
+        for i in up + 1..up + 40 { frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]); }
+        let reqs = rig.take_home_reqs();
+        assert_eq!(reqs.len(), 1, "held {held_frames} frames: one gesture, one request");
+        assert_eq!(matches!(reqs[0].1, HomeReq::Detail { .. }), opens_page, "held {held_frames} frames");
+        assert_eq!(matches!(reqs[0].1, HomeReq::Play { .. }), !opens_page, "held {held_frames} frames");
+    }
 }
 
 #[test]

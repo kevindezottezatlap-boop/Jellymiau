@@ -28,6 +28,7 @@ pub(crate) fn is_image_sub_codec(codec: &str) -> bool {
     matches!(
         codec.to_ascii_lowercase().as_str(),
         "pgs"
+            | "pgssub"
             | "hdmv_pgs_subtitle"
             | "vobsub"
             | "dvd_subtitle"
@@ -35,6 +36,16 @@ pub(crate) fn is_image_sub_codec(codec: &str) -> bool {
             | "dvb_subtitle"
             | "dvbsub"
     )
+}
+
+/// A subtitle codec as the row's badge spells it.
+pub(crate) fn format_name(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "pgssub" | "hdmv_pgs_subtitle" => "PGS".to_string(),
+        "subrip" => "SRT".to_string(),
+        "ssa" => "ASS".to_string(),
+        other => other.to_uppercase(),
+    }
 }
 
 /// What a Subtitles-panel row IS, by POSITION — one entry per drawn row, in the exact order the
@@ -47,6 +58,9 @@ pub(crate) enum RowTarget {
     Sub(usize),
     Timing,
     Color,
+    /// Open the online subtitle search (`ui::subtitles_panel`). The screen turns it into the panel
+    /// hand-off (`TrackOk::OpenSubtitles`), exactly as `Timing` becomes `OpenTiming`.
+    Search,
 }
 
 /// The one badge a track row may show — never more than one (`player.html:954`'s priority:
@@ -68,10 +82,15 @@ pub(crate) struct SubTrack {
     pub(crate) i: usize,
     /// The display language (`Stream.lang`, or the catalog's "Unknown").
     pub(crate) lang: String,
-    /// `SubLabel.source`, or the region fallback when that is empty (`track_label::region_detail`).
+    /// The variant of the language ("Latin America"), from the title or the tag.
+    pub(crate) region: Option<String>,
+    /// `SubLabel.source`.
     pub(crate) detail: String,
     pub(crate) kind: Kind,
     pub(crate) badge: Option<RowBadge>,
+    /// "PGS", "SRT", "ASS": a second badge, for an image track whose one badge says something else
+    /// and for text tracks that only their format tells apart.
+    pub(crate) format: Option<String>,
     /// `Some(n)` when this track is otherwise IDENTICAL (same lang, detail, badge) to at least one
     /// other offered track — an ordinal among the identical ones only (`player.html:959-962,1110`).
     pub(crate) ordinal: Option<u32>,
@@ -102,6 +121,10 @@ pub(crate) enum SubRow {
     InLanguage(SubTrack),
     Timing,
     Color,
+    /// The way out of the picker to the online provider search. Offered only where a search can
+    /// run at all (the signed-in Jellyfin server with a client), which is the caller's fact, not
+    /// the model's.
+    Search,
 }
 
 impl SubRow {
@@ -111,6 +134,7 @@ impl SubRow {
             SubRow::Flat(t) | SubRow::InLanguage(t) => RowTarget::Sub(t.i),
             SubRow::Timing => RowTarget::Timing,
             SubRow::Color => RowTarget::Color,
+            SubRow::Search => RowTarget::Search,
         }
     }
 }
@@ -146,23 +170,19 @@ fn sub_tracks(
             let lang = if s.lang.trim().is_empty() {
                 crate::i18n::msg::widgets_tracks_unknown().to_string()
             } else {
-                s.lang.clone()
+                super::language_name(&s.lang)
             };
             let container = names.sub(super::sub_render_ordinal(subs, i));
             let merged = track_label::track_name(&s.title, container, &lang);
             let label = track_label::parse(&merged, &lang, s.forced, s.sdh);
-            let mut detail = label.source;
-            if detail.is_empty() {
-                if let Some(region) = track_label::region_detail(&s.language_tag) {
-                    detail = region;
-                }
-            }
+            let region = label.region(&s.language_tag);
+            let detail = label.source;
             // the panel's one-badge priority: FORCED > SDH > EXTERNAL > an image codec
             let badge = match label.kind {
                 Kind::Forced => Some(RowBadge::Forced),
                 Kind::Sdh => Some(RowBadge::Sdh),
                 _ if s.external => Some(RowBadge::External),
-                _ if is_image_sub_codec(&s.codec) => Some(RowBadge::Codec(s.codec.to_uppercase())),
+                _ if is_image_sub_codec(&s.codec) => Some(RowBadge::Codec(format_name(&s.codec))),
                 _ => None,
             };
             let code = s.lang_code.trim();
@@ -172,13 +192,21 @@ fn sub_tracks(
                 (None, true) => LangGroup::Name(lang.clone()),
                 (None, false) => LangGroup::Alone(i),
             };
-            let track = SubTrack { i, lang, detail, kind: label.kind, badge, ordinal: None };
+            let format = (is_image_sub_codec(&s.codec) && !matches!(badge, Some(RowBadge::Codec(_)))).then(|| format_name(&s.codec));
+            let track = SubTrack { i, lang, detail, region, kind: label.kind, badge, format, ordinal: None };
             Some((track, group, key))
         })
         .collect();
 
-    type Identity = (String, String, Option<RowBadge>);
-    let identity = |t: &SubTrack| -> Identity { (t.lang.clone(), t.detail.clone(), t.badge.clone()) };
+    type Identity = (String, String, Option<String>, Kind, Option<RowBadge>, Option<String>);
+    let identity = |t: &SubTrack| -> Identity { (t.lang.clone(), t.detail.clone(), t.region.clone(), t.kind, t.badge.clone(), t.format.clone()) };
+    let keys: Vec<Identity> = out.iter().map(|(t, ..)| identity(t)).collect();
+    for (at, k) in keys.iter().enumerate() {
+        let mine = format_name(&subs[out[at].0.i].codec);
+        if keys.iter().zip(&out).any(|(o, (t, ..))| o == k && format_name(&subs[t.i].codec) != mine) {
+            out[at].0.format = Some(mine);
+        }
+    }
     let keys: Vec<Identity> = out.iter().map(|(t, ..)| identity(t)).collect();
     let mut totals: HashMap<&Identity, u32> = HashMap::new();
     for k in &keys {
@@ -200,13 +228,16 @@ fn sub_tracks(
 /// `subs` is the playing item's FULL subtitle list; `offered` is the subset this route offers
 /// (sidecars only where they can be drawn or burned); `names` is the demuxer's own tag list;
 /// `yours` is "your languages" in PREFERENCE order; `show_timing` is `!is_transcoding` (a
-/// transcode burns captions server-side, so no client offset can reach them).
+/// transcode burns captions server-side, so no client offset can reach them); `search_online`
+/// says whether the online provider search can run for this playback (the signed-in Jellyfin
+/// server with a client), because a row that opens nothing must not be drawn.
 pub(crate) fn sub_sections(
     subs: &[Stream],
     offered: &[usize],
     names: &crate::player::TrackNames,
     yours: &[String],
     show_timing: bool,
+    search_online: bool,
 ) -> Vec<SubSection> {
     // Each "yours" entry's canonical language, once: a track is "yours" when its own key is one
     // of these, and a "yours" language ranks by the first position that names it.
@@ -264,11 +295,14 @@ pub(crate) fn sub_sections(
 
     // 3. A headerless section: Timing (omitted under transcode), then Color — always a NEW
     // section, never folded into whatever came before.
-    let mut settings = Vec::with_capacity(2);
+    let mut settings = Vec::with_capacity(3);
     if show_timing {
         settings.push(SubRow::Timing);
     }
     settings.push(SubRow::Color);
+    if search_online {
+        settings.push(SubRow::Search);
+    }
     sections.push(SubSection { header: SubHeader::Bare, rows: settings });
 
     // 4. "Other languages": flat rows, sorted by language name then rank, with the count of
@@ -306,7 +340,7 @@ mod tests {
 
     fn layout(subs: &[Stream], codes: &[&str]) -> Vec<SubSection> {
         let offered: Vec<usize> = (0..subs.len()).collect();
-        sub_sections(subs, &offered, &TrackNames::new(), &yours(codes), true)
+        sub_sections(subs, &offered, &TrackNames::new(), &yours(codes), true, false)
     }
 
     fn headers(sections: &[SubSection]) -> Vec<SubHeader> {

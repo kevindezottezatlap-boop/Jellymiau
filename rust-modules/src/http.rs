@@ -177,6 +177,27 @@ pub(crate) fn request_post_json(
     request_with(origin, path, Method::Post, &all, None, body).response()
 }
 
+/// The most one control-plane answer may weigh, on both arms. A server is somebody else's machine
+/// and the plaintext arm can be answered by anything on the path, so a body that never ends has to
+/// end here rather than in the television's memory. The heaviest legitimate answers (a library page,
+/// an original-size backdrop) are far below it.
+const MAX_REPLY_BODY: usize = 64 * 1024 * 1024;
+
+/// **Nothing spliced into a request head may end a line.** The plaintext arm writes `path` and the
+/// headers straight onto the wire, so a CR/LF that arrives inside an id (a launcher's deep link, a
+/// server's own JSON) would close this request and open a second one that carries the token.
+fn head_is_clean(path: &str, headers: &[&str]) -> bool {
+    let clean = |s: &str| !s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f);
+    clean(path) && headers.iter().all(|h| clean(h))
+}
+
+/// The body the TLS arm hands to libcurl. A POST carries one even when it is empty (its parameters
+/// may ride in the query string); a GET and the body-less verbs carry none, which is what makes
+/// `net` name them through `CURLOPT_CUSTOMREQUEST`.
+fn tls_body(method: Method, req_body: &[u8]) -> Option<&[u8]> {
+    matches!(method, Method::Post).then_some(req_body)
+}
+
 fn request_with(
     origin: &Origin,
     path: &str,
@@ -186,6 +207,10 @@ fn request_with(
     req_body: &[u8],
 ) -> RequestOutcome {
     if !credential_transport_allowed(origin, path, headers) {
+        return RequestOutcome::Transport(None);
+    }
+    if !head_is_clean(path, headers) {
+        crate::log("http: refused a request whose head carries control bytes");
         return RequestOutcome::Transport(None);
     }
     match origin.scheme() {
@@ -463,6 +488,7 @@ fn plaintext(
     // transfer. Both still break, so what this function returns is unchanged — a short body is
     // handed back exactly as it is, and only the event log gains a fact.
     let mut recv_err = false;
+    let mut oversized = false;
     if opened == 0 {
         let mut chunk = vec![0u8; 65536];
         loop {
@@ -474,11 +500,23 @@ fn plaintext(
             if n == 0 {
                 break;
             }
+            if body.len() + n as usize > MAX_REPLY_BODY {
+                oversized = true;
+                break;
+            }
             body.extend_from_slice(&chunk[..n as usize]);
         }
-        crate::stream::note_short_body(method.as_str(), path, &hs, recv_err);
+        if !oversized {
+            crate::stream::note_short_body(method.as_str(), path, &hs, recv_err);
+        }
     }
     crate::stream::http_close(&mut *hs);
+    if oversized {
+        // The same verdict the TLS arm's bounded sink gives: a failed transfer, never a truncated
+        // body handed back as if it were the answer.
+        crate::log(&format!("http: response exceeded {MAX_REPLY_BODY} byte body limit"));
+        return RequestOutcome::Transport(None);
+    }
     // A status of 0 is not something a server sent — it is what `http_open`'s parser leaves when
     // the connection never produced an `HTTP/1.x NNN` line at all, i.e. a transport failure. It
     // must not reach a caller as a "response", because `classify` would read it as `Unreachable`
@@ -514,17 +552,13 @@ fn tls(
     pin: Option<&ResolvePin>,
     req_body: &[u8],
 ) -> RequestOutcome {
-    let _ = &req_body; // the tls arm forwards it to the socket layer below
     let url = format!("{}{}", origin.base(), path);
     let resolve = pin
         .filter(|p| p.host() == origin.host() && p.port() == origin.port())
         .map(crate::net::resolve::entry_of);
     let owned: Vec<String> = headers.iter().map(|h| (*h).to_string()).collect();
-    // A POST carries a body even when that body is empty: the legacy control plane's POSTs put
-    // their params in the query string — while GET and the body-less PUT carry none. `net` turns
-    // the second shape into `CURLOPT_CUSTOMREQUEST`.
-    let body: Option<&[u8]> = matches!(method, Method::Post).then_some(&[][..]);
-    let (timeouts, max_body) = (crate::net::API, None);
+    let body = tls_body(method, req_body);
+    let (timeouts, max_body) = (crate::net::API, Some(MAX_REPLY_BODY));
     // Server redirects are responses, never instructions: the path already carries a token. Keeping
     // `FOLLOWLOCATION` off also makes the TLS arm's 3xx semantics match the plaintext arm.
     match crate::net::request_result_evidence(
@@ -548,6 +582,25 @@ fn tls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The JSON POSTs (sign-in, Quick Connect, PlaybackInfo, session reports) reach libcurl with the
+    /// bytes their `Content-Length` announced. The TLS arm used to replace them with an empty slice.
+    #[test]
+    fn the_tls_arm_forwards_a_posts_own_body() {
+        assert_eq!(tls_body(Method::Post, b"{\"Username\":\"a\"}"), Some(&b"{\"Username\":\"a\"}"[..]));
+        assert_eq!(tls_body(Method::Post, b""), Some(&b""[..]), "a bodyless POST is still a POST");
+        assert_eq!(tls_body(Method::Get, b""), None);
+    }
+
+    /// A CR/LF inside an id would close this request and open a second one with the token on it.
+    #[test]
+    fn a_control_byte_never_reaches_the_request_head() {
+        assert!(head_is_clean("/Users/u/Items/a1-b2?Fields=Overview", &[ACCEPT_JSON]));
+        for bad in ["/Items/x\r\nHost: h", "/Items/x\ny", "/Items/\u{0}", "/Items/\u{7f}"] {
+            assert!(!head_is_clean(bad, &[]), "{bad:?}");
+        }
+        assert!(!head_is_clean("/Items/x", &["X-A: b\r\nX-C: d"]));
+    }
 
     /// The sign-in gate and the per-request gate answer the SAME question differently on a clean
     /// install, and both answers are the point: sign-in admits the private literal on the form

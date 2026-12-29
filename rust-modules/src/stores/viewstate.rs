@@ -94,6 +94,10 @@ impl ViewStateStore {
         }
     }
 
+    pub(crate) fn unanswered(&self) -> impl Iterator<Item = (ServerId, &str, crate::viewstate::Write)> {
+        self.state.unanswered()
+    }
+
     pub(crate) fn take_detail_refresh(&mut self) -> Option<DetailRefresh> {
         self.state.take_detail_refresh()
     }

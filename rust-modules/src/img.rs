@@ -73,6 +73,22 @@ fn decode_limits() -> image::Limits {
 /// failure lines as [`img_decode_rgba`] — for a worker that composes pixels itself (the collection
 /// fan baker) rather than handing a `malloc`'d buffer across the store.
 pub(crate) fn img_decode_owned(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    decode(data, None)
+}
+
+/// The size a `w`x`h` picture is brought down to so that it still COVERS `fit`, or `None` when it
+/// is already no larger than that.
+fn cover_size(w: u32, h: u32, fit: (u32, u32)) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 || fit.0 == 0 || fit.1 == 0 {
+        return None;
+    }
+    let k = (fit.0 as f32 / w as f32).max(fit.1 as f32 / h as f32);
+    (k < 1.0).then(|| (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1)))
+}
+
+/// `fit` is for a picture whose size nobody chose (a metadata provider's): it is reduced to cover
+/// that box BEFORE the RGBA copy, so a 4K original never costs its full four bytes a pixel.
+fn decode(data: &[u8], fit: Option<(u32, u32)>) -> Option<(u32, u32, Vec<u8>)> {
     if data.is_empty() {
         return None;
     }
@@ -91,6 +107,10 @@ pub(crate) fn img_decode_owned(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             .map_err(|e| format!("unreadable: {e}"))?;
         rdr.limits(decode_limits());
         let img = rdr.decode().map_err(|e| e.to_string())?;
+        let img = match fit.and_then(|b| cover_size(img.width(), img.height(), b)) {
+            Some((w, h)) => img.thumbnail_exact(w, h),
+            None => img,
+        };
         let r = img.to_rgba8();
         Ok((r.width(), r.height(), r.into_raw()))
     }));
@@ -150,6 +170,7 @@ pub(crate) fn img_malloc_copy(rgba: &[u8], detail: impl FnOnce() -> String) -> *
 pub(crate) fn img_decode_rgba(
     buf: *const c_uchar,
     len: c_int,
+    fit: Option<(u32, u32)>,
     w: *mut c_int,
     h: *mut c_int,
 ) -> *mut c_uchar {
@@ -157,7 +178,7 @@ pub(crate) fn img_decode_rgba(
         return ptr::null_mut();
     }
     let data = unsafe { std::slice::from_raw_parts(buf, len as usize) };
-    let Some((iw, ih, raw)) = img_decode_owned(data) else {
+    let Some((iw, ih, raw)) = decode(data, fit) else {
         return ptr::null_mut();
     };
     let px = img_malloc_copy(&raw, || format!("{iw}x{ih} len={len} magic={}", magic(data)));
@@ -187,4 +208,45 @@ pub(crate) fn img_upload_rgba(px: *const c_uchar, w: c_int, h: c_int) -> c_uint 
         return 0;
     }
     crate::gfx::upload_rgba(0, w, h, px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_nobody_sized_is_reduced_to_cover_its_tile() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1000, 562).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (w, h, px) = decode(png.get_ref(), Some((295, 166))).expect("decodes");
+        assert_eq!((w, h), (295, 166));
+        assert_eq!(px.len(), 295 * 166 * 4);
+        assert_eq!(cover_size(1000, 1500, (300, 166)), Some((300, 450)), "covers, never letterboxes");
+        assert_eq!(cover_size(200, 100, (295, 166)), None, "a small one is never enlarged");
+    }
+
+    /// #582 (upstream sostk/native-jelly d8827f06): a baseline JPEG written with ONE SCAN PER
+    /// COMPONENT and 4:2:0 subsampling decoded green and striped on zune-jpeg 0.5.15, which reads
+    /// past the end of a component's scan into the next (etemesi254/zune-image#419). Every poster
+    /// and backdrop in the app goes through this decoder, so the fixture stands for artwork.
+    ///
+    /// The fixture is four flat 32x32 quadrants: red, blue, green, grey.
+    #[test]
+    fn a_multi_scan_baseline_jpeg_keeps_its_colours() {
+        let jpeg = include_bytes!("../../tests/fixtures/multiscan-420.jpg");
+        let (w, h, px) = img_decode_owned(jpeg).expect("the fixture decodes");
+        assert_eq!((w, h), (64, 64));
+        for (x, y, want) in [
+            (16usize, 16usize, [200u8, 40, 40]),
+            (48, 16, [40, 40, 200]),
+            (16, 48, [40, 160, 40]),
+            (48, 48, [180, 180, 180]),
+        ] {
+            let got = &px[(y * 64 + x) * 4..][..3];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4),
+                "pixel ({x},{y}) is {got:?}, want {want:?}"
+            );
+        }
+    }
 }

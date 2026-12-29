@@ -209,7 +209,11 @@ def resolve_refs(text, by_slug):
 
 def capture(binary, scene, defaults, hero, keep, by_slug):
     """Boot one scene and return (png bytes, log text). Raises RuntimeError on any failure."""
-    srv, lib = mock_jf.serve(0, catalog=CATALOG, hero=hero)
+    # **A scene that PRINTS the server's address asks for a fixed port.** The mock otherwise
+    # listens on an ephemeral one, and a scene whose server card shows the URL then differs between
+    # two captures of itself — which the determinism gate catches, and which used to be papered over
+    # with a free region over the address box. A fixed port makes the address a constant instead.
+    srv, lib = mock_jf.serve(int(scene.get("port", 0)), catalog=CATALOG, hero=hero)
     mock_jf.run(srv)
     port = srv.server_address[1]
     rt = pathlib.Path(tempfile.mkdtemp(prefix=f"butaca-shot-{scene['name']}-"))

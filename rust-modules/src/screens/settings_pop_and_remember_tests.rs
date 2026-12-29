@@ -237,122 +237,6 @@ fn the_remembered_seats_are_part_of_the_hash() {
 }
 
 /// The wordmark crumb is a pointer target the surface owns, not a page: a click on it walks the
-/// inner stack exactly as BACK and LEFT do, and it declines at the root so the container answers
-/// (`RouteSurface`'s BACK branch makes the same two decisions).
-#[test]
-fn clicking_the_crumb_walks_back_to_the_settings_root() {
-    let mut s = RouteSurface::new(
-        EntryId(7),
-        InstanceId(0),
-        Family::Settings,
-        SettingsPage::Root,
-        crate::catalog::HubsSnapshot::empty_for_test().view(),
-    );
-    step(&mut s, ScreenEvent::Mount, None);
-    // The Jellyfin root's first row opens the server picker: any pushed page will do, this
-    // test is about where the crumb click goes once the stack is deeper than its root.
-    let servers_row = FocusKey {
-        entry: EntryId(7),
-        elem: 0,
-    };
-    step(&mut s, ScreenEvent::FocusMoved {
-        from: None,
-        to: servers_row,
-        by: crate::ui::screen::By::Dir,
-    }, Some(servers_row));
-    step(&mut s, ScreenEvent::Activate(servers_row.elem), Some(servers_row));
-    assert_eq!(s.inner.depth(), 2, "the server picker is up");
-    let out = step(
-        &mut s,
-        ScreenEvent::Activate(crate::screens::registry::HEADER_CRUMB),
-        Some(servers_row),
-    );
-    assert_eq!(s.inner.depth(), 1, "the crumb walked back to the root");
-    // `request` pops the INNER stack in place: the surface keeps its own entry and emits
-    // nothing above it, so the only thing to assert is that it did not dismiss itself.
-    assert!(
-        !out.iter()
-            .any(|st| matches!(&st.fx, Fx::Nav(NavOp::Dismiss(_)))),
-        "the crumb walks the stack, it does not retire the surface"
-    );
-}
-
-/// **The Back disc at the surface's own ROOT leaves Settings.** It is drawn by the root's header
-/// and published as a stop, and it used to answer nothing there: the surface handed the press to
-/// the root page, whose `Activate` arm answers `Handled::Yes` for any element it does not know (its
-/// row lookup misses and it returns anyway), so the press died inside the page and never reached
-/// the container that dismisses a surface. The owner reported exactly this: the disc is there, the
-/// arrows reach it, and OK does nothing.
-#[test]
-fn the_back_disc_at_the_surface_root_dismisses_it() {
-    let _g = crate::testlock::serial();
-    let _sess = scratch_session("surface-crumb-root");
-    let mut s = RouteSurface::new(
-        EntryId(7),
-        InstanceId(0),
-        Family::Settings,
-        SettingsPage::Root,
-        crate::catalog::HubsSnapshot::empty_for_test().view(),
-    );
-    step(&mut s, ScreenEvent::Mount, None);
-    assert_eq!(s.inner.depth(), 1);
-    let out = step(
-        &mut s,
-        ScreenEvent::Activate(crate::screens::registry::HEADER_CRUMB),
-        None,
-    );
-    assert!(
-        out.iter()
-            .any(|st| matches!(&st.fx, Fx::Nav(NavOp::Dismiss(e)) if *e == EntryId(7))),
-        "the disc at the root is the surface's dismissal, the same answer BACK gets there"
-    );
-}
-
-/// …and on a page that owns an inner level, the disc is that page's BACK: the Settings page has
-/// its own picker submenu, and the disc on the picker's header must close the picker before the
-/// surface walks its stack. Before the fix the surface popped the page straight out from under an
-/// open picker.
-#[test]
-fn the_back_disc_closes_the_pages_picker_before_leaving_it() {
-    let _g = crate::testlock::serial();
-    let _sess = scratch_session("surface-crumb-picker");
-    let mut s = RouteSurface::new(
-        EntryId(7),
-        InstanceId(0),
-        Family::Settings,
-        SettingsPage::Root,
-        crate::catalog::HubsSnapshot::empty_for_test().view(),
-    );
-    step(&mut s, ScreenEvent::Mount, None);
-    let quality = RootPage::new(EntryId(7))
-        .table
-        .sections
-        .iter()
-        .flat_map(|sec| sec.rows.iter())
-        .position(|r| r.label == crate::i18n::msg::settings_playback_quality())
-        .expect("the quality row is on the page") as u32;
-    let first = FocusKey { entry: EntryId(7), elem: quality };
-    step(&mut s, ScreenEvent::FocusMoved { from: None, to: first, by: By::Dir }, Some(first));
-    step(&mut s, ScreenEvent::Activate(first.elem), Some(first));
-    let mut probe = String::new();
-    <RouteSurface as Screen<InnerHost>>::state(&s).probe(&mut probe);
-    assert!(probe.contains("picker=Some(Quality)"), "a picker is open: {probe}");
-
-    let out = step(
-        &mut s,
-        ScreenEvent::Activate(crate::screens::registry::HEADER_CRUMB),
-        Some(first),
-    );
-    let mut probe = String::new();
-    <RouteSurface as Screen<InnerHost>>::state(&s).probe(&mut probe);
-    assert_eq!(s.inner.depth(), 1, "the page stays: the disc closed its picker, it did not leave");
-    assert!(probe.contains("picker=None"), "the picker is closed: {probe}");
-    assert!(
-        !out.iter().any(|st| matches!(&st.fx, Fx::Nav(NavOp::Dismiss(_)))),
-        "nothing above the surface was asked to leave"
-    );
-}
-
 /// Home sits in the header for the pointer only, and it names no route: a page cannot retire the
 /// stack, so the click becomes an application request (BACK at the root is the keyboard's road).
 #[test]
@@ -377,4 +261,44 @@ fn clicking_home_asks_the_application_to_retire_the_route() {
         )),
         "only the application can retire the route and land on Home"
     );
+}
+
+/// The servers page keeps the existing shared bar (the Settings root's chrome), adds its own
+/// Back disc in the bar's left corner, and that Back disc pops back to the root.
+#[test]
+fn the_servers_page_keeps_the_shared_bar_and_its_back_disc_pops() {
+    let _g = crate::testlock::serial();
+    let _sess = scratch_session("surface-servers-chrome");
+    let mut s = RouteSurface::new(
+        EntryId(0),
+        InstanceId(0),
+        Family::Settings,
+        SettingsPage::Root,
+        crate::catalog::HubsSnapshot::empty_for_test().view(),
+    );
+    step(&mut s, ScreenEvent::Mount, None);
+    assert_eq!(Screen::<InnerHost>::chrome_override(&s), None, "root keeps the shared bar");
+    assert!(Screen::<InnerHost>::strip_reachable(&s), "root's bar is reachable");
+    assert!(Screen::<InnerHost>::wants_back_mark(&s), "root's Back returns to the page underneath");
+
+    forwarded(&mut s, Fx::Nav(NavOp::Push(SettingsPage::Servers)));
+    assert_eq!(s.inner.depth(), 2);
+    assert_eq!(
+        Screen::<InnerHost>::chrome_override(&s),
+        None,
+        "the servers page keeps the shared bar"
+    );
+    assert!(
+        Screen::<InnerHost>::strip_reachable(&s),
+        "and the bar's pills stay reachable"
+    );
+    assert!(Screen::<InnerHost>::wants_back_mark(&s), "servers page asks for the bar's Back mark");
+
+    step(&mut s, ScreenEvent::Activate(crate::ui::dispatch::LIBRARY_BACK_KEY), None);
+    assert_eq!(s.inner.depth(), 1, "the bar's Back mark popped the inner stack");
+    assert_eq!(name(&s), word::SETTINGS, "and landed back on the Settings root");
+    assert!(Screen::<InnerHost>::wants_back_mark(&s));
+    let out = step(&mut s, ScreenEvent::Activate(crate::ui::dispatch::LIBRARY_BACK_KEY), None);
+    assert!(out.iter().any(|fx| matches!(fx.fx, Fx::Nav(NavOp::Dismiss(_)))),
+        "on the root it closes Settings, back to the page it was opened from");
 }

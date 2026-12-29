@@ -120,6 +120,8 @@ pub(crate) struct Scenarios {
     pub(crate) detail_tried: bool,
     /// `/tmp/butaca-collection=<ratingKey>` — direct Collection-page boot.
     pub(crate) collection_tried: bool,
+    /// `/tmp/butaca-playlists[=<id>]` — direct Playlists-page boot (the list, or one playlist).
+    pub(crate) playlists_tried: bool,
     /// The headless detail-page walk (`butaca-detail`/`-play`), see [`ContentBoot`].
     pub(crate) content_boot: Option<ContentBoot>,
     pub(crate) play_tried: bool,
@@ -465,7 +467,8 @@ pub(crate) fn replay_trigger_value() -> Option<String> {
 // =================================================================================================
 
 /// The `/tmp/butaca-detail`/`-play` headless walk: which section/column to press into, whether
-/// to activate the focused control, and whether to continue into the cast/crew filmography strip.
+/// to activate the focused control, and whether to go on to
+/// the person's biography sheet.
 /// Moved verbatim out of `app/content.rs` (phase 10 lane P) — its own module doc said as much:
 /// "Content navigation during the legacy route transition" was never true of this type, which
 /// exists only to script a boot trigger through the real focus/activate path.
@@ -478,9 +481,8 @@ pub(crate) struct ContentBoot {
     down: u32,
     right: u32,
     activate: bool,
-    filmography: bool,
-    /// `/tmp/butaca-bio` — once the person page has landed, present its biography sheet. It
-    /// rides the same wait as `filmography` because it needs the same thing: the person's profile
+    /// `/tmp/butaca-bio` — once the person page has landed, present its biography sheet. The
+    /// person's profile
     /// has to have ARRIVED, or the sheet is offered over a header that has not decided whether its
     /// prose is truncated yet.
     bio: bool,
@@ -491,7 +493,7 @@ pub(crate) struct ContentBoot {
 impl ContentBoot {
     fn controlled(sid: crate::registry::ServerId, input: &crate::app::bootstrap::ContentInitial) -> Self {
         Self { sid, rk: input.detail.clone(), season:None, down:input.detailsec, right:0,
-            activate:input.detailok, filmography:input.filmography, bio:false,
+            activate:input.detailok, bio:false,
             waiting_person:false, ready_seen:false }
     }
     /// Is the page this boot is waiting for the one on top?
@@ -508,7 +510,6 @@ impl ContentBoot {
             down: crate::dev::read("detailsec").and_then(|s| s.parse().ok()).unwrap_or(0),
             right: crate::dev::read("detailcol").and_then(|s| s.parse().ok()).unwrap_or(0),
             activate: crate::dev::flag("detailok") || crate::dev::flag("detailplay"),
-            filmography: crate::dev::flag("filmography"),
             bio: crate::dev::flag("bio"),
             waiting_person: false,
             ready_seen: false,
@@ -531,22 +532,14 @@ pub(crate) fn detailplay_forces_headless_hud() -> bool {
 pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
     use crate::app::bridge;
     use crate::screens::registry::{AppArg, ContentArg};
-    use crate::ui::machine::{Delivery, Fx, MachineId, NavOp};
+    use crate::ui::machine::{Delivery, Fx, MachineId};
     use crate::ui::screen::ScreenEvent;
 
     let Some(mut boot) = app.scenarios.content_boot.take() else { return };
     let ready = if boot.waiting_person {
         app.pages.nav.top_page().is_some_and(|entry| {
             let AppArg::Content(ContentArg::Person { sid, key, .. }) = &entry.arg else { return false };
-            app.bridge.person_view().current().is_some_and(|p| p.sid == *sid && p.key == *key
-                // **The BIO sheet waits for the person, not for the CREDITS.** The filmography
-                // needs `credited`/`landed` because it is a list of them; the biography needs the
-                // person's own facts, which the header already has. Requiring the credits here
-                // would be requiring something a headless boot cannot have: they come from
-                // the account service, which answers an injected server token 401 (`account: …
-                // HTTP 401` in the event log), so the wait would never end and the trigger would
-                // present nothing at all, measured on the simulator, 2026-09-10.
-                && (boot.bio || (p.credited && p.landed)))
+            app.bridge.person_view().current().is_some_and(|p| p.sid == *sid && p.key == *key)
         })
     } else {
         let meta = app.bridge.metadata_view();
@@ -560,7 +553,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
         app.scenarios.content_boot = Some(boot);
         return;
     }
-    if boot.waiting_person && boot.bio {
+    if boot.waiting_person {
         // `/tmp/butaca-bio` — the person page's biography sheet, presented through the same
         // door OK on the header uses (`ContentPanel::Bio`) and gated on the same predicate, so the
         // trigger cannot open a sheet an interactive press would have refused. It exists because
@@ -590,15 +583,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
         app.scenarios.content_boot = Some(boot);
         return;
     }
-    if boot.waiting_person {
-        let person = app.pages.nav.top_page().map(|e| e.arg.clone());
-        if let Some(AppArg::Content(ContentArg::Person { sid, key, .. })) = person {
-            app.pages.nav.next_style = crate::ui::containers::modal::Style::Opaque { snapshot: true };
-            app.pages.request(MachineId::Nav, NavOp::Present(AppArg::Content(
-                ContentArg::Filmography { sid, key })));
-            return;
-        }
-    } else if boot.is_top(&app.pages) {
+    if boot.is_top(&app.pages) {
         let key = if boot.down > 0 {
             boot.down -= 1;
             Some(Key::Down)
@@ -666,7 +651,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
                         Delivery::Screen(ScreenEvent::Activate(focus.elem))));
                 }
             }
-            if !boot.filmography && !boot.bio { return; }
+            if !boot.bio { return; }
             boot.waiting_person = true;
             boot.ready_seen = false;
         }
@@ -688,7 +673,7 @@ mod content_boot_tests {
     fn delayed_detail_and_season_landings_do_not_consume_headless_directions() {
         let sid = crate::registry::ServerId::UNSET;
         let mut boot = ContentBoot { sid, rk: "1001".into(), season: Some(2), down: 2, right: 1,
-            activate: true, filmography: false, bio: false, waiting_person: false, ready_seen: false };
+            activate: true, bio: false, waiting_person: false, ready_seen: false };
         let ready_for = |loaded, d, sl| detail_boot_ready(sid, "1001", Some(2), loaded, d, sl);
         let loaded = Some((sid, "1001", Some(2)));
         for ready in [
@@ -941,10 +926,12 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
 
 /// `/tmp/butaca-settingspicker` — open a named Settings picker through the real D-pad/OK path, so
 /// the 1920x1080 capture shows the ANCHORED selector, not one pushed programmatically. It opens the
-/// root (the same door `settings_boot_arm` uses), then walks the root's column DOWN to the picker's
-/// row one press per frame, then OK. The row depths are the root's flat column order: the three
-/// *Servidor* rows, then the *Reproducción* knobs (Quality third), then the *Audio* knobs
-/// (Subtitle size first).
+/// root (the same door `settings_boot_arm` uses), then walks the root's one column DOWN to the
+/// picker's row one press per frame, then OK. **The row depths are the root's flat order, which is
+/// the rail's own section order**: *Cuenta* (server, add, disconnect), *Pantalla de inicio* (show
+/// recently added), *Reproducción* (quality first) and *Subtítulos* (subtitle size first). A depth
+/// that no longer matches lands OK on a different row — on `quality` it used to land on *Add
+/// server*, which asked the loop for the sign-in form and made the capture show the login page.
 fn settingspicker_arm(app: &mut App, fr: &mut Frame) {
     if app.scenarios.settingspicker_tried {
         return;
@@ -953,9 +940,12 @@ fn settingspicker_arm(app: &mut App, fr: &mut Frame) {
         app.scenarios.settingspicker_tried = true;
         return;
     };
-    let steps: u8 = match target.trim() {
-        "quality" => 2,
-        "subtitle-size" => 6,
+    // The Settings page opens on Cuenta with the cursor on its first row. LEFT reaches the rail
+    // (the Cuenta stop), DOWN walks to the section, RIGHT enters it and seats its first control:
+    // Playback's first row is *Calidad predeterminada* and Subtitles' first is *Tamaño del texto*.
+    let steps: &[Key] = match target.trim() {
+        "quality" => &[Key::Left, Key::Down, Key::Down, Key::Down, Key::Right],
+        "subtitle-size" => &[Key::Left, Key::Down, Key::Down, Key::Down, Key::Down, Key::Right],
         _other => {
             #[cfg(feature = "devtriggers")]
             crate::log(&format!("BADTRIGGER settingspicker target {_other:?} unknown"));
@@ -976,13 +966,14 @@ fn settingspicker_arm(app: &mut App, fr: &mut Frame) {
     if fr.now.wrapping_sub(app.scenarios.settingspicker_last_ms) < 500 {
         return;
     }
-    if app.scenarios.settingspicker_step < steps {
+    if (app.scenarios.settingspicker_step as usize) < steps.len() {
         if fr.now.wrapping_sub(app.scenarios.settingspicker_last_ms) < 140 {
             return;
         }
+        let key = steps[app.scenarios.settingspicker_step as usize];
         app.scenarios.settingspicker_step += 1;
         app.scenarios.settingspicker_last_ms = fr.now.max(1);
-        for ev in crate::app::bridge::script_key(Key::Down, Tick { ms: fr.now, dt_us: 0 }) {
+        for ev in crate::app::bridge::script_key(key, Tick { ms: fr.now, dt_us: 0 }) {
             app.inputs.push(ev);
         }
     } else if !app.scenarios.settingspicker_tried
@@ -1194,6 +1185,20 @@ fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
             sid, &rk, 0, crate::i18n::msg::browse_collection_kind()))));
     #[cfg(feature = "devtriggers")]
     crate::log(&format!("butaca-collection: rk={rk} server={} start", sid.raw()));
+    true
+}
+
+/// `/tmp/butaca-playlists[=<id>]` — mount the Playlists page. A value deep-links into one
+/// playlist's entries; an empty value opens the list. The store supplies the rows asynchronously.
+fn playlists_arm(app: &mut App, fr: &mut Frame) -> bool {
+    if app.scenarios.playlists_tried || fr.now.wrapping_sub(app.t0) <= 500 { return true; }
+    app.scenarios.playlists_tried = true;
+    let Some(value) = crate::dev::read("playlists") else { return true };
+    let playlist = (!value.is_empty()).then_some(value);
+    crate::app::bridge::nav_push(&mut app.pages, AppArg::Playlists(
+        crate::screens::registry::PlaylistsArg { playlist, add: None }));
+    #[cfg(feature = "devtriggers")]
+    crate::log("butaca-playlists: start");
     true
 }
 
@@ -1762,6 +1767,9 @@ pub(crate) unsafe fn each_frame(app: &mut App, fr: &mut Frame) -> bool {
         return false;
     }
     if !collection_arm(app, fr) {
+        return false;
+    }
+    if !playlists_arm(app, fr) {
         return false;
     }
     if !play_arm(app, fr) {

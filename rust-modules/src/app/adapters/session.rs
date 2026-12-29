@@ -438,6 +438,7 @@ impl SessionAdapter {
             // stores fail closed at once), and the form's flow resets. One site covers both
             // sign-out and delete-all-local-data: every account teardown funnels through here.
             {
+                crate::jellyfin::switch::abandon();
                 crate::jellyfin::boot::erase_config();
                 crate::jellyfin::uninstall();
                 crate::jellyfin::signin::reset();
@@ -736,7 +737,8 @@ mod tests {
         let plan = CommitPlan { authority: crate::server::session::SaveAuthority::FreshReauthentication,
             ..queued_plan(&crate::server::session::load()) };
         enqueue_test_commit(&mut adapter, plan);
-        assert!(adapter.take_committed().is_none(), "admitted, not yet run");
+        // Admit only: polling here too would race the worker, which may already be done (#643).
+        adapter.submit_commit();
         crate::storage_worker::drain_for_test();
         let completed = adapter.take_committed().expect("the new sign-in's commit runs");
         assert!(matches!(completed.disk, Ok(Some(_))), "the new credential is written");

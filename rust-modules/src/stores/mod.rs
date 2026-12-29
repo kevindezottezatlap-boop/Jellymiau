@@ -39,6 +39,7 @@ pub(crate) mod hubs;
 pub(crate) mod metadata;
 pub(crate) mod person;
 pub(crate) mod collection;
+pub(crate) mod playlists;
 pub(crate) mod search;
 pub(crate) mod viewstate;
 
@@ -53,6 +54,7 @@ pub(crate) struct Stores {
     pub(crate) metadata: metadata::MetadataStore,
     pub(crate) person: person::PersonStore,
     pub(crate) collection: collection::CollectionStore,
+    pub(crate) playlists: playlists::PlaylistsStore,
     pub(crate) search: search::SearchStore,
     pub(crate) viewstate: std::cell::RefCell<viewstate::ViewStateStore>,
 }
@@ -67,6 +69,7 @@ impl Default for Stores {
             metadata: metadata::MetadataStore::default(),
             person: person::PersonStore::default(),
             collection: collection::CollectionStore::default(),
+            playlists: playlists::PlaylistsStore::default(),
             search: search::SearchStore::default(),
             viewstate: std::cell::RefCell::new(viewstate::ViewStateStore::default()),
         }
@@ -95,6 +98,16 @@ impl Stores {
 
     pub(crate) fn collection_view(&self) -> crate::collection::CollectionView<'_> {
         self.collection.view()
+    }
+
+    pub(crate) fn playlists_run(&mut self, cmd: playlists::PlaylistsCmd) -> bool {
+        self.playlists.run(cmd)
+    }
+
+    pub(crate) fn playlists_pump(&mut self) -> bool { self.playlists.pump(&self.landgate) }
+
+    pub(crate) fn playlists_view(&self) -> crate::playlists::PlaylistsView<'_> {
+        self.playlists.view()
     }
 
     pub(crate) fn person_pump(&mut self) -> bool {
@@ -205,6 +218,7 @@ impl Stores {
         match id {
             StoreId::Browse => self.browse.borrow().gen(),
             StoreId::Collection => self.collection.gen(),
+            StoreId::Playlists => self.playlists.gen(),
             StoreId::Hubs => self.hubs.gen(),
             StoreId::Metadata => self.metadata.gen(),
             StoreId::Person => self.person.gen(),
@@ -230,6 +244,9 @@ impl Stores {
         if let Some(generation) = self.collection.take_notice() {
             notices.push((StoreId::Collection, generation));
         }
+        if let Some(generation) = self.playlists.take_notice() {
+            notices.push((StoreId::Playlists, generation));
+        }
         if let Some(generation) = self.search.take_notice() {
             notices.push((StoreId::Search, generation));
         }
@@ -251,6 +268,8 @@ pub(crate) enum StoreId {
     ViewState,
     /// Appended so every pre-collection store keeps its recorded ordinal.
     Collection,
+    /// Appended so every pre-playlists store keeps its recorded ordinal.
+    Playlists,
 }
 
 /// Route-scoped background work, distinct from a user command. Polling an idle store must not
@@ -274,7 +293,7 @@ impl StoreWork {
 }
 
 impl StoreId {
-    pub(crate) const ALL: [StoreId; 7] = [
+    pub(crate) const ALL: [StoreId; 8] = [
         StoreId::Browse,
         StoreId::Hubs,
         StoreId::Metadata,
@@ -282,6 +301,7 @@ impl StoreId {
         StoreId::Person,
         StoreId::ViewState,
         StoreId::Collection,
+        StoreId::Playlists,
     ];
 
     /// The library's ordinal for this store (spec §5.1: the library never names `StoreId`).
@@ -297,6 +317,7 @@ impl StoreId {
         match self {
             StoreId::Browse => "browse",
             StoreId::Collection => "collection",
+            StoreId::Playlists => "playlists",
             StoreId::Hubs => "hubs",
             StoreId::Metadata => "metadata",
             StoreId::Search => "search",
@@ -316,6 +337,7 @@ pub(crate) enum StoreCmd {
     Search(search::SearchCmd),
     Person(person::PersonCmd),
     Collection(collection::CollectionCmd),
+    Playlists(playlists::PlaylistsCmd),
     ViewState(viewstate::ViewStateCmd),
 }
 
@@ -328,6 +350,7 @@ impl StoreCmd {
             StoreCmd::Search(_) => StoreId::Search,
             StoreCmd::Person(_) => StoreId::Person,
             StoreCmd::Collection(_) => StoreId::Collection,
+            StoreCmd::Playlists(_) => StoreId::Playlists,
             StoreCmd::ViewState(_) => StoreId::ViewState,
         }
     }

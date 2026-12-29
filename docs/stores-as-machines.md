@@ -28,7 +28,7 @@ surface directly; its deleted Browse migration allowlist is distinct from the re
 `Arc` mailbox and notice. Its zero-tolerance `viewstate-owner` gate has no allowlist.
 `Stores::person` owns the open model, generation, retry ladders and dev-seed latch alongside a
 rotated `Arc<PersonAdapter>` containing the unchanged indexed fetch claims/mailboxes. `AppViews`
-lends its `PersonView` to Person, Filmography and PersonBio; `person-owner` rejects every old free
+lends its `PersonView` to Person and PersonBio; `person-owner` rejects every old free
 read/mutation facade and storage selector with no allowlist.
 
 ## 1. What a store is, today
@@ -87,9 +87,8 @@ the "legacy callers' combined pass" it was the last caller of — is deleted wit
 `stores::hubs::pump`. The catalog row is `request_refetch_hubs`, `request_retry`, `reset` (private,
 the last one `#[cfg(test)]`-only), reached only through `HubsCmd::{RefetchHubs,Retry,Reset}` via
 `Bridge::hubs_run`, called from `app/{boot,run}.rs`; the owned Home emits `StoreCmd::Hubs(..)` and
-never a mutator, and the store's own `tick` is what a frame drives now. Person, Filmography and
-PersonBio read only the owner-borrowed
-`PersonView`; Filmography reacts to Person notices but does not mutate the store.
+never a mutator, and the store's own `tick` is what a frame drives now. Person and
+PersonBio read only the owner-borrowed `PersonView`.
 
 Every one of those calls is followed, in the SAME frame and often in the same statement, by a
 read that assumes it took effect: `set_cur` then `kick_letters` (reads `cur()`), `set_query` then

@@ -27,7 +27,7 @@ fn locale_resolution_separates_language_from_formatting() {
             .language(),
         Language::Be
     );
-    for tag in ["fr-FR", "be-Latn", "garbage\r\nheader", "C"] {
+    for tag in ["sv-SE", "be-Latn", "zh-TW", "zh-HK", "zh-Hant-TW", "garbage\r\nheader", "C"] {
         assert_eq!(
             LocaleContext::resolve(Preference::System, Some(tag), None, None, None).language(),
             Language::En
@@ -87,12 +87,14 @@ fn settings_replies_are_typed_and_refusals_do_not_look_like_success() {
 }
 #[test]
 fn all_catalog_glyphs_exist_in_both_shipped_text_faces() {
+    // Chinese, Japanese and Korean are drawn by the shared fallback, which both weights reach.
+    let cjk = crate::fontcov::shipped("appfont-cjk.ttf").as_ref().unwrap();
     for name in ["appfont.ttf", "appfont-bold.ttf"] {
         let cov = crate::fontcov::shipped(name).as_ref().unwrap();
         for s in msg::CORPUS.iter().copied().chain(["ІіЎўЁё’"]) {
             for ch in s.chars().filter(|c| !c.is_control()) {
                 assert!(
-                    cov.contains(ch as u32),
+                    cov.contains(ch as u32) || cjk.contains(ch as u32),
                     "{name}: missing {ch:?} U+{:04X}",
                     ch as u32
                 );
@@ -109,4 +111,51 @@ fn pseudo_locale_exercises_expansion_without_changing_arguments() {
     assert!(text.starts_with("[!! "));
     assert!(text.contains("name {literal}"));
     assert!(msg::core_system_default_in(&cx).len() > "System default".len());
+}
+
+#[test]
+fn the_runtime_and_the_catalog_compiler_ship_the_same_languages() {
+    let runtime: Vec<_> = Preference::ALL.iter().map(|p| (format!("{p:?}"), p.tag())).collect();
+    let compiled: Vec<_> =
+        catalog_tests::LANGUAGES.iter().map(|l| (l.0.to_string(), l.1)).collect();
+    assert_eq!(runtime, compiled);
+}
+
+/// The tags a webOS television reports, each answered in its own language.
+#[test]
+fn every_shipped_language_is_reached_from_the_televisions_locale() {
+    for (tag, want) in [
+        ("en-US", Language::En), ("es-ES", Language::Es), ("be-BY", Language::Be),
+        ("fr-CA", Language::Fr), ("de-AT", Language::De), ("it-IT", Language::It),
+        ("pt-BR", Language::PtBr), ("pt-PT", Language::PtBr), ("nl-NL", Language::Nl),
+        ("pl-PL", Language::Pl), ("ru-RU", Language::Ru), ("tr-TR", Language::Tr),
+        ("id-ID", Language::Id), ("vi-VN", Language::Vi), ("zh-Hans-CN", Language::ZhHans),
+        ("zh-CN", Language::ZhHans), ("ja-JP", Language::Ja), ("ko-KR", Language::Ko),
+    ] {
+        let cx = LocaleContext::resolve(Preference::System, Some(tag), None, None, None);
+        assert_eq!(cx.language(), want, "{tag}");
+        assert_eq!(cx.format_locale(), tag, "the region is kept for dates and numbers");
+    }
+    for &p in Preference::ALL {
+        assert_eq!(Preference::from_tag(p.tag()), p);
+        assert_eq!(LocaleContext::resolve(p, None, None, None, None).language().tag(), p.tag());
+    }
+}
+
+/// CLDR's categories as ICU reports them are the ones each catalog is required to spell out.
+#[test]
+fn every_plural_category_a_language_can_produce_is_in_its_catalog() {
+    for (&p, spec) in Preference::ALL.iter().zip(catalog_tests::LANGUAGES) {
+        let cx = LocaleContext::resolve(p, None, None, None, None);
+        for n in (0..=200).chain([1_000, 1_000_000, 2_000_000]) {
+            let category = format!("{:?}", cx.plural(n)).to_lowercase();
+            assert!(spec.2.contains(&category.as_str()), "{}: {n} is {category}", p.tag());
+        }
+    }
+}
+
+#[test]
+fn turkish_capitals_keep_the_dotted_i() {
+    assert_eq!(uppercase_for(Language::Tr, "bitiş ışık"), "BİTİŞ IŞIK");
+    assert_eq!(uppercase_for(Language::Id, "bitis"), "BITIS");
 }

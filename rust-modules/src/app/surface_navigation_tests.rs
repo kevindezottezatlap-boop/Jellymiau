@@ -22,16 +22,11 @@ fn content_instances_compare_item_identity_and_keep_distinct_entries() {
 #[test]
 fn a_page_arg_wears_the_chrome_its_own_table_says() {
     for r in every_route() {
-        let want = if matches!(
-            r,
-            AppArg::Home
-                | AppArg::Library
-                | AppArg::Search
-                | AppArg::Content(ContentArg::Detail { .. })
-        ) {
-            Chrome::TabBar
-        } else {
-            Chrome::None
+        let want = match r {
+            AppArg::Home | AppArg::Library | AppArg::Search => Chrome::TabBar,
+            // The detail page has no bar and keeps the clock (the reference strips the bar).
+            AppArg::Content(ContentArg::Detail { .. }) => Chrome::Clock,
+            _ => Chrome::None,
         };
         assert_eq!(r.chrome(), want, "{}", super::super::words::route_word(&r));
     }
@@ -443,22 +438,15 @@ fn back_leaves_the_add_server_form_that_settings_pushed() {
     assert!(settings_up(walk.d));
     walk.press(Key::Ok);
     assert_eq!(overlay_word(walk.d), Some("servers"), "OK opened the server picker");
-    // With no configured servers the picker's first row is *Add by password*.
+    // With no configured servers the picker's first item is *+ Añadir servidor*, which pushes the
+    // add page inside the Settings surface with the password mode armed.
     walk.press(Key::Ok);
-    assert_eq!(
-        walk.rig.take_reqs(),
-        vec![LoopReq::JfAddServer],
-        "the add row asks the loop for the password form"
-    );
-    // The loop's own arm, verbatim: arm add mode, PUSH the form over the surface.
-    crate::jellyfin::signin::set_add_mode(true);
-    nav_push(walk.d, AppArg::Login);
-    walk.settle();
-    assert_eq!(walk.d.top_screen().map(|s| s.name()), Some("login"), "the form is up over Settings");
+    assert_eq!(overlay_word(walk.d), Some("login"), "the add page is up inside Settings");
+    assert!(crate::jellyfin::signin::add_mode(), "add-server mode is armed");
+    assert!(!crate::jellyfin::quick_connect::add_mode(), "quick connect is disarmed");
 
     walk.press(Key::Back);
-    assert_eq!(walk.d.top_screen().map(|s| s.name()), Some("home"), "BACK left the form");
-    assert!(settings_up(walk.d), "and the surface it was pushed over is back");
+    assert!(settings_up(walk.d), "the surface stays up");
     assert_eq!(overlay_word(walk.d), Some("servers"), "on the page that asked");
     assert!(!crate::jellyfin::signin::add_mode(), "add-server mode is disarmed");
 }
@@ -479,26 +467,23 @@ fn back_leaves_the_quick_connect_form_after_its_poll_died() {
     open_settings(&mut d);
     let mut walk = SettingsWalk { d: &mut d, rig: &mut rig, t: 1 };
     walk.settle();
-    walk.press(Key::Right); // the root's grid: Select server | Quick connect
+    // The root opens on Cuenta y servidor's first row (*Perfil y servidor*), whose OK opens the
+    // servers page. With no configured servers its items are *+ Añadir servidor* and *Conexión
+    // rápida*; RIGHT reaches the quick pill, whose OK pushes the add page in quick mode.
     walk.press(Key::Ok);
-    assert_eq!(
-        walk.rig.take_reqs(),
-        vec![LoopReq::JfQuickConnect],
-        "the Quick Connect row asks the loop for the code form"
-    );
-    crate::jellyfin::quick_connect::set_add_mode(true);
-    nav_push(walk.d, AppArg::Login);
-    walk.settle();
-    assert_eq!(walk.d.top_screen().map(|s| s.name()), Some("login"));
+    assert_eq!(overlay_word(walk.d), Some("servers"), "OK opened the server picker");
+    walk.press(Key::Right);
+    walk.press(Key::Ok);
+    assert_eq!(overlay_word(walk.d), Some("login"), "the quick form is up inside Settings");
+    assert!(crate::jellyfin::quick_connect::add_mode(), "quick connect is armed");
 
     // What the worker's cancelled poll leaves behind.
     crate::jellyfin::quick_connect::set_phase_for_test(
         crate::jellyfin::quick_connect::Phase::Failed(crate::jellyfin::quick_connect::Fail::TimedOut),
     );
     walk.press(Key::Back);
-    assert_eq!(walk.d.top_screen().map(|s| s.name()), Some("home"), "BACK left the form");
     assert!(settings_up(walk.d), "the surface is back");
-    assert_eq!(overlay_word(walk.d), Some("settings"), "at its own root");
+    assert_eq!(overlay_word(walk.d), Some("servers"), "on the page that asked");
     assert_eq!(
         crate::jellyfin::quick_connect::phase(),
         crate::jellyfin::quick_connect::Phase::Editing,
@@ -1105,10 +1090,14 @@ fn search_route_steps_the_shared_strip_so_its_published_rects_do_not_go_stale() 
     rig.capture_chrome(&mut d);
 
     let base = crate::ui::dispatch::STRIP_BASE;
-    let search_member = |d: &Dispatcher<AppHost>| {
-        d.nav.tabs.strip.iter().find(|m| m.elem == base + 3).copied().expect("Search pill published")
+    // Search is the bar's own disc now, not a pill: the pill whose rect the stale scroll moved
+    // is the row's first one.
+    let pill_member = |d: &Dispatcher<AppHost>| {
+        let members = &d.nav.tabs.strip;
+        members.iter().skip(1).find(|m| m.elem < base + 3).copied()
+            .or_else(|| members.last().copied()).expect("a strip pill published")
     };
-    let before = search_member(&d);
+    let before = pill_member(&d);
     let stale_gap = (before.drawn.x - before.target.x).abs();
     assert!(stale_gap > 10.0,
         "the synthetic wide vocabulary must actually leave the scroll away from Search's own target; gap={stale_gap}");
@@ -1120,7 +1109,7 @@ fn search_route_steps_the_shared_strip_so_its_published_rects_do_not_go_stale() 
         rig.update_home_chrome(&mut d, &mut glass, 1.0 / 60.0);
     }
 
-    let after = search_member(&d);
+    let after = pill_member(&d);
     let settled_gap = (after.drawn.x - after.target.x).abs();
     assert!(settled_gap < 1.0,
         "the strip's published rect must travel to its target once Search steps it each frame \
@@ -1279,4 +1268,159 @@ fn a_second_open_of_the_pending_detail_page_leaves_no_seed_behind() {
     for i in 1..30u32 { super::frame(&mut d, &mut rig, tick(400 + i * 16), vec![]); }
     assert_eq!(d.nav.tabs.stack.depth(), 2, "one detail page, not two");
     assert!(rig.mounter.seed.is_none(), "no unspent seed is left for a later mount");
+}
+
+/// **The shared bar's pills are published while Settings is open.** The surface is opaque and the
+/// bar over it is drawn by the dispatcher (`draw_chrome`), but the rects a click is tested against
+/// are `nav.tabs.strip`'s members, which `Bridge::capture_chrome` publishes. Its route match used
+/// to stop at Detail, so every frame with Settings open ran `d.nav.tabs.strip.clear()`: the bar
+/// rendered and its pills were dead (owner's report, 2026-12-06). The click itself is graded on the
+/// simulator, where a presented frame fills the hit map (no GL here, so `front()` is empty in
+/// tests); what this pins is the publication the click needs, keyed to the element the surface
+/// already answers with `LoopReq::ChromeTab`.
+#[test]
+fn the_settings_surface_publishes_the_bars_pills() {
+    let _g = crate::testlock::serial();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    rig.stores.browse.borrow_mut().seed_two_source_table_for_test();
+    rig.refresh_browse_directory();
+    frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
+    for i in 1..10u32 { frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]); }
+    let from_home = d.nav.tabs.strip.len();
+    assert!(from_home > 0, "premise: Home publishes the bar");
+    open_settings(&mut d);
+    for i in 10..20u32 { frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]); }
+    assert_eq!(overlay_word(&d), Some("settings"), "premise: the surface is open");
+    assert_eq!(d.nav.tabs.strip.len(), from_home + 1,
+        "the surface keeps the whole bar and leads it with Back");
+    assert!(d.nav.tabs.strip.iter().any(|m| m.elem == crate::ui::dispatch::LIBRARY_BACK_KEY));
+    assert!(d.nav.tabs.strip.iter().any(|m| m.elem == crate::ui::dispatch::STRIP_BASE),
+        "the Home icon is back on the Settings bar (owner, 2026-12-16)");
+    let shows = crate::ui::dispatch::STRIP_BASE + 2;
+    let member = d.nav.tabs.strip.iter().find(|m| m.elem == shows).copied()
+        .expect("the Settings surface publishes the shared bar's pills");
+    assert!(member.drawn.w > 0.0 && member.drawn.h > 0.0, "the published rect is the drawn one");
+    assert_eq!(crate::screens::registry::chrome_element_request(shows),
+        Some(crate::screens::registry::LoopReq::ChromeTab(crate::screens::registry::HomeTab::Shows)),
+        "…and the element it publishes is the one the surface already answers");
+}
+
+/// **The arrow keys reach the shared bar on a bar-wearing SURFACE.** Settings is not a page, so the
+/// strip was composed only for the top PAGE and its group never joined the focus model: the bar was
+/// drawn and the remote could not stand on it (owner, 2026-12-06). The page declares the same pair
+/// of `Link`s Home declares — UP from its rows to the strip, DOWN back — and the surface forwards
+/// them, answers the bar's `PressCommit` itself, and the pill's request dismisses the surface before
+/// the destination is selected.
+#[test]
+fn the_remote_reaches_the_shared_bar_from_settings() {
+    let _g = crate::testlock::serial();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    rig.stores.browse.borrow_mut().seed_two_source_table_for_test();
+    rig.refresh_browse_directory();
+    frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
+    let mut t = 16u32;
+    open_settings(&mut d);
+    for _ in 0..10 { frame(&mut d, &mut rig, AppArg::Home, tick(t), vec![]); t += 16; }
+    assert_eq!(overlay_word(&d), Some("settings"), "premise: the surface is open");
+    let row = d.focus().expect("Settings seats a row");
+    assert!(row.elem < crate::ui::dispatch::STRIP_BASE, "premise: focus starts on a row");
+
+    frame(&mut d, &mut rig, AppArg::Home, tick(t), script_key(Key::Up, tick(t)));
+    t += 16;
+    frame(&mut d, &mut rig, AppArg::Home, tick(t), vec![]);
+    t += 16;
+    let bar = d.focus().expect("the bar takes the focus");
+    assert!(
+        bar.elem >= crate::ui::dispatch::STRIP_BASE,
+        "UP from the rows lands on the shared bar, got elem {}",
+        bar.elem
+    );
+    // Settings is reached from the profile menu now (#503), so no gear element exists to land on:
+    // UP from the rows must stop on a destination pill, never a control that re-opens this page.
+
+    // OK: a strip control is a `Control`, so the engine arms it on the down edge and commits a
+    // `PressCommit`, which the surface answers with the pill's `LoopReq` (`run.rs`'s loop is what
+    // performs it — this harness stops at the request, and the simulator grades the landing).
+    frame(&mut d, &mut rig, AppArg::Home, tick(t), script_key(Key::Ok, tick(t)));
+    t += 16;
+    for _ in 0..40 { frame(&mut d, &mut rig, AppArg::Home, tick(t), vec![]); t += 16; }
+    assert!(
+        rig.take_reqs().iter().any(|r| matches!(
+            r, crate::screens::registry::LoopReq::ChromeTab(_))),
+        "OK on the pill asks for its destination"
+    );
+}
+
+
+/// **Settings lights its bar whatever page it was opened from.** A film page wears no bar, so the
+/// loop skipped the bar's springs while Settings stood on one: only the search disc, which has no
+/// spring, answered the pointer.
+#[test]
+fn settings_opened_from_a_film_page_still_lights_the_bar() {
+    let _g = crate::testlock::serial();
+    let film = AppArg::Content(ContentArg::Detail { sid: crate::registry::ServerId::UNSET, rk: "1001".into() });
+    for page in [AppArg::Home, film] {
+        let mut d = Dispatcher::<AppHost>::new();
+        let mut rig = Bridge::for_test(|| 0);
+        rig.stores.browse.borrow_mut().seed_two_source_table_for_test();
+        rig.refresh_browse_directory();
+        let mut glass = crate::ui::frame::glass::GlassPlan::new();
+        for i in 0..5u32 { frame(&mut d, &mut rig, page.clone(), tick(i), vec![]); }
+        assert_eq!(super::steps_shared_bar(&d), page.chrome() == Chrome::TabBar);
+        open_settings(&mut d);
+        for i in 5..60u32 {
+            // UP lands on the search disc, and LEFT of it is the row's last pill.
+            let keys = match i {
+                20 => script_key(Key::Up, tick(i)),
+                30 => script_key(Key::Left, tick(i)),
+                _ => vec![],
+            };
+            frame(&mut d, &mut rig, page.clone(), tick(i), keys);
+            if super::steps_shared_bar(&d) { rig.update_home_chrome(&mut d, &mut glass, 1.0 / 60.0); }
+        }
+        assert!(d.focus().is_some_and(|k| k.elem >= crate::ui::dispatch::STRIP_BASE),
+            "premise: the focus is on the bar");
+        assert!(rig.strip.focus_pill() >= 0, "{:?}: the focused pill is lit", page.chrome());
+        assert_eq!(rig.strip.selection_pill(), -1, "and Settings marks no destination");
+    }
+}
+
+/// **The bar's top-left corner holds ONE thing, and a surface takes it** (#447).
+///
+/// Opening Library's Sort menu drew the shared Back control over the Butaca wordmark: the two are
+/// different draw paths into the same box, and each was answering only for itself. The rule is
+/// that the brand leaves the corner while a surface is up, and this pins both halves of it — the
+/// page that wears the bar paints the brand when nothing is open, and NO page paints it while a
+/// surface owns the corner.
+///
+/// **This drives `Bridge::paints_wordmark`** — the exact decision `draw_chrome` makes at the
+/// wordmark — for `draws_chrome_for`'s reason: `draw_chrome`'s body measures real strings with no
+/// font loaded on a host, so the paint cannot be driven end to end and the rule has to be pinned
+/// where it is decided. Observed RED by dropping the `!nav.surface_open` term (every bar-wearing
+/// page then kept its brand under an open surface).
+#[test]
+fn the_bars_wordmark_stands_down_while_a_surface_owns_the_corner() {
+    let corner_free = crate::ui::screen::NavPresentation::default();
+    let surface_up = crate::ui::screen::NavPresentation { surface_open: true, ..corner_free };
+    for r in every_route() {
+        let name = super::super::words::route_word(&r);
+        let wears_the_bar = r.chrome() == Chrome::TabBar;
+        assert_eq!(
+            Bridge::paints_wordmark(&r, &corner_free), wears_the_bar,
+            "{name}: the brand belongs to the page that wears the bar, and only to it"
+        );
+        assert!(
+            !Bridge::paints_wordmark(&r, &surface_up),
+            "{name}: a surface owns the top-left corner, so the brand must leave it"
+        );
+    }
+    // Settings is the surface whose own disc the owner saw behind the wordmark, so its host page
+    // is the case that has to hold: the bar is drawn a second time above it, and that pass is the
+    // one that must arrive with no brand.
+    assert_eq!(AppArg::Settings(SettingsPage::Root).chrome(), Chrome::TabBar,
+        "premise: Settings' host bar is the shared one");
+    assert!(!Bridge::paints_wordmark(&AppArg::Library, &surface_up),
+        "opening the Sort menu leaves Library's bar up — with no wordmark in the disc's corner");
 }

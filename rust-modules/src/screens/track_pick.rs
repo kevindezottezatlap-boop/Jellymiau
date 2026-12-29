@@ -118,6 +118,16 @@ pub(crate) fn choices(d: &Detail, audio: bool) -> Vec<Choice> {
     }
 }
 
+/// The line of each of [`choices`]' rows, Off included: one list, so a name cannot stand on the
+/// row that commits its neighbour.
+fn labels(d: &Detail, audio: bool) -> Vec<String> {
+    if audio {
+        d.audio.iter().map(row_label).collect()
+    } else {
+        std::iter::once(crate::i18n::msg::widgets_tracks_off().to_string()).chain(d.subs.iter().map(sub_row_label)).collect()
+    }
+}
+
 /// Under the disc when there is room, above it when there is not, never over it, so the control
 /// that opened the panel stays readable beside its own list.
 pub(crate) fn panel_at(a: Rect, content_h: f32) -> Rect {
@@ -150,11 +160,7 @@ impl TrackPickScreen {
     fn rebuild(&mut self, meta: crate::metadata::MetadataView<'_>) {
         let d = meta.current();
         let next = d.map(|d| choices(d, self.arg.audio)).unwrap_or_default();
-        let labels: Vec<String> = match d {
-            Some(d) if self.arg.audio => d.audio.iter().map(row_label).collect(),
-            Some(d) => d.subs.iter().map(sub_row_label).collect(),
-            None => Vec::new(),
-        };
+        let labels = d.map(|d| labels(d, self.arg.audio)).unwrap_or_default();
         if next == self.choices && labels == self.labels && !self.choices.is_empty() {
             return;
         }
@@ -162,13 +168,10 @@ impl TrackPickScreen {
         self.choices = next;
         self.labels = labels;
         let mut sec = Section::new("");
-        for (i, choice) in self.choices.iter().enumerate() {
-            let label = if choice.off {
-                crate::i18n::msg::widgets_tracks_off().to_string()
-            } else {
-                self.labels.get(i).cloned().unwrap_or_default()
-            };
-            let row = Row::new(&label).checked(choice.sid == self.arg.chosen);
+        for (choice, label) in self.choices.iter().zip(&self.labels) {
+            // The language, and under it what tells its tracks apart: one line does not fit both.
+            let (lang, facts) = label.split_once(" \u{b7} ").unwrap_or((label, ""));
+            let row = Row::new(lang).detail(facts).checked(choice.sid == self.arg.chosen);
             // The Off row leads with the crossed-out mark the tracks panel uses for the same
             // answer; a track row's own line already says what it is.
             sec = sec.row(if choice.off { row.licon(Icon::Close) } else { row });
@@ -423,6 +426,19 @@ mod tests {
         ]);
     }
 
+    /// Every name used to stand one row above its own track: picking "Español" played the next one.
+    #[test]
+    fn each_name_stands_on_the_row_that_commits_its_track() {
+        let mut d = item();
+        d.subs.push(stream(4, "spa", "PGSSUB"));
+        let rows: Vec<(i64, String)> = choices(&d, false).iter().map(|c| c.sid).zip(labels(&d, false)).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], (0, crate::i18n::msg::widgets_tracks_off().to_string()));
+        assert!(rows[1].0 == 3 && rows[1].1.starts_with("English"), "{rows:?}");
+        assert!(rows[2].0 == 4 && rows[2].1.starts_with("Español"), "{rows:?}");
+        assert_eq!(choices(&d, true).len(), labels(&d, true).len());
+    }
+
     /// The message names ONE half, so a pick from one disc cannot clear the other's choice.
     #[test]
     fn a_commit_names_only_the_half_the_list_was_about() {
@@ -465,11 +481,7 @@ mod tests {
         let mut text = stream(1, "es", "subrip");
         text.language_tag = "es-419".into();
         let line = sub_row_label(&text);
-        assert_eq!(
-            line.split(" \u{b7} ").last(),
-            Some("Latinoam\u{e9}rica"),
-            "got {line}"
-        );
+        assert!(line.contains(" \u{b7} Latin America"), "got {line}");
         // The host suite resolves the catalogue in the process language, so grade the row's own
         // words rather than a re-read of the same message.
         let plain = crate::i18n::msg::widgets_subs_plain_text();
@@ -483,7 +495,7 @@ mod tests {
         image.language_tag = "es-ES".into();
         let line = sub_row_label(&image);
         assert!(!line.contains(crate::i18n::msg::widgets_subs_plain_text()), "got {line}");
-        assert!(line.contains("Espa\u{f1}a"), "got {line}");
+        assert!(line.contains("Spain"), "got {line}");
     }
 
     #[test]
@@ -497,6 +509,12 @@ mod tests {
         let mut flagged = stream(2, "spa", "srt");
         flagged.sdh = true;
         assert!(row_label(&flagged).contains("SDH"));
+        let mut latin = stream(4, "spa", "ac3");
+        latin.title = "Español Latino DD 5.1".into();
+        assert_eq!(row_label(&latin), "Español \u{b7} Dolby Digital \u{b7} Latin America");
+        let mut image = stream(5, "spa", "PGSSUB");
+        image.title = "Castellano forzados (PGS)".into();
+        assert_eq!(row_label(&image), "Español \u{b7} PGS \u{b7} Forced \u{b7} Spain");
         assert_eq!(row_label(&stream(3, "", "")), crate::i18n::msg::browse_detail_unknown());
     }
 }

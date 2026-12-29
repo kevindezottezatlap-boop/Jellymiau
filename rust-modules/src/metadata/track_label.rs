@@ -16,7 +16,7 @@
 /// A track's kind, in the SINGLE priority a Subtitles-panel row cares about (rank, badge, and the
 /// fallback label a nameless multi-track row shows). The mock's rank is exactly this order:
 /// `n.commentary ? 3 : forced ? 2 : sdh ? 1 : 0` (`player.html:953`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     /// Neither forced, SDH, nor commentary — including a track whose title said "full"/"Полные"
     /// in so many words. The word itself is dropped from the source (`KIND_FULL` is never kept),
@@ -59,13 +59,28 @@ impl Kind {
 pub(crate) struct SubLabel {
     pub(crate) source: String,
     pub(crate) kind: Kind,
+    /// The [`REGIONS`] code of the variant the title names ("Español latino", "Castilian").
+    region: Option<&'static str>,
+}
+
+impl SubLabel {
+    /// The region this track's language is spoken in: what the title says, else its BCP-47 tag.
+    pub(crate) fn region(&self, tag: &str) -> Option<String> {
+        self.region.map(region_text).or_else(|| region_detail(tag))
+    }
+
+    /// The region, then whatever else only the title says.
+    pub(crate) fn detail(&self, tag: &str) -> String {
+        let source = Some(self.source.trim().to_string()).filter(|s| !s.is_empty());
+        self.region(tag).into_iter().chain(source).collect::<Vec<_>>().join(" \u{b7} ")
+    }
 }
 
 // ---- leading/trailing kind-word stripping (`player.html:435-452`) ---------------------------
 
 /// Forced-track spellings, lower-cased and with a trailing `.` already stripped (`форс.` and
 /// `форс` are the same word to this table — see [`normalize_word`]).
-const FORCED_WORDS: &[&str] = &["forced", "forsed", "форс", "форсированные", "форсовані", "sign", "signs"];
+const FORCED_WORDS: &[&str] = &["forced", "forsed", "форс", "форсированные", "форсовані", "sign", "signs", "forzado", "forzados", "forzada", "forzadas", "narrative"];
 /// SDH spellings, single-word only — the two-word Russian phrase is [`SDH_PHRASES`], checked
 /// BEFORE the generic word-by-word strip (this is the fix for the mock's split bug: naive
 /// whitespace tokenising breaks "для слабослышащих" into two words, neither of which matches this
@@ -73,11 +88,180 @@ const FORCED_WORDS: &[&str] = &["forced", "forsed", "форс", "форсиро�
 const SDH_WORDS: &[&str] = &["sdh", "cc", "hi", "sdh-colored"];
 /// Multi-word phrases that must be matched as a WHOLE before the generic tokeniser ever sees
 /// their pieces. Checked lower-cased against two adjacent words joined by one space.
-const SDH_PHRASES: &[&str] = &["для слабослышащих"];
-const FULL_WORDS: &[&str] = &["full", "полные", "полный", "повні", "повнi", "complete"];
+const SDH_PHRASES: &[&str] = &["для слабослышащих", "para sordos"];
+const FULL_WORDS: &[&str] = &["full", "полные", "полный", "повні", "повнi", "complete", "completo", "completos", "completa", "completas"];
 /// Substring test over the WHOLE original title, not a word — `player.html:439`'s
 /// `/commentary|комментари/i`.
-const COMMENTARY_MARKS: &[&str] = &["commentary", "комментари"];
+const COMMENTARY_MARKS: &[&str] = &["commentary", "комментари", "comentario"];
+
+/// What each language is called in a track title, besides its own name and its code: a row already
+/// says its language, so these are dropped. Folded as [`fold`] folds. The first column is
+/// [`super::language_name`]'s answer.
+const LANGUAGE_WORDS: &[(&str, &[&str])] = &[
+    ("Español", &["castellano", "castellana", "spanish", "castilian", "esp", "spa", "es"]),
+    ("English", &["ingles", "eng"]),
+    ("Français", &["frances", "french", "fra", "fre"]),
+    ("Deutsch", &["aleman", "german", "ger", "deu"]),
+    ("Italiano", &["italian", "ita"]),
+    ("Português", &["portuguese", "por"]),
+    ("Català", &["catalan", "cat"]),
+    ("Euskara", &["euskera", "vasco", "basque", "eus"]),
+    ("Galego", &["gallego", "galician", "glg"]),
+    ("日本語", &["japones", "japanese", "jap", "jpn"]),
+    ("한국어", &["coreano", "koreano", "korean", "kor"]),
+    ("中文", &["chino", "chinese", "chi", "zho"]),
+    ("Русский", &["ruso", "russian", "rus"]),
+    ("Українська", &["ucraniano", "ukrainian", "ukr"]),
+    ("Polski", &["polaco", "polish", "pol"]),
+    ("Nederlands", &["neerlandes", "holandes", "dutch"]),
+    ("Svenska", &["sueco", "swedish"]),
+    ("Norsk", &["noruego", "norwegian"]),
+    ("Dansk", &["danes", "danish"]),
+    ("Suomi", &["finlandes", "finnish"]),
+    ("Türkçe", &["turco", "turkish"]),
+    ("Ελληνικά", &["griego", "greek"]),
+    ("עברית", &["hebreo", "hebrew"]),
+    ("हिन्दी", &["hindi"]),
+    ("العربية", &["arabe", "arabic"]),
+    ("Čeština", &["checo", "czech"]),
+    ("Magyar", &["hungaro", "hungarian"]),
+    ("Română", &["rumano", "romanian"]),
+];
+
+/// How a track title names a language's regional variant: the row's language, the folded words, and
+/// the [`REGIONS`] code. Longer phrases come before the words they contain.
+const VARIANTS: &[(&str, &[&str], &str)] = &[
+    ("Español", &["latin", "american"], "419"),
+    ("Español", &["latin", "america"], "419"),
+    ("Español", &["america", "latina"], "419"),
+    ("Español", &["latinoamericano"], "419"),
+    ("Español", &["latinoamerica"], "419"),
+    ("Español", &["latino"], "419"),
+    ("Español", &["latinos"], "419"),
+    ("Español", &["latin"], "419"),
+    ("Español", &["lat"], "419"),
+    ("Español", &["neutro"], "419"),
+    ("Español", &["es-419"], "419"),
+    ("Español", &["mexico"], "MX"),
+    ("Español", &["mexicano"], "MX"),
+    ("Español", &["mexican"], "MX"),
+    ("Español", &["es-mx"], "MX"),
+    ("Español", &["de", "espana"], "ES"),
+    ("Español", &["espana"], "ES"),
+    ("Español", &["spain"], "ES"),
+    ("Español", &["european"], "ES"),
+    ("Español", &["es-es"], "ES"),
+    ("Español", &["castellano"], "ES"),
+    ("Español", &["castellana"], "ES"),
+    ("Español", &["castilian"], "ES"),
+    ("English", &["united", "states"], "US"),
+    ("English", &["american"], "US"),
+    ("English", &["americano"], "US"),
+    ("English", &["us"], "US"),
+    ("English", &["usa"], "US"),
+    ("English", &["en-us"], "US"),
+    ("English", &["united", "kingdom"], "GB"),
+    ("English", &["british"], "GB"),
+    ("English", &["britanico"], "GB"),
+    ("English", &["uk"], "GB"),
+    ("English", &["gb"], "GB"),
+    ("English", &["en-gb"], "GB"),
+    ("English", &["australian"], "AU"),
+    ("English", &["australiano"], "AU"),
+    ("English", &["australia"], "AU"),
+    ("English", &["au"], "AU"),
+    ("English", &["en-au"], "AU"),
+    ("English", &["canadian"], "CA"),
+    ("English", &["en-ca"], "CA"),
+    ("Português", &["brazilian"], "BR"),
+    ("Português", &["brasileiro"], "BR"),
+    ("Português", &["brasileno"], "BR"),
+    ("Português", &["brazil"], "BR"),
+    ("Português", &["brasil"], "BR"),
+    ("Português", &["br"], "BR"),
+    ("Português", &["pt-br"], "BR"),
+    ("Português", &["european"], "PT"),
+    ("Português", &["portugal"], "PT"),
+    ("Português", &["pt-pt"], "PT"),
+    ("Français", &["canadian"], "CA"),
+    ("Français", &["canadien"], "CA"),
+    ("Français", &["quebec"], "CA"),
+    ("Français", &["vfq"], "CA"),
+    ("Français", &["fr-ca"], "CA"),
+    ("Français", &["european"], "FR"),
+    ("Français", &["parisian"], "FR"),
+    ("Français", &["france"], "FR"),
+    ("Français", &["vff"], "FR"),
+    ("Français", &["fr-fr"], "FR"),
+];
+
+/// Does a [`VARIANTS`] phrase open `words` (or, `from_back`, close it)? Its length and region.
+fn variant_at_edge(words: &[Word], lang: &str, from_back: bool) -> Option<(usize, &'static str)> {
+    let own = super::language_name(lang);
+    VARIANTS.iter().filter(|(name, ..)| *name == own).find_map(|(_, phrase, code)| {
+        let n = phrase.len();
+        let run = if from_back { words.get(words.len().checked_sub(n)?..)? } else { words.get(..n)? };
+        let hit = run.iter().zip(phrase.iter()).all(|(w, p)| {
+            // "us" is a word, "US" a country
+            fold(&w.text).trim_matches(['.', ':', '-']) == *p && (p.len() > 2 || *p == "de" || w.text.chars().all(|c| !c.is_lowercase()))
+        });
+        hit.then_some((n, *code))
+    })
+}
+
+/// Two variants in one title: "Castellano (Latino)" uses the first word for the language itself.
+fn fold_region(prev: Option<&'static str>, next: &'static str) -> &'static str {
+    prev.filter(|p| *p != "ES").unwrap_or(next)
+}
+
+/// Codecs, layouts and subtitle formats: facts the row states from the stream itself.
+const FORMAT_WORDS: &[&str] = &[
+    "dd", "dd+", "ddp", "ac3", "ac-3", "eac3", "e-ac3", "e-ac-3", "dts", "dts-hd", "ma", "hra", "truehd", "true-hd", "aac", "mp3",
+    "flac", "pcm", "lpcm", "opus", "atmos", "dolby", "surround", "stereo", "mono", "hr", "kbps", "kb", "s", "khz", "0khz", "planos", "plano",
+    "estilos", "srt", "subrip", "pgs", "psg", "ass", "ssa", "vobsub",
+];
+
+/// Lower-cased, without Latin accents in either Unicode form: files spell one word both ways.
+fn fold(w: &str) -> String {
+    w.to_lowercase()
+        .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'é' | 'è' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' | 'õ' => 'o',
+            'ú' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
+}
+
+/// Does this word repeat what the row already says: the track's language, codec, channels or rate?
+/// `next` is the word after it, because "640" is a rate only before "kbps".
+fn is_redundant(w: &str, next: Option<&str>, lang: &str) -> bool {
+    let w = fold(w);
+    // "1.[Spa]": the track's place in the file
+    if w.strip_suffix('.').is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit())) {
+        return true;
+    }
+    let w = w.trim_matches(|c| matches!(c, '.' | '@' | '-' | '>' | ':'));
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if w.is_empty() || FORMAT_WORDS.contains(&w) {
+        return true;
+    }
+    // "5.1", "6ch", "640kbps", "5.1@640kbps"
+    if w.split('@').all(|p| p.contains('.') && digits(p) || ["ch", "kbps", "khz"].iter().any(|u| p.strip_suffix(u).is_some_and(digits))) {
+        return true;
+    }
+    if digits(w) {
+        return next.is_some_and(|n| matches!(fold(n).as_str(), "kbps" | "kb" | "khz" | "0khz"));
+    }
+    let own = super::language_name(lang);
+    w == fold(&own) || LANGUAGE_WORDS.iter().any(|(name, words)| *name == own && words.contains(&w))
+}
 
 fn normalize_word(w: &str) -> String {
     // Unicode-aware: `to_ascii_lowercase` leaves Cyrillic untouched (it only folds A-Z), so
@@ -159,7 +343,7 @@ fn naming_phrase_at_edge(words: &[Word], from_back: bool) -> bool {
 /// Stops at the first word/phrase that is NOT a kind word: a kind word mid-phrase is never
 /// touched, because by then it is no longer at the front. A [`NAMING_PHRASES`] run at the front
 /// stops it too.
-fn strip_leading(words: &mut Vec<Word>) -> Option<Kind> {
+fn strip_leading(words: &mut Vec<Word>, lang: &str, region: &mut Option<&'static str>) -> Option<Kind> {
     let mut found: Option<Kind> = None;
     loop {
         if naming_phrase_at_edge(words, false) {
@@ -173,9 +357,17 @@ fn strip_leading(words: &mut Vec<Word>) -> Option<Kind> {
                 continue;
             }
         }
+        if let Some((n, code)) = variant_at_edge(words, lang, false) {
+            *region = Some(fold_region(*region, code));
+            words.drain(0..n);
+            continue;
+        }
         match words.first().and_then(|w| classify_word(&w.text)) {
             Some(k) => {
                 found = Some(fold_kind(found, k));
+                words.remove(0);
+            }
+            None if words.first().is_some_and(|w| is_redundant(&w.text, words.get(1).map(|n| n.text.as_str()), lang)) => {
                 words.remove(0);
             }
             None => break,
@@ -185,7 +377,7 @@ fn strip_leading(words: &mut Vec<Word>) -> Option<Kind> {
 }
 
 /// The trailing mirror of [`strip_leading`].
-fn strip_trailing(words: &mut Vec<Word>) -> Option<Kind> {
+fn strip_trailing(words: &mut Vec<Word>, lang: &str, region: &mut Option<&'static str>) -> Option<Kind> {
     let mut found: Option<Kind> = None;
     loop {
         if naming_phrase_at_edge(words, true) {
@@ -200,9 +392,22 @@ fn strip_trailing(words: &mut Vec<Word>) -> Option<Kind> {
                 continue;
             }
         }
+        if let Some((len, code)) = variant_at_edge(words, lang, true) {
+            *region = Some(fold_region(*region, code));
+            words.truncate(n - len);
+            continue;
+        }
+        // the unit after a rate goes with it
+        if n >= 2 && is_redundant(&words[n - 2].text, Some(&words[n - 1].text), lang) && is_redundant(&words[n - 1].text, None, lang) {
+            words.truncate(n - 2);
+            continue;
+        }
         match words.last().and_then(|w| classify_word(&w.text)) {
             Some(k) => {
                 found = Some(fold_kind(found, k));
+                words.pop();
+            }
+            None if words.last().is_some_and(|w| is_redundant(&w.text, None, lang)) => {
                 words.pop();
             }
             None => break,
@@ -272,8 +477,9 @@ pub(crate) fn parse(name: &str, lang: &str, forced_flag: bool, sdh_flag: bool) -
         COMMENTARY_MARKS.iter().any(|m| lower.contains(m))
     };
     let mut words = split_words(name);
-    let front = strip_leading(&mut words);
-    let back = if words.is_empty() { None } else { strip_trailing(&mut words) };
+    let mut region = None;
+    let front = strip_leading(&mut words, lang, &mut region);
+    let back = if words.is_empty() { None } else { strip_trailing(&mut words, lang, &mut region) };
     let text_kind = match (front, back) {
         (Some(a), Some(b)) => Some(fold_kind(Some(a), b)),
         (Some(a), None) => Some(a),
@@ -282,6 +488,10 @@ pub(crate) fn parse(name: &str, lang: &str, forced_flag: bool, sdh_flag: bool) -
     };
     let mut source = reslice(name, &words);
     if !lang.trim().is_empty() && source.to_lowercase() == lang.trim().to_lowercase() {
+        source.clear();
+    }
+    // the muxer's own signature, never a name anybody gave the track
+    if source.to_lowercase().contains("handler") {
         source.clear();
     }
 
@@ -296,7 +506,7 @@ pub(crate) fn parse(name: &str, lang: &str, forced_flag: bool, sdh_flag: bool) -
     } else {
         Kind::Full
     };
-    SubLabel { source, kind }
+    SubLabel { source, kind, region }
 }
 
 /// **A track's `(forced, SDH)` pair**: the structured `Stream.forced`/`Stream.sdh` flags, OR'd with
@@ -376,19 +586,22 @@ const REGIONS: &[(&str, fn() -> &'static str)] = {
     ]
 };
 
-/// The region-name fallback for a BCP-47 tag ("es-419" → "Latin America", "en-GB" → "United
-/// Kingdom", "zh-Hant-TW" → "Taiwan") — used ONLY when a track's parsed source is empty, exactly
-/// as the mock reads: *"a region is only ours to name when the name said nothing"*
-/// (`player.html:949`). The region is the first subtag after the language that is two letters or
+/// The catalog's name for a [`REGIONS`] code.
+fn region_text(code: &str) -> String {
+    REGIONS.iter().find(|(c, _)| *c == code).map_or_else(|| code.to_string(), |(_, name)| name().to_string())
+}
+
+/// The region a BCP-47 tag names ("es-419" → "Latin America", "en-GB" → "United
+/// Kingdom", "zh-Hant-TW" → "Taiwan"). The region is the first subtag after the language that is two letters or
 /// three digits; a four-letter SCRIPT subtag ("Hant") is skipped over, never read as a region.
 pub(crate) fn region_detail(tag: &str) -> Option<String> {
     let region = tag.split(['-', '_']).skip(1).find(|t| {
         (t.len() == 2 && t.chars().all(|c| c.is_ascii_alphabetic())) || (t.len() == 3 && t.chars().all(|c| c.is_ascii_digit()))
     })?;
-    REGIONS
-        .iter()
-        .find(|(code, _)| code.eq_ignore_ascii_case(region))
-        .map(|(_, name)| name().to_string())
+    let known = REGIONS.iter().find(|(code, _)| code.eq_ignore_ascii_case(region));
+    // es-AR, es-CO...: no name of their own here, and "Latin America" is what tells them from es-ES
+    let latin = || tag.split(['-', '_']).next().is_some_and(|l| l.eq_ignore_ascii_case("es")).then(|| region_text("419"));
+    known.map(|(_, name)| name().to_string()).or_else(latin)
 }
 
 #[cfg(test)]
@@ -450,6 +663,58 @@ mod tests {
         let l = parse("Anna Forced Edit", "", false, false);
         assert_eq!(l.source, "Anna Forced Edit");
         assert_eq!(l.kind, Kind::Full);
+    }
+
+    #[test]
+    fn a_title_keeps_only_what_its_row_does_not_say_already() {
+        for (title, lang, source, kind) in [
+            ("Castellano DTS 5.1", "Español", "", Kind::Full),
+            ("Ingl\u{e9}s DD+ 5.1 Atmos @ 768 kbps", "English", "", Kind::Full),
+            ("Ingle\u{301}s @EAC3 5.1 - 640kbps", "English", "", Kind::Full),
+            ("Español latino DD 5.1@640kbps", "Español", "", Kind::Full),
+            ("Castellano", "English", "Castellano", Kind::Full),
+            ("Castellano Forzados [Planos]", "Español", "", Kind::Forced),
+            ("Castellano completos (PGS)", "Español", "", Kind::Full),
+            ("Inglés Completos [Planos] (SDH)", "English", "", Kind::Sdh),
+            ("Inglés [Para sordos]", "English", "", Kind::Sdh),
+            ("English (United Kingdom)", "English", "", Kind::Full),
+            ("1.[Spa][640Kbps,48,0KHz,6ch,E-AC3]", "Español", "", Kind::Full),
+            ("English (Forced Narrative)", "English", "", Kind::Forced),
+            ("Studio 640", "English", "Studio 640", Kind::Full),
+            ("Core Media Audio Handler", "English", "", Kind::Full),
+        ] {
+            let l = parse(title, lang, false, false);
+            assert_eq!((l.source.as_str(), l.kind), (source, kind), "{title}");
+        }
+    }
+
+    /// Titles as real files spell them.
+    #[test]
+    fn a_title_that_names_a_variant_says_its_region() {
+        for (title, lang, tag, region, source) in [
+            ("Castellano DD+ 5.1 @ 640 kbps", "Español", "spa", Some("Spain"), ""),
+            ("European Spanish [CC]", "Español", "spa", Some("Spain"), ""),
+            ("European Spanish (Forced Narrative)", "Español", "spa", Some("Spain"), ""),
+            ("Spanish (Castilian)", "Español", "spa", Some("Spain"), ""),
+            ("Español latino [Para sordos]", "Español", "spa", Some("Latin America"), ""),
+            ("Castellano (Latino) DD+ Atmos 5.1", "Español", "spa", Some("Latin America"), ""),
+            ("Latinos Completos [Planos]", "Español", "spa", Some("Latin America"), ""),
+            ("Latin American", "Español", "spa", Some("Latin America"), ""),
+            ("Español neutro", "Español", "spa", Some("Latin America"), ""),
+            ("Español", "Español", "spa", None, ""),
+            ("iTunes", "Español", "es-419", Some("Latin America"), "iTunes"),
+            ("Inglés Británico DD 5.1 @ 640 kbps", "English", "eng", Some("United Kingdom"), ""),
+            ("English (US)", "English", "eng", Some("United States"), ""),
+            ("English AU", "English", "eng", Some("Australia"), ""),
+            ("Between us", "English", "eng", None, "Between us"),
+            ("The American Cut", "English", "eng", None, "The American Cut"),
+            ("Brazilian Portuguese [Forced]", "Português", "por", Some("Brazil"), ""),
+            ("European Portuguese", "Português", "por", Some("Portugal"), ""),
+            ("Latino", "English", "eng", None, "Latino"),
+        ] {
+            let l = parse(title, lang, false, false);
+            assert_eq!((l.region(tag).as_deref(), l.source.as_str()), (region, source), "{title}");
+        }
     }
 
     // ---- the multi-word SDH phrase (the mock's own split bug, fixed here) --------------------
@@ -566,9 +831,10 @@ mod tests {
     // ---- region fallback -----------------------------------------------------------------------
 
     #[test]
-    fn the_region_fallback_only_applies_when_the_source_is_empty() {
+    fn a_bcp47_tag_names_its_region() {
         assert_eq!(region_detail("es-419").as_deref(), Some("Latin America"));
         assert_eq!(region_detail("en-GB").as_deref(), Some("United Kingdom"));
+        assert_eq!(region_detail("es-AR").as_deref(), Some("Latin America"));
         assert_eq!(region_detail("pt-BR").as_deref(), Some("Brazil"));
         assert_eq!(region_detail("en").as_deref(), None, "no region subtag at all");
         assert_eq!(region_detail("zh-Hant").as_deref(), None, "a 4-letter SCRIPT subtag, not a region");
@@ -603,7 +869,7 @@ mod tests {
             assert_eq!(l.source, "", "title {title:?}");
             assert_eq!(l.kind, kind, "title {title:?}");
         }
-        assert_eq!(parse("English Remux", "English", false, false).source, "English Remux");
+        assert_eq!(parse("English Remux", "English", false, false).source, "Remux");
     }
 
     #[test]

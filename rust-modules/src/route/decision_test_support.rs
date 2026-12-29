@@ -120,6 +120,7 @@ pub(super) fn fourk_item_with_subs(
         show_rk: String::new(),
         audio,
         subs,
+        versions: Vec::new(),
         video_fps: 23.976,
         width: 3840,
         height: 2160,

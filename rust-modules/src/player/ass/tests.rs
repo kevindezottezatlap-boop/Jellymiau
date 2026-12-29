@@ -20,6 +20,35 @@ fn source(events: Vec<Event>) -> Source {
     }
 }
 
+/// The script detection is the whole selection mechanism, and it must fire for
+/// BOTH content shapes: a sidecar/ASS script (`Content::Script`) and the Matroska
+/// packets the demuxer hands over (`Content::Embedded`), where the text is the
+/// last field of each payload. No signal keeps `None` (the caller then keeps the
+/// CJK face), and a track mixing CJK and a script resolves to the script - the
+/// accepted one-fallback-face limitation.
+#[test]
+fn fallback_face_detects_script_from_both_content_shapes() {
+    let latin = script("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,hello\n");
+    assert_eq!(fallback_face(&latin), None);
+
+    let arabic_script = script(
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,\u{645}\u{628}\n",
+    );
+    assert_eq!(fallback_face(&arabic_script), Some(ScriptFace::Arabic));
+
+    let embedded = source(vec![Event {
+        start_ms: 0,
+        duration_ms: 1000,
+        payload: format!("0,0,Default,,0,0,0,,\u{645}\u{628}").into_bytes().into(),
+    }]);
+    assert_eq!(fallback_face(&embedded), Some(ScriptFace::Arabic));
+
+    let mixed = script(
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,\u{4e2d}\u{645}\n",
+    );
+    assert_eq!(fallback_face(&mixed), Some(ScriptFace::Arabic));
+}
+
 #[test]
 fn window_retirement_keeps_native_fonts_and_retained_overlapping_events() {
     let long = event(0, 0, 20_000);
@@ -454,6 +483,142 @@ fn native_script_font_revision_and_cjk_fallback_use_real_glyphs() {
     assert_ne!(
         a.rects, b.rects,
         "the bundled CJK fallback yields distinct glyphs, not identical missing-glyph boxes"
+    );
+}
+
+/// A subtitle outside Latin and CJK draws as a row of empty boxes: see #584.
+///
+/// The technique is the one the CJK assertion above uses. Two different glyphs from the same
+/// script have to produce different rectangles; when no face in the chain covers them, libass
+/// draws the same missing-glyph box twice, or nothing at all, and the two renders match.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_non_latin_non_cjk_scripts_render_distinct_glyphs() {
+    let mut engine = Engine::default();
+    for (script_name, first, second) in [
+        ("Arabic", "\u{645}", "\u{628}"),
+        ("Hebrew", "\u{5d0}", "\u{5d1}"),
+        ("Thai", "\u{e01}", "\u{e02}"),
+        ("Devanagari", "\u{915}", "\u{916}"),
+    ] {
+        let a = render(
+            &mut engine,
+            &script(&format!(
+                "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{{\\pos(20,40)}}{first}\n"
+            )),
+            100,
+        );
+        let b = render(
+            &mut engine,
+            &script(&format!(
+                "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{{\\pos(20,40)}}{second}\n"
+            )),
+            100,
+        );
+        assert_ne!(
+            a.rects, b.rects,
+            "{script_name} renders as identical missing-glyph boxes, so no bundled face covers it"
+        );
+    }
+}
+
+/// Arabic is not just "not tofu": it must JOIN. Distinct isolated glyphs (the
+/// assertion above) still leave the letters unconnected, which an Arabic reader
+/// sees as wrong. libass shapes through the font's GSUB/GPOS/GDEF, so "ببب" is
+/// initial + medial + final beh joined into one stroke, while a ZWNJ (U+200C)
+/// between the letters forbids joining and yields three isolated forms.
+///
+/// The ZWNJ is the discriminator: it is a default-ignorable control character
+/// that HarfBuzz never turns into a glyph, so the ONLY way the two renders
+/// differ is that joining happened. Dropping the shaping tables from the cut
+/// (the trap `tools/cut-noto-cjk.py` avoids for CJK, where those tables are
+/// dead) would collapse both to the same three isolated glyphs and fail here.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_arabic_script_joins_letters_not_just_distinct_glyphs() {
+    let mut engine = Engine::default();
+    let line = |text: &str| {
+        format!("Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{{\\pos(20,40)}}{text}\n")
+    };
+    let joined = render(&mut engine, &script(&line("\u{628}\u{628}\u{628}")), 100);
+    let unjoined = render(
+        &mut engine,
+        &script(&line("\u{628}\u{200c}\u{628}\u{200c}\u{628}")),
+        100,
+    );
+    assert_ne!(
+        joined.rects, unjoined.rects,
+        "joined and non-joined beh sequences render identically, so the shaping \
+         tables (GSUB/GPOS/GDEF) are not being applied"
+    );
+}
+
+/// An embedded subtitle is a sliding window, not the whole track, so a track that
+/// turns out to be Arabic only after its first window (a Latin translator credit,
+/// an "Episode 1" card) must switch the fallback face mid-track. Without the
+/// switch, `Native::open` sees no Arabic signal in the first window, commits to
+/// the CJK face, and every later Arabic cue draws as missing-glyph boxes.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn embedded_arabic_after_a_latin_window_switches_the_fallback_face() {
+    let header: Arc<[u8]> = HEADER.as_bytes().into();
+    // First window: a Latin-only cue, which opens the context on the CJK default.
+    let credit = Event {
+        start_ms: 0,
+        duration_ms: 1000,
+        payload: format!("0,0,Default,,0,0,0,,{{\\pos(20,40)}}Translation by X")
+            .into_bytes()
+            .into(),
+    };
+    let mut engine = Engine::default();
+    let first = Arc::new(Source {
+        id: next_source_id(),
+        revision: 1,
+        content: Content::Embedded {
+            header: header.clone(),
+            fonts: Arc::from([]),
+            events: vec![credit.clone()].into(),
+        },
+    });
+    render(&mut engine, &first, 100);
+
+    // Second window, same id: an Arabic cue arrives after the credit has expired.
+    let arabic = Event {
+        start_ms: 5000,
+        duration_ms: 2000,
+        payload: format!("1,0,Default,,0,0,0,,{{\\pos(20,40)}}\u{645}\u{628}")
+            .into_bytes()
+            .into(),
+    };
+    let second = Arc::new(Source {
+        id: first.id,
+        revision: 2,
+        content: Content::Embedded {
+            header: header.clone(),
+            fonts: Arc::from([]),
+            events: vec![credit, arabic.clone()].into(),
+        },
+    });
+    let after = render(&mut engine, &second, 5500);
+
+    // Reference: a fresh engine that had the Arabic cue from the start. The two
+    // must match: on the wrong (CJK) face the Arabic would be tofu and differ.
+    let mut fresh = Engine::default();
+    let reference = Arc::new(Source {
+        id: next_source_id(),
+        revision: 1,
+        content: Content::Embedded {
+            header,
+            fonts: Arc::from([]),
+            events: vec![arabic].into(),
+        },
+    });
+    let expected = render(&mut fresh, &reference, 5500);
+
+    assert_eq!(
+        after.rects, expected.rects,
+        "Arabic arriving after a Latin window must render identically to Arabic that \
+         was there from the start (the fallback face did not switch)"
     );
 }
 

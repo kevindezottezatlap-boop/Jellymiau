@@ -38,7 +38,7 @@
 //! from raw time — a millisecond ramp, a phase accumulator, a countdown — is invisible to (1) by
 //! construction and must report through (2) itself. Two did not, and both froze in the product:
 //! [`Xfade`](crate::ui::xfade) (every CONTENT cross-fade — the Library's grid and page, Search's
-//! results, Filmography's preview) and [`Spinner`](crate::ui::widgets::Spinner)
+//! results) and [`Spinner`](crate::ui::widgets::Spinner)
 //! (every loading read-out). They report from their own advance and draw respectively; the reasons
 //! those two sides differ are on each call. `Xfade` was the ROUTE dip too until restructure phase
 //! 12 (D1) lifted that onto [`PageDip`](crate::ui::containers::transition::PageDip), which is

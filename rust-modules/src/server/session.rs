@@ -350,7 +350,7 @@ impl Drop for TempSession {
 }
 
 /// The full persisted session. Empty fields mean "not logged in yet" for that stage.
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Session {
     /// Stable client identifier - generated once, reused forever. The retired account service
     /// bound the pin and the authorized-device entry to it.
@@ -462,6 +462,13 @@ pub struct Session {
     /// that never re-sorted anything serializes exactly as it did before the field existed.
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     pub library_sorts: Vec<LibrarySorts>,
+    /// **The poster wall's view mode each library was last browsed in**, per profile — List,
+    /// Illustration or Thumbnail — so a library opens the way the viewer left it (issue #504).
+    /// Keyed like [`Session::library_sorts`] and for the same reasons, and soft-parsed and omitted
+    /// while empty the same way. A library at the default (Illustration) records no entry, so the
+    /// list holds only libraries somebody actually changed.
+    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    pub library_view_modes: Vec<LibraryViewModes>,
     /// **The audio and subtitle track a series was last watched with** — see
     /// [`SeriesTracks`]. Written from the player's track menu, read when the next episode of the
     /// same series is planned. Soft-parsed and omitted while empty, like every list here.
@@ -509,9 +516,14 @@ pub struct Session {
     #[serde(default, deserialize_with = "de_soft_i64", skip_serializing_if = "is_zero")]
     pub(crate) lip_sync_offset_ms: i64,
     /// Install-wide subtitle size step, applied to text tracks the app turns into ASS itself
-    /// (SRT/VTT). 0 is the built-in size, so a session persisted before the field existed
+    /// (SRT/VTT). Absence is [`crate::route::SUBTITLE_SCALE_FACTORY`], the size the composed
+    /// header drew before the picker existed, so a session persisted before the field existed
     /// round-trips byte-identical. Auxiliary ASS/SSA tracks keep the style their author wrote.
-    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    #[serde(
+        default = "default_subtitle_scale",
+        deserialize_with = "de_soft_subtitle_scale",
+        skip_serializing_if = "is_factory_subtitle_scale"
+    )]
     pub(crate) subtitle_scale: u8,
     /// Install-wide subtitle vertical position step, same scope and same default-as-absence.
     #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
@@ -519,6 +531,14 @@ pub struct Session {
     /// Install-wide subtitle background step (none, box, heavier box), same scope.
     #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
     pub(crate) subtitle_background: u8,
+    /// **The install's look**: which background theme and which accent, as indices into
+    /// `ui::theme`'s tables. Both default to 0 — today's background and Jellyfin's violet — and are
+    /// skipped on write while 0, so a session persisted before this field existed round-trips
+    /// byte-identical and an install that never opened Ajustes looks exactly as it did.
+    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    pub(crate) theme_index: u8,
+    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    pub(crate) accent_index: u8,
     /// What an episode ending does. `Auto` starts the next one when the Up Next countdown runs
     /// out, `Ask` leaves the card up until the user acts on it, and `Off` never offers it, so the
     /// credits roll and the player stays where it is. Skipped on write while `Auto`, so a session
@@ -529,41 +549,21 @@ pub struct Session {
     /// segment (credits detection is a server feature). Skipped on write while at its default.
     #[serde(default, deserialize_with = "de_soft_up_next_window", skip_serializing_if = "Option::is_none")]
     pub(crate) up_next_window_s: Option<i64>,
+    /// Episodes that may start by themselves with nobody at the remote before the Up Next card
+    /// asks. `0` never asks, and is the omission. See [`STILL_WATCHING_STEPS`].
+    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    pub(crate) still_watching: u8,
     /// **What a server-marked intro or credits segment does when the playhead reaches it**
     /// (issue #370): `Ask` puts the Skip control up and waits, `Auto` takes it without drawing it.
     /// Skipped on write while `Ask`, so a session persisted before the field existed round-trips
     /// byte-identical.
     ///
-    /// Like [`Self::show_recently_added`], **deliberately absent from the controlled-replay
+    /// **Deliberately absent from the controlled-replay
     /// initial-state digest** (`auth::owner`'s `write_persisted`): the digest's shape may not move
     /// while the committed fixtures cannot be re-recorded, and nothing in the replay domain opens
     /// a player. Absence means `Ask`, which is what every recording describes.
     #[serde(default, deserialize_with = "de_soft_marker_policy", skip_serializing_if = "MarkerPolicy::is_ask")]
     pub(crate) marker_policy: MarkerPolicy,
-    /// **Whether the Library shows the section's Recently Added shelf** above its grid. Off by
-    /// default: the owner asked for the shelf to stop leading Movies and TV Shows, and for the
-    /// shelf to be an opt-in setting instead. Install-wide like the playback preferences beside
-    /// it, and skipped on write while off so a session persisted before the field existed
-    /// round-trips byte-identical.
-    ///
-    /// **Deliberately absent from the controlled-replay initial-state digest** (`auth::owner`'s
-    /// `write_persisted`): that digest's shape may not move while the committed fixtures cannot be
-    /// re-recorded (`tests/fixtures/replay/README.md`). Nothing in the replay domain opens a
-    /// Library, and absence means off, which is what those recordings describe — so the omission
-    /// is stated here rather than left to be noticed.
-    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "is_false")]
-    pub(crate) show_recently_added: bool,
-    /// **The OLED idle screen** (issue #66) as an opt-in setting. Off by default: the owner
-    /// asked for the clock-and-black panel to stop appearing on its own, and kept it as a switch.
-    /// Install-wide like the playback preferences beside it, and skipped on write while off so a
-    /// session persisted before the field existed round-trips byte-identical.
-    ///
-    /// **Deliberately absent from the controlled-replay initial-state digest** (`auth::owner`'s
-    /// `write_persisted`): that digest's shape may not move while the committed fixtures cannot be
-    /// re-recorded (`tests/fixtures/replay/README.md`). Nothing in the replay domain idles long
-    /// enough to draw the screen, and absence means off.
-    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "is_false")]
-    pub(crate) idle_screen: bool,
     /// **Automatically Sign In** — skip the boot who's-watching picker and enter as
     /// [`Session::user`]. Install-wide, not per profile: the boot gate reads it before anyone is
     /// seated this run. Absence is **off**, which is today's picker. Enabling it from Settings
@@ -580,6 +580,22 @@ pub struct Session {
     /// has no mute, so this is also the only sound control.
     #[serde(default = "default_true", deserialize_with = "de_soft_bool_on")]
     pub(crate) trailer_autoplay: bool,
+    /// **The UI's text size**: 0 small, 1 normal, 2 large. Absence is normal (1). Written only
+    /// when it is not normal, so a session persisted before the field round-trips byte-identical.
+    #[serde(default, deserialize_with = "de_soft_u8_opt", skip_serializing_if = "Option::is_none")]
+    pub(crate) text_scale: Option<u8>,
+    /// **Card labels**: 0 title and year, 1 title only, 2 hidden. Absence is 0.
+    #[serde(default, deserialize_with = "de_soft_u8_opt", skip_serializing_if = "Option::is_none")]
+    pub(crate) card_labels: Option<u8>,
+    /// **Blur the focused item's backdrop behind the page.** Absence is on.
+    #[serde(default = "default_true", deserialize_with = "de_soft_bool_on", skip_serializing_if = "is_true")]
+    pub(crate) backdrop_blur: bool,
+    /// **Show the wall clock in the bar.** Absence is on.
+    #[serde(default = "default_true", deserialize_with = "de_soft_bool_on", skip_serializing_if = "is_true")]
+    pub(crate) show_clock: bool,
+    /// **Show the library's Colecciones tab** (owner, #545). Absence is on.
+    #[serde(default = "default_true", deserialize_with = "de_soft_bool_on", skip_serializing_if = "is_true")]
+    pub(crate) collections: bool,
     /// **How bright the client-rendered subtitles are drawn** — white, or a rung of the grey
     /// ladder under it. Install-wide like [`Session::playback_quality`], because it answers a fact
     /// about the PANEL (an HDR picture maps graphics white to a searing level) rather than about
@@ -654,24 +670,28 @@ struct CanonicalSessionPreferences {
     direct_play_mode: DirectPlayMode,
     #[serde(default, deserialize_with = "de_soft_i64", skip_serializing_if = "is_zero")]
     lip_sync_offset_ms: i64,
-    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    #[serde(
+        default = "default_subtitle_scale",
+        deserialize_with = "de_soft_subtitle_scale",
+        skip_serializing_if = "is_factory_subtitle_scale"
+    )]
     subtitle_scale: u8,
     #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
     subtitle_position: u8,
     #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
     subtitle_background: u8,
+    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    theme_index: u8,
+    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    accent_index: u8,
     #[serde(default, deserialize_with = "de_soft_up_next_policy", skip_serializing_if = "UpNextPolicy::is_auto")]
     up_next_policy: UpNextPolicy,
     #[serde(default, deserialize_with = "de_soft_up_next_window", skip_serializing_if = "Option::is_none")]
     up_next_window_s: Option<i64>,
+    #[serde(default, deserialize_with = "de_soft_u8", skip_serializing_if = "is_zero_u8")]
+    still_watching: u8,
     #[serde(default, deserialize_with = "de_soft_marker_policy", skip_serializing_if = "MarkerPolicy::is_ask")]
     marker_policy: MarkerPolicy,
-    /// #297: the Library's opt-in Recently Added shelf. Absent means off.
-    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "is_false")]
-    show_recently_added: bool,
-    /// The opt-in idle screen. Absent means off.
-    #[serde(default, deserialize_with = "de_soft_bool", skip_serializing_if = "is_false")]
-    idle_screen: bool,
     #[serde(default, deserialize_with = "de_soft_bool")]
     auto_sign_in: bool,
     #[serde(default, deserialize_with = "de_soft_vec")]
@@ -679,11 +699,23 @@ struct CanonicalSessionPreferences {
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     library_sorts: Vec<LibrarySorts>,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    library_view_modes: Vec<LibraryViewModes>,
+    #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     series_tracks: Vec<SeriesTracks>,
     #[serde(default, deserialize_with = "de_soft_hero_blur")]
     last_hero_blur: Option<[[f32; 3]; 4]>,
     #[serde(default = "default_true", deserialize_with = "de_soft_bool_on")]
     trailer_autoplay: bool,
+    #[serde(default, deserialize_with = "de_soft_u8_opt", skip_serializing_if = "Option::is_none")]
+    text_scale: Option<u8>,
+    #[serde(default, deserialize_with = "de_soft_u8_opt", skip_serializing_if = "Option::is_none")]
+    card_labels: Option<u8>,
+    #[serde(default = "default_true", deserialize_with = "de_soft_bool_on", skip_serializing_if = "is_true")]
+    backdrop_blur: bool,
+    #[serde(default = "default_true", deserialize_with = "de_soft_bool_on", skip_serializing_if = "is_true")]
+    show_clock: bool,
+    #[serde(default = "default_true", deserialize_with = "de_soft_bool_on", skip_serializing_if = "is_true")]
+    collections: bool,
     #[serde(default, deserialize_with = "de_soft_subtitle_tone")]
     subtitle_tone: SubtitleTone,
     #[serde(default, deserialize_with = "de_soft_vec", skip_serializing_if = "Vec::is_empty")]
@@ -710,20 +742,27 @@ impl Default for CanonicalSessionPreferences {
             playback_quality: None,
             direct_play_mode: DirectPlayMode::Auto,
             lip_sync_offset_ms: 0,
-            subtitle_scale: 0,
+            subtitle_scale: crate::route::SUBTITLE_SCALE_FACTORY,
             subtitle_position: 0,
             subtitle_background: 0,
+            theme_index: 0,
+            accent_index: 0,
             up_next_policy: UpNextPolicy::default(),
             up_next_window_s: None,
+            still_watching: 0,
             marker_policy: MarkerPolicy::default(),
-            show_recently_added: false,
-            idle_screen: false,
             auto_sign_in: false,
             last_library: Vec::new(),
             library_sorts: Vec::new(),
+            library_view_modes: Vec::new(),
             series_tracks: Vec::new(),
             last_hero_blur: None,
             trailer_autoplay: true,
+            text_scale: None,
+            card_labels: None,
+            backdrop_blur: true,
+            show_clock: true,
+            collections: true,
             subtitle_tone: SubtitleTone::White,
             plaintext_consent: Vec::new(),
             audio_enhancements: crate::playback::AudioEnhancements::NONE,
@@ -766,17 +805,24 @@ fn split_public(session: &Session) -> Result<crate::storage::state::PublicPayloa
         subtitle_scale: session.subtitle_scale,
         subtitle_position: session.subtitle_position,
         subtitle_background: session.subtitle_background,
+        theme_index: session.theme_index,
+        accent_index: session.accent_index,
         up_next_policy: session.up_next_policy,
         up_next_window_s: session.up_next_window_s,
+        still_watching: session.still_watching,
         marker_policy: session.marker_policy,
-        show_recently_added: session.show_recently_added,
-        idle_screen: session.idle_screen,
         auto_sign_in: session.auto_sign_in,
         last_library: session.last_library.clone(),
         library_sorts: session.library_sorts.clone(),
+        library_view_modes: session.library_view_modes.clone(),
         series_tracks: session.series_tracks.clone(),
         last_hero_blur: session.last_hero_blur,
         trailer_autoplay: session.trailer_autoplay,
+        text_scale: session.text_scale,
+        card_labels: session.card_labels,
+        backdrop_blur: session.backdrop_blur,
+        show_clock: session.show_clock,
+        collections: session.collections,
         subtitle_tone: session.subtitle_tone,
         plaintext_consent: session.plaintext_consent.clone(),
         audio_enhancements: session.audio_enhancements,
@@ -841,17 +887,24 @@ pub(crate) fn join_canonical(
         subtitle_scale: preferences.subtitle_scale,
         subtitle_position: preferences.subtitle_position,
         subtitle_background: preferences.subtitle_background,
+        theme_index: preferences.theme_index,
+        accent_index: preferences.accent_index,
         up_next_policy: preferences.up_next_policy,
         up_next_window_s: preferences.up_next_window_s,
+        still_watching: preferences.still_watching,
         marker_policy: preferences.marker_policy,
-        show_recently_added: preferences.show_recently_added,
-        idle_screen: preferences.idle_screen,
         auto_sign_in: preferences.auto_sign_in,
         last_library: preferences.last_library,
         library_sorts: preferences.library_sorts,
+        library_view_modes: preferences.library_view_modes,
         series_tracks: preferences.series_tracks,
         last_hero_blur: preferences.last_hero_blur,
         trailer_autoplay: preferences.trailer_autoplay,
+        text_scale: preferences.text_scale,
+        card_labels: preferences.card_labels,
+        backdrop_blur: preferences.backdrop_blur,
+        show_clock: preferences.show_clock,
+        collections: preferences.collections,
         subtitle_tone: preferences.subtitle_tone,
         plaintext_consent: preferences.plaintext_consent,
         audio_enhancements: preferences.audio_enhancements,
@@ -876,17 +929,24 @@ fn public_session(public: &crate::storage::state::PublicPayload) -> Session {
         subtitle_scale: preferences.subtitle_scale,
         subtitle_position: preferences.subtitle_position,
         subtitle_background: preferences.subtitle_background,
+        theme_index: preferences.theme_index,
+        accent_index: preferences.accent_index,
         up_next_policy: preferences.up_next_policy,
         up_next_window_s: preferences.up_next_window_s,
+        still_watching: preferences.still_watching,
         marker_policy: preferences.marker_policy,
-        show_recently_added: preferences.show_recently_added,
-        idle_screen: preferences.idle_screen,
         auto_sign_in: preferences.auto_sign_in,
         last_library: preferences.last_library,
         library_sorts: preferences.library_sorts,
+        library_view_modes: preferences.library_view_modes,
         series_tracks: preferences.series_tracks,
         last_hero_blur: preferences.last_hero_blur,
         trailer_autoplay: preferences.trailer_autoplay,
+        text_scale: preferences.text_scale,
+        card_labels: preferences.card_labels,
+        backdrop_blur: preferences.backdrop_blur,
+        show_clock: preferences.show_clock,
+        collections: preferences.collections,
         subtitle_tone: preferences.subtitle_tone,
         plaintext_consent: preferences.plaintext_consent,
         audio_enhancements: preferences.audio_enhancements,
@@ -1057,8 +1117,12 @@ impl MarkerPolicy {
 }
 
 /// Seconds before the end at which the Up Next card appears where the server marks no credits.
-/// The picker's step, and the value the file omits, are both the same number.
-pub(crate) const UP_NEXT_WINDOW_DEFAULT_S: i64 = 30;
+/// A few seconds, not half a minute: on a short episode a wide window offers the next one for a
+/// tenth of the runtime (owner, 2026-12-14). Ten is also the auto-advance countdown itself, so
+/// the button's fill and the episode's end land together. The value the file omits is this one.
+pub(crate) const UP_NEXT_WINDOW_DEFAULT_S: i64 = 10;
+/// The steps of [`Session::still_watching`], in episodes: the ones the official clients offer.
+pub(crate) const STILL_WATCHING_STEPS: [u8; 4] = [2, 3, 5, 8];
 /// The clamp the picker and the writer both obey: below it the card is a flash, above it the card
 /// covers a short episode.
 pub(crate) const UP_NEXT_WINDOW_MIN_S: i64 = 5;
@@ -1607,6 +1671,17 @@ impl SeriesTracks {
     }
 }
 
+impl Default for Session {
+    /// **The serde defaults ARE the contract** (`default_true`: an absent preference is on), so a
+    /// `Session` built by `Default` must agree with an empty persisted record: a fresh install
+    /// has no session file yet, and `derive(Default)` gave every "absence is on" switch — the
+    /// clock, the blurred backdrop, trailer autoplay, the Colecciones tab — `false` until the
+    /// first save rewrote the file with the true values.
+    fn default() -> Self {
+        serde_json::from_str("{}").unwrap_or_else(|_| panic!("an empty Session record always parses"))
+    }
+}
+
 impl Session {
     /// Record a series' pair as the most recent, evicting the oldest past [`SeriesTracks::CAP`].
     pub(crate) fn with_series_tracks(&self, entry: SeriesTracks) -> Self {
@@ -1685,6 +1760,52 @@ impl LibrarySorts {
             desc,
             extensions: Default::default(),
         });
+        let excess = self.libs.len().saturating_sub(Self::CAP);
+        self.libs.drain(..excess);
+    }
+}
+
+/// One profile's remembered library view modes. See [`Session::library_view_modes`].
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct LibraryViewModes {
+    /// The roster profile's `uuid`, or **empty for the account owner** — [`LastLibrary`]'s
+    /// convention, and for the same reason.
+    pub user: String,
+    /// Oldest first: [`LibraryViewModes::set`] moves a re-viewed library to the end, and the cap
+    /// drops from the front.
+    #[serde(deserialize_with = "de_soft_vec")]
+    pub libs: Vec<SectionViewMode>,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub(crate) extensions: OpaqueExtensions,
+}
+
+/// One library's remembered view mode: the section key and the mode (`0` list, `1` illustration,
+/// `2` thumbnail).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct SectionViewMode {
+    pub key: i64,
+    pub mode: u8,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub(crate) extensions: OpaqueExtensions,
+}
+
+impl LibraryViewModes {
+    /// Libraries remembered per profile, the same bound [`LibrarySorts::CAP`] holds.
+    pub const CAP: usize = 24;
+
+    /// This profile's remembered view mode for one library, if it is not the default.
+    pub fn get(&self, key: i64) -> Option<u8> {
+        self.libs.iter().find(|lib| lib.key == key).map(|lib| lib.mode)
+    }
+    /// Record a library's view mode as the most recent, or FORGET it with `None` (the viewer went
+    /// back to Illustration, which needs no record to be restored). Evicts the oldest entries past
+    /// [`CAP`](Self::CAP).
+    pub fn set(&mut self, key: i64, mode: Option<u8>) {
+        self.libs.retain(|lib| lib.key != key);
+        let Some(mode) = mode else { return };
+        self.libs.push(SectionViewMode { key, mode, extensions: Default::default() });
         let excess = self.libs.len().saturating_sub(Self::CAP);
         self.libs.drain(..excess);
     }
@@ -1886,14 +2007,17 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
-/// A boolean preference's skip condition: absence already means `false` (see
-/// [`Session::show_recently_added`]).
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// The subtitle appearance steps read the same way as `de_soft_i64`: a value this build cannot
 /// interpret degrades to the built-in look rather than making the enclosing [`Session`] disappear.
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn de_soft_u8_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 fn de_soft_u8<'de, D>(d: D) -> Result<u8, D::Error>
 where
     D: Deserializer<'de>,
@@ -1906,6 +2030,30 @@ where
 
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
+}
+
+/// The step a session without a size pick draws: the size the composed header always drew.
+fn default_subtitle_scale() -> u8 {
+    crate::route::SUBTITLE_SCALE_FACTORY
+}
+
+/// The size ladder is the player's, so persistence cannot invent a step past its end: a future
+/// build's larger step lands on the largest this one knows, and garbage lands on the factory size
+/// rather than on whatever happens to be `0`.
+fn de_soft_subtitle_scale<'de, D>(d: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(crate::route::SUBTITLE_SCALE_FACTORY);
+    };
+    Ok(v.as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .map_or(crate::route::SUBTITLE_SCALE_FACTORY, crate::route::clamp_subtitle_scale_step))
+}
+
+fn is_factory_subtitle_scale(v: &u8) -> bool {
+    *v == crate::route::SUBTITLE_SCALE_FACTORY
 }
 
 /// Playback quality is a preference, not a credential gate. A value written by a newer build or
@@ -2053,6 +2201,17 @@ impl Session {
         self.up_next_window_s.unwrap_or(UP_NEXT_WINDOW_DEFAULT_S)
     }
 
+    /// The configured step, or `0` (never ask) for anything that is not one of them.
+    pub(crate) fn still_watching(&self) -> u8 {
+        if STILL_WATCHING_STEPS.contains(&self.still_watching) { self.still_watching } else { 0 }
+    }
+
+    pub(crate) fn with_still_watching(&self, episodes: u8) -> Self {
+        let mut next = self.clone();
+        next.still_watching = episodes;
+        next
+    }
+
     /// Writing the default clears the key instead of storing it, so "never configured" and
     /// "configured back to 30" stay the same file.
     pub(crate) fn with_up_next_window_s(&self, seconds: i64) -> Self {
@@ -2061,27 +2220,75 @@ impl Session {
         next
     }
 
-    /// Whether the Library leads with the section's Recently Added shelf. Off unless the viewer
-    /// opted in from Settings.
-    pub(crate) fn show_recently_added(&self) -> bool {
-        self.show_recently_added
+    /// The UI text size step (0 small, 1 normal, 2 large).
+    pub(crate) fn text_scale(&self) -> u8 {
+        self.text_scale.filter(|s| *s <= 2).unwrap_or(1)
     }
 
-    pub(crate) fn with_show_recently_added(&self, on: bool) -> Self {
+    pub(crate) fn with_text_scale(&self, step: u8) -> Self {
         let mut next = self.clone();
-        next.show_recently_added = on;
+        let step = step.min(2);
+        next.text_scale = (step != 1).then_some(step);
         next
     }
 
-    /// Whether the idle screen may take the panel after the owner's thresholds. Off unless the
-    /// viewer opted in from Settings.
-    pub(crate) fn idle_screen(&self) -> bool {
-        self.idle_screen
+    /// Card labels mode (0 title and year, 1 title only, 2 hidden).
+    pub(crate) fn card_labels(&self) -> u8 {
+        self.card_labels.filter(|m| *m <= 2).unwrap_or(0)
     }
 
-    pub(crate) fn with_idle_screen(&self, on: bool) -> Self {
+    pub(crate) fn with_card_labels(&self, mode: u8) -> Self {
         let mut next = self.clone();
-        next.idle_screen = on;
+        let mode = mode.min(2);
+        next.card_labels = (mode != 0).then_some(mode);
+        next
+    }
+
+    pub(crate) fn with_theme_index(&self, index: u8) -> Self {
+        let mut next = self.clone();
+        next.theme_index = index;
+        next
+    }
+
+    pub(crate) fn with_accent_index(&self, index: u8) -> Self {
+        let mut next = self.clone();
+        next.accent_index = index;
+        next
+    }
+
+    pub(crate) fn backdrop_blur(&self) -> bool {
+        self.backdrop_blur
+    }
+
+    pub(crate) fn with_backdrop_blur(&self, on: bool) -> Self {
+        let mut next = self.clone();
+        next.backdrop_blur = on;
+        next
+    }
+
+    pub(crate) fn show_clock(&self) -> bool {
+        self.show_clock
+    }
+
+    pub(crate) fn with_show_clock(&self, on: bool) -> Self {
+        let mut next = self.clone();
+        next.show_clock = on;
+        next
+    }
+
+    pub(crate) fn collections(&self) -> bool {
+        self.collections
+    }
+
+    pub(crate) fn with_collections(&self, on: bool) -> Self {
+        let mut next = self.clone();
+        next.collections = on;
+        next
+    }
+
+    pub(crate) fn with_trailer_autoplay(&self, on: bool) -> Self {
+        let mut next = self.clone();
+        next.trailer_autoplay = on;
         next
     }
 
@@ -2326,6 +2533,20 @@ impl Session {
             }
         }
         self.library_sorts.retain(|sorts| !sorts.libs.is_empty());
+    }
+
+    /// Record (or, with `None`, forget) one library's view mode for one profile, leaving every
+    /// other profile's alone. A profile whose last entry is forgotten loses its record entirely.
+    pub fn set_view_mode_for(&mut self, user: &str, key: i64, mode: Option<u8>) {
+        match self.library_view_modes.iter_mut().find(|modes| modes.user == user) {
+            Some(slot) => slot.set(key, mode),
+            None => {
+                let mut fresh = LibraryViewModes { user: user.to_string(), ..Default::default() };
+                fresh.set(key, mode);
+                self.library_view_modes.push(fresh);
+            }
+        }
+        self.library_view_modes.retain(|modes| !modes.libs.is_empty());
     }
 }
 
@@ -4927,6 +5148,46 @@ mod up_next_preference_tests {
             let round: Session = serde_json::from_value(encoded).unwrap();
             assert_eq!(round.up_next_policy(), policy);
         }
+    }
+
+    /// The appearance preferences added with the Ajustes mockup (2026-12-14): defaults and a
+    /// byte-identical round-trip when unset, and the chosen value back through the preferences
+    /// object after it is set.
+    #[test]
+    fn the_appearance_switches_default_softly_and_round_trip() {
+        let session: Session = serde_json::from_value(serde_json::json!({"text_scale":"future","card_labels":7,"backdrop_blur":null,"show_clock":null,"collections":null})).unwrap();
+        assert_eq!(session.text_scale(), 1, "an unreadable text size is normal");
+        assert_eq!(session.card_labels(), 0, "an out-of-range label mode is title and year");
+        assert!(session.backdrop_blur(), "absence is on");
+        assert!(session.collections(), "the Colecciones tab is on when the field is absent");
+        assert!(session.show_clock(), "absence is on");
+        let encoded = serde_json::to_value(CanonicalSessionPreferences::default()).unwrap();
+        for key in ["text_scale", "card_labels"] {
+            assert!(!encoded.as_object().unwrap().contains_key(key),
+                "the default omission survives: {encoded}");
+        }
+        let set = Session::default().with_text_scale(2).with_card_labels(2)
+            .with_backdrop_blur(false).with_show_clock(false);
+        assert_eq!((set.text_scale(), set.card_labels(), set.backdrop_blur(), set.show_clock()), (2, 2, false, false));
+        let back: CanonicalSessionPreferences = serde_json::from_value(serde_json::json!({
+            "text_scale": set.text_scale, "card_labels": set.card_labels,
+            "backdrop_blur": set.backdrop_blur, "show_clock": set.show_clock
+        })).unwrap();
+        assert_eq!((back.text_scale, back.card_labels, back.backdrop_blur, back.show_clock),
+            (Some(2), Some(2), false, false), "the canonical preferences object carries them");
+    }
+
+    #[test]
+    fn still_watching_is_off_by_default_and_round_trips() {
+        for value in [serde_json::json!({}), serde_json::json!({"still_watching": "soon"}), serde_json::json!({"still_watching": 4})] {
+            let session: Session = serde_json::from_value(value).unwrap();
+            assert_eq!(session.still_watching(), 0);
+        }
+        let encoded = serde_json::to_value(Session::default()).unwrap();
+        assert!(!encoded.as_object().unwrap().contains_key("still_watching"));
+        let encoded = serde_json::to_value(Session::default().with_still_watching(3)).unwrap();
+        let round: Session = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round.still_watching(), 3);
     }
 
     #[test]

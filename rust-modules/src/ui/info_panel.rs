@@ -15,7 +15,7 @@ use crate::ui::screen::{
 };
 use crate::ui::text_view::TextView;
 use crate::ui::theme;
-use crate::ui::widgets::{badge, badge_w, resolve_tex_wh_on, BadgeStyle};
+use crate::ui::widgets::{badge, badge_w, resolve_tex_wh_on, BadgeStyle, ControlGround};
 use crate::ui::{Painter, Rect, View};
 use std::ffi::CString;
 use std::os::raw::c_int;
@@ -186,7 +186,7 @@ impl InfoPanelState {
         let (card, pad) = card_geometry();
         let (cx, cyt, _cw, ch) = (card.x, card.y, card.w, card.h);
         // near-opaque dark card keeps the title/synopsis legible over any scene
-        let cardbg = theme::PANEL_TOP;
+        let cardbg = theme::panel_top();
         p.rrect(card, 28.0, 28.0, cardbg);
 
         // still (16:9), left — the *episode's* thumbnail (or the movie's landscape art). `ch` is sized
@@ -237,6 +237,11 @@ impl InfoPanelState {
                 crate::ui::widgets::Button::new(cs.as_ptr(), theme::size::BODY, button_rect(i, measure))
                     .icon(icon)
                     .focused(i as c_int == focus)
+                    // The card stands on the VIDEO PLANE (it is a player surface with no scrim),
+                    // so its controls answer to the unkeyed ground: focus is the flat ACCENT plate
+                    // with dark ink, not the keyed near-white plate the default palette would give
+                    // them - which is what made the white label vanish on focus (#493).
+                    .ground(ControlGround::Unkeyed)
                     .scale(self.ctl_pop.scale(i))
                     .draw(&env, p);
             }
@@ -487,8 +492,9 @@ impl InfoPanelState {
 /// frame from a `&InfoPanelState` — the same borrowed-view shape `ui::more_menu::MoreMenuPart`/
 /// `ui::track_menu::TrackMenuPart` use for the other player panels, so the card answers the same
 /// [`Focusable`]/[`Part`] query protocol they do. DOWN off the last button is `EdgeRule::Screen` —
-/// re-delivered to the owning screen's own `step`, which drops focus back onto the HUD tabs; UP
-/// off the first is `Stop`, matching the old ladder's clamp.
+/// re-delivered to the owning screen's own `step`, which drops focus back onto the HUD tabs; UP off
+/// the first is `Screen` too, so the same re-delivery lets the owner close the card (#492) instead
+/// of clamping — there is no other key that closes the card while it is open.
 ///
 /// **`state` is a SHARED reference** — every [`Focusable`] method here is a pure read (`&self`),
 /// and the owning screen's own `Focusable` impl only ever has `&self` too (§7.1: "the engine never
@@ -511,7 +517,7 @@ where
             kind: GroupKind::Column,
             seat: Seat::Remembered,
             reachable: AxisMask::VERTICAL,
-            edge: [EdgeRule::Stop, EdgeRule::Screen, EdgeRule::Stop, EdgeRule::Stop],
+            edge: [EdgeRule::Screen, EdgeRule::Screen, EdgeRule::Stop, EdgeRule::Stop],
             extent: card_geometry().0,
             len: N_ACTIONS,
             elem: ElemKind::Control,
@@ -1093,8 +1099,9 @@ mod focus_tests {
         assert!(a.y < b.y, "From Beginning sits above the second action");
     }
 
-    /// DOWN off the last button is the SCREEN's edge (`FocusTabs`), never `Stop` — the group's
-    /// declared edges pin the direction each rule below answers.
+    /// DOWN off the last button is the SCREEN's edge (`FocusTabs`), and UP off the first is the
+    /// screen's edge too (#492: UP again closes the card) — the group's declared edges pin the
+    /// direction each rule below answers.
     #[test]
     fn down_off_the_last_button_is_the_screens_edge() {
         let e = EntryId(6);
@@ -1105,7 +1112,7 @@ mod focus_tests {
             <InfoPanelPart as Focusable<HostFixture>>::groups(&part, cx, &mut groups);
             let g = groups.into_iter().next().expect("one group");
             assert!(matches!(g.edge[1], EdgeRule::Screen), "down");
-            assert!(matches!(g.edge[0], EdgeRule::Stop), "up");
+            assert!(matches!(g.edge[0], EdgeRule::Screen), "up");
         });
     }
 

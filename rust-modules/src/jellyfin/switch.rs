@@ -45,7 +45,7 @@ struct Outcome {
 static MAIL: Mutex<Option<Outcome>> = Mutex::new(None);
 static OUT: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU32 = AtomicU32::new(0);
-static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+static STARTED: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
 
 /// Sign in against the entry at `index` on a worker. `false` means the request was NOT started -
 /// the OS refused the thread, or a switch is already out - and the caller has nothing to undo.
@@ -65,7 +65,7 @@ fn start_with(
     }
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut started) = STARTED.lock() {
-        *started = Some(Instant::now());
+        *started = Some((Instant::now(), index));
     }
     let spawned = crate::task::spawn_small("jf-switch-server", move || {
         let client =
@@ -91,7 +91,8 @@ fn start_with(
 }
 
 /// The frame thread's read of the mailbox: the switch that finished, once. `None` while one is
-/// still out, after the answer has been taken, and when an out switch outlived [`SWITCH_BUDGET`].
+/// still out and after the answer has been taken. A switch that outlived [`SWITCH_BUDGET`] is a
+/// refused one: its caller may have no client left and has to hear about it.
 pub(crate) fn take() -> Option<(usize, Option<JfClient>)> {
     take_at(Instant::now(), SWITCH_BUDGET)
 }
@@ -116,18 +117,26 @@ fn take_at(now: Instant, budget: Duration) -> Option<(usize, Option<JfClient>)> 
         .lock()
         .ok()
         .and_then(|started| *started)
-        .is_some_and(|started| now.saturating_duration_since(started) >= budget);
-    if !expired {
-        return None;
-    }
-    // Retire the generation so the abandoned worker's answer cannot land as the next switch's.
+        .filter(|(started, _)| now.saturating_duration_since(*started) >= budget);
+    let (_, index) = expired?;
+    drop(slot);
+    abandon();
+    crate::log("jellyfin: server switch abandoned after its budget - the picker is live again");
+    Some((index, None))
+}
+
+/// Give up on whatever switch is out. A sign-out or a disconnect calls this: a switch that landed
+/// after one would install a client for an account the user has just left. Retires the generation,
+/// so the abandoned worker's answer cannot land as the next switch's either.
+pub(crate) fn abandon() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
-    OUT.store(false, Ordering::SeqCst);
+    if let Ok(mut slot) = MAIL.lock() {
+        *slot = None;
+    }
     if let Ok(mut started) = STARTED.lock() {
         *started = None;
     }
-    crate::log("jellyfin: server switch abandoned after its budget - the picker is live again");
-    None
+    OUT.store(false, Ordering::SeqCst);
 }
 
 /// Whether a switch is out. Read by the picker's own tests and by nothing on a frame path.
@@ -195,6 +204,23 @@ mod tests {
         assert_eq!(index, 0, "the row that was accepted is the one that lands");
     }
 
+    /// Signing out while a switch is out: the server's late yes must not sign the user back in.
+    #[test]
+    fn an_abandoned_switch_never_lands() {
+        let _guard = crate::testlock::serial();
+        let _ = take();
+        let (tx, rx) = mpsc::channel();
+        assert!(start_with(0, move || {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+            Some(client())
+        }));
+        abandon();
+        assert!(!is_out());
+        let _ = tx.send(());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(take().is_none());
+    }
+
     /// A panicking round trip is a refused switch, not a process that loses its latch.
     #[test]
     fn a_panicking_round_trip_answers_refused_and_releases_the_latch() {
@@ -222,7 +248,10 @@ mod tests {
         assert!(is_out());
 
         let after_budget = Instant::now() + SWITCH_BUDGET + Duration::from_secs(1);
-        assert!(take_at(after_budget, SWITCH_BUDGET).is_none(), "the switch is abandoned");
+        assert!(
+            matches!(take_at(after_budget, SWITCH_BUDGET), Some((0, None))),
+            "the switch is abandoned, and its caller hears a refusal"
+        );
         assert!(!is_out(), "and the picker accepts a press again");
 
         // A replacement starts while the abandoned worker is still out.

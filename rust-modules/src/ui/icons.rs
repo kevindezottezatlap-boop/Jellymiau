@@ -39,8 +39,9 @@ pub enum Icon {
     Agreement,
     Cc,
     Audio,
-    /// **A SINGLE note** — the detail hero's audio-language disc. [`Icon::Audio`] is the library's
-    /// double note and reads as a stereo mark; the owner asked for the simple one here.
+    /// **A SINGLE note** — the audio-language disc: the detail hero's and, since #495, the player
+    /// transport's. [`Icon::Audio`] is the library's double note and reads as a stereo mark; the
+    /// owner asked for the simple one here.
     Note,
     Check,
     Chevron, // points RIGHT; the directional variants below are separate masks (the
@@ -70,6 +71,16 @@ pub enum Icon {
     /// A framed picture: the *Edit images* row of the pre-playback window's menu (#369), and the
     /// mark a grid of the provider's pictures leads with.
     Image,
+    /// Library view modes: the list rows, and the dense thumbnail lattice. `Image` is the
+    /// illustration grid.
+    List,
+    LayoutGrid,
+    /// The library's Sort control: two opposed arrows.
+    ArrowUpDown,
+    /// The profile menu's *Cambiar servidor o perfil* row: two opposed horizontal arrows.
+    ArrowRightLeft,
+    /// The library's Card view mode: a rounded frame around the card's art and text.
+    Square,
     /// The favorite heart, outline face (not favorited) — the Jellyfin flavor's detail hero.
     Heart,
     /// The heart's filled face (the item IS favorited).
@@ -106,6 +117,26 @@ pub enum Icon {
     /// while this one is pressed. It lives in the transport band (5..19) so it sits optically level
     /// with [`Icon::Pause`] and [`Icon::SkipNext`] in the same row.
     Stop,
+    /// A circular arrow with a closed end — **seek back ten seconds**, the player transport's
+    /// rewind disc.
+    ///
+    /// **This reverses the rule that used to live on [`Icon::Rewind`]**, which said these marks
+    /// exist only as the state read-out and that "there is no rewind BUTTON in this app". The
+    /// Litefin reference draws the transport with a seek-back disc at each side of Play, and the
+    /// reference is the single source of truth for that screen, so the rule is reversed with its
+    /// reason rather than kept in silence. Two things it still means: [`Icon::Rewind`] stays the
+    /// read-out's mark (a double triangle, "hold and keep going"), and this is a different glyph
+    /// for a different promise (one discrete hop, of a stated size) — the same
+    /// discriminability-within-a-row rule that keeps [`Icon::Restart`] beside
+    /// [`Icon::PlayStart`].
+    SeekBack,
+    /// See [`Icon::SeekBack`] — the mirror, ten seconds forward.
+    SeekForward,
+    /// A bar and two triangles pointing left — **previous chapter**. The doubled triangle says
+    /// "jump", not "play": this hop stays inside the item, where [`Icon::SkipNext`] leaves it.
+    ChapterBack,
+    /// See [`Icon::ChapterBack`] — the mirror, next chapter.
+    ChapterNext,
     /// A play triangle with a bar on its right — **skip to the next episode**, drawn on a series
     /// that has one queued. The mirror of [`Icon::PlayStart`], and deliberately not a synonym for
     /// it: play-start restarts the item you are on, this leaves it. Read [`Icon::PlayStart`] before
@@ -166,7 +197,20 @@ pub enum Icon {
     Close,
     /// A horizontal ellipsis — "more options". The player transport's third control disc, which
     /// opens the overflow popover (`ui/more_menu.rs`). Overflow, so it sits at the END of the row.
+    ///
+    /// **Superseded on the disc by [`Icon::Gauge`]** (#495): the popover that disc opens is the
+    /// QUALITY ladder now, so the disc wears a gauge, and this mark is kept for the one surface
+    /// where a trailing ellipsis still means "there is more".
     More,
+    /// A speedometer **gauge** — the player transport's picture-quality disc, which opens the
+    /// quality ladder (`ui/more_menu.rs`'s Auto / Original / 1080p … rows). It replaced
+    /// [`Icon::More`]'s three dots (#495), which read as "overflow" where the menu is now a
+    /// QUALITY picker; a level on a meter states what the press is for. Taken from Lucide's
+    /// `gauge`: a 270° stroked arc opening at the bottom and a needle pointing up-right, both
+    /// subpaths of ONE path, so the rasterizer winding-unions them and no seam can form (the
+    /// needle ends inside the arc, so the two never meet). Stoked at the Cc/Audio/Note family's
+    /// 2.4 weight so the disc reads as one of its row.
+    Gauge,
     /// The magnifier — the only pill in the shared top strip that is a MARK instead of a word
     /// (`ui_kits/tv-app/SearchScreen.jsx`). Drawn at 1.15× the strip's own type rung, inked exactly as a
     /// label would be, so it reads as one of the row rather than as an ornament on it.
@@ -296,6 +340,11 @@ pub(crate) const fn ink_x(id: Icon) -> (f32, f32) {
         // so that the triangle's AREA CENTROID lands on the viewBox's x=12 — see [`optical_x`].
         Icon::Play => (7.667 / 24.0, 20.667 / 24.0),
         Icon::Rewind | Icon::FastForward => (2.6 / 24.0, 21.4 / 24.0),
+        // One entry for the mirrored PAIR: the ring is 12 +/- 8.6 and the arrowhead sits inside
+        // it, so both arrows run 3.4..20.6 and the reflection maps that onto itself.
+        Icon::SeekBack | Icon::SeekForward => (3.4 / 24.0, 20.6 / 24.0),
+        // One entry for the mirrored pair: bar at 4.3, far triangle base at 19.7.
+        Icon::ChapterBack | Icon::ChapterNext => (4.3 / 24.0, 19.7 / 24.0),
         // One entry for the mirrored pair: the reflected path has the same ink bounds.
         Icon::Chevron | Icon::ChevronLeft => (7.5 / 24.0, 16.5 / 24.0),
         _ => (0.0, 1.0),
@@ -314,9 +363,15 @@ pub(crate) const fn ink_x(id: Icon) -> (f32, f32) {
 /// and that reading is load-bearing: see the guard there.
 pub(crate) const fn band(id: Icon) -> f32 {
     match id {
-        Icon::Pause | Icon::Rewind | Icon::FastForward | Icon::Stop | Icon::SkipNext => {
-            14.0 / 24.0
-        }
+        Icon::Pause
+        | Icon::Rewind
+        | Icon::FastForward
+        | Icon::Stop
+        | Icon::SkipNext
+        | Icon::SeekBack
+        | Icon::SeekForward
+        | Icon::ChapterBack
+        | Icon::ChapterNext => 14.0 / 24.0,
         Icon::Play => 16.0 / 24.0,
         _ => 1.0,
     }
@@ -390,6 +445,11 @@ fn src(id: Icon) -> &'static str {
         Icon::Note => include_str!("../../../assets/icons/note.svg"),
         Icon::Check => include_str!("../../../assets/icons/check.svg"),
         Icon::Image => include_str!("../../../assets/icons/image.svg"),
+        Icon::List => include_str!("../../../assets/icons/list.svg"),
+        Icon::LayoutGrid => include_str!("../../../assets/icons/layout-grid.svg"),
+        Icon::ArrowUpDown => include_str!("../../../assets/icons/arrow-up-down.svg"),
+        Icon::ArrowRightLeft => include_str!("../../../assets/icons/arrow-right-left.svg"),
+        Icon::Square => include_str!("../../../assets/icons/square.svg"),
         Icon::Heart => include_str!("../../../assets/icons/heart.svg"),
         Icon::HeartFill => include_str!("../../../assets/icons/heart-fill.svg"),
         Icon::Chevron => include_str!("../../../assets/icons/chevron.svg"),
@@ -405,6 +465,10 @@ fn src(id: Icon) -> &'static str {
         Icon::FastForward => include_str!("../../../assets/icons/fast-forward.svg"),
         Icon::Stop => include_str!("../../../assets/icons/stop.svg"),
         Icon::SkipNext => include_str!("../../../assets/icons/skip-next.svg"),
+        Icon::SeekBack => include_str!("../../../assets/icons/seek-back.svg"),
+        Icon::SeekForward => include_str!("../../../assets/icons/seek-forward.svg"),
+        Icon::ChapterBack => include_str!("../../../assets/icons/chapter-back.svg"),
+        Icon::ChapterNext => include_str!("../../../assets/icons/chapter-next.svg"),
         Icon::Restart => include_str!("../../../assets/icons/restart.svg"),
         Icon::Trailer => include_str!("../../../assets/icons/trailer.svg"),
         Icon::Info => include_str!("../../../assets/icons/info.svg"),
@@ -417,6 +481,7 @@ fn src(id: Icon) -> &'static str {
         Icon::PlayStart => include_str!("../../../assets/icons/play-start.svg"),
         Icon::Close => include_str!("../../../assets/icons/close.svg"),
         Icon::More => include_str!("../../../assets/icons/more.svg"),
+        Icon::Gauge => include_str!("../../../assets/icons/gauge.svg"),
         Icon::Search => include_str!("../../../assets/icons/search.svg"),
         Icon::Settings => include_str!("../../../assets/icons/settings.svg"),
         Icon::Home => include_str!("../../../assets/icons/home.svg"),
@@ -749,6 +814,25 @@ mod ink_tests {
             for i in 0..px {
                 for (x, y) in [(i, 0), (i, px - 1), (0, i), (px - 1, i)] {
                     assert_eq!(alpha(x, y), 0, "Collection has ink on the border at {px}px ({x},{y})");
+                }
+            }
+        }
+    }
+
+    /// The new quality gauge (#495) at the sizes the transport's quality disc draws it (`DISC_ICON_RATIO`
+    /// of a 64px and a tool-width disc): it rasterizes (nanosvg parses the two-subpath arc+needle
+    /// construction), reaches full opacity, and leaves the border clean.
+    #[test]
+    fn the_quality_gauge_rasterizes_clean_at_its_disc_sizes() {
+        for px in [34, 44, 64] {
+            let rgba = crate::svg::rasterize(src(Icon::Gauge), px, px)
+                .unwrap_or_else(|| panic!("Gauge failed to rasterize at {px}px"));
+            let alpha = |x: i32, y: i32| rgba[((y * px + x) * 4 + 3) as usize];
+            let max_alpha = (0..px).flat_map(|y| (0..px).map(move |x| alpha(x, y))).max().unwrap();
+            assert_eq!(max_alpha, 255, "Gauge never reaches full opacity at {px}px");
+            for i in 0..px {
+                for (x, y) in [(i, 0), (i, px - 1), (0, i), (px - 1, i)] {
+                    assert_eq!(alpha(x, y), 0, "Gauge has ink on the border at {px}px ({x},{y})");
                 }
             }
         }

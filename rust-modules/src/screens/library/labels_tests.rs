@@ -8,7 +8,7 @@ use crate::ui::{Painter, Rect};
 use std::os::raw::c_int;
 use crate::stores::browse::SecKind;
 use super::draw::shelf_label;
-use super::layout::{self, Layout, shelf_pitch, COLS, CONTENT_TOP, GRID_RIGHT, MAX_LETTERS,
+use super::layout::{self, Layout, shelf_pitch, GRID_COLS, CONTENT_TOP, GRID_RIGHT, RAIL_ALPHABET,
     RAIL_CAP_PAD, RAIL_TRACK_W};
 
 #[test]
@@ -47,17 +47,21 @@ fn focused_grid_labels_keep_the_shared_trailing_fact_including_under_a_menu() {
 #[test]
 fn a_focused_grid_caption_stays_inside_the_rail_reserved_band() {
     let p = Painter::root();
+    // The cells come from the layout itself: the grid's card is sized from the band now, so a
+    // test building its own rects from the shared poster constants would be describing a lattice
+    // the screen does not draw.
+    let layout = Layout::new(false, &[], 40, true);
     let card = |col: usize| {
         Rect::new(
-            MARGIN_X + col as f32 * (CARD_W + layout::GRID_GAP),
-            CONTENT_TOP + Layout::new(false, &[], 40, true).grid_top(),
-            CARD_W,
-            CARD_H,
+            layout.cell_x(col),
+            CONTENT_TOP + layout.grid_top(),
+            layout.card_w(),
+            layout.card_h(),
         )
     };
 
     let style = Layout::new(false, &[], 40, true).style();
-    let (x, w) = card_row::label_band(p, card(COLS - 1), &style);
+    let (x, w) = card_row::label_band(p, card(GRID_COLS - 1), &style);
     assert!(
         x + w <= GRID_RIGHT + 0.01,
         "the last column's label reaches {} against the content edge {GRID_RIGHT}",
@@ -65,10 +69,13 @@ fn a_focused_grid_caption_stays_inside_the_rail_reserved_band() {
     );
 
     let (x0, w0) = card_row::label_band(p, card(0), &style);
-    let (home_x0, _) = card_row::label_band(p, card(0), &RowStyle::HOME);
+    // The claim is about the RESERVE, so compare the same style with and without it: a different
+    // card width would move the label for its own reason and the two would not be comparable.
+    let (x_no_reserve, _) = card_row::label_band(p, card(0),
+        &RowStyle { right_reserve: 0.0, ..style });
     assert_eq!(
-        x0, home_x0,
-        "the right-edge rail reserve must not move the first-column label: {x0} vs {home_x0}",
+        x0, x_no_reserve,
+        "the right-edge rail reserve must not move the first-column label: {x0} vs {x_no_reserve}",
     );
     assert!(x0 >= 0.0 && x0 + w0 <= GRID_RIGHT + 0.01);
 }
@@ -93,7 +100,7 @@ fn episode_grid_art_and_focus_labels_use_the_landscape_card_contract() {
 #[test]
 fn owned_library_overscan_probe_covers_every_legacy_edge() {
     let measure = FixtureMeasure;
-    let rail = layout::rail_geom(MAX_LETTERS);
+    let rail = layout::rail_geom(RAIL_ALPHABET.len());
     let rail_rect = Rect::new(
         rail.1 - RAIL_TRACK_W * 0.5,
         rail.0 - RAIL_CAP_PAD,
@@ -140,7 +147,7 @@ fn owned_library_overscan_probe_covers_every_legacy_edge() {
         ),
         (
             "library grid, last column",
-            Rect::new(bare.cell_x(COLS - 1), bare.row_y(0, 0.0), CARD_W, CARD_H),
+            Rect::new(bare.cell_x(GRID_COLS - 1), bare.row_y(0, 0.0), CARD_W, CARD_H),
         ),
         (
             "library pill strip (document head)",
@@ -225,8 +232,10 @@ fn a_focused_poster_tile_always_fills_the_caption_rung_it_reserves() {
         use crate::ui::consts::{CARD_DY, ROW_PITCH, TITLE_DY, UNDER_LABEL_AIR};
         let home_air = ROW_PITCH - TITLE_DY - CARD_DY - CARD_H - card_row::UNDER_LABEL_H;
         let focused = Layout::new(false, &[], 2, true).with_grid_focus(Some(0));
+        // The Library's card is the one ITS layout draws (six columns sized from the band), not
+        // the shared poster constant.
         let library_air = focused.row_y(1, 0.0) - focused.row_y(0, 0.0)
-            - CARD_H - card_row::UNDER_LABEL_H;
+            - focused.card_h() - card_row::UNDER_LABEL_H;
         assert_eq!(home_air, UNDER_LABEL_AIR);
         assert_eq!(library_air, UNDER_LABEL_AIR);
         assert_eq!(

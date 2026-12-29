@@ -740,6 +740,23 @@ fn a_demux_aborted_by_teardown_before_its_first_unit_is_not_a_failure() {
     assert!(!unproductive_exit_failed(true, false));
     assert!(!unproductive_exit_failed(true, true));
 
+    // #583: the other side of the same exit. A demuxer that had already produced units and then
+    // panicked, or had a push refused with the lane live, must not leave through EOF — EOF is how
+    // a film ends, so the viewer would be told it finished early. Teardown is still never one.
+    assert!(
+        mid_stream_exit_failed(true, false),
+        "a producer that died after its first unit failed mid-stream",
+    );
+    assert!(
+        !mid_stream_exit_failed(true, true),
+        "teardown aborting it mid-stream is still the stop it asked for",
+    );
+    assert!(
+        !mid_stream_exit_failed(false, false),
+        "an exit with nothing produced is the other rule's business",
+    );
+    assert!(!mid_stream_exit_failed(false, true));
+
     let aborted = open_input_failure_note(-1_094_995_529, true);
     assert!(
         !aborted.contains("open_input failed"),

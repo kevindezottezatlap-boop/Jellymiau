@@ -45,6 +45,7 @@ COVERED (route — used by):
   GET   /Shows/{id}/Seasons, /Shows/{id}/Episodes — the series detail page
   GET   /Shows/NextUp                             — Home's Next Up shelf and the detail OnDeck
   GET   /Items/{id}/Similar                       — the Related shelf
+  GET   /Items/{id}/Collections                   — the collection shelf (Jellyfin 12+)
   GET   /MediaSegments/{id}                       — intro/credits; answers EMPTY (no markers)
   GET   /Items/{id}/Images/Primary|Backdrop/0|Logo — poster/art/logo bytes (api_key required): the
                                                     real derived artwork in --catalog mode, one
@@ -712,6 +713,7 @@ class CatalogLibrary(Library):
             "DateCreated": self._pinned(3),
             "Genres": self._genre_names(rec),
             "People": self._credit_rows(rec),
+            "_studios": [rec["studio"]] if rec.get("studio") else [],
             "ImageTags": {"Primary": self._tag("movie", rec["id"])},
             "BackdropImageTags": [self._tag("moviebd", rec["id"])] if "Backdrop" in art else [],
             "MediaSources": [self._media_source(random.Random(item_id), item_id, minutes)],
@@ -746,6 +748,7 @@ class CatalogLibrary(Library):
             "DateCreated": iso_date("%04d-01-01" % rec["year"]),
             "Genres": genres,
             "People": self._credit_rows(rec),
+            "_studios": [rec["studio"]] if rec.get("studio") else [],
             "ChildCount": len(rec["seasons"]),
             "ImageTags": {"Primary": self._tag("series", rec["id"])},
             "BackdropImageTags": [self._tag("seriesbd", rec["id"])] if "Backdrop" in art else [],
@@ -957,7 +960,17 @@ SORT_KEYS = {
 
 LISTING_FIELDS = "Overview,MediaSources,OfficialRating,CommunityRating"
 DETAIL_FIELDS = ("MediaSources,Overview,Genres,People,Chapters,Taglines,"
-                 "ProductionLocations,OfficialRating,CommunityRating")
+                 "ProductionLocations,OfficialRating,CommunityRating,GenreItems,Studios,Tags")
+
+# The catalog's own words, reused as the metadata a real server adds: `Tags` are what a film's
+# genres and year say in the shape a tag has, so no catalog entry has to be edited to carry some.
+def tags_of(item):
+    """The free-form tags of one item, derived so a run answers the same ones twice."""
+    if item["Type"] not in ("Movie", "Series"):
+        return []
+    return ["%s %s" % (g.lower(), word) for g, word in
+            zip(item.get("Genres", []), ("classic", "festival", "night", "short"))] + \
+        ["the %ds" % (item["ProductionYear"] // 10 * 10)]
 
 
 def wire_row(item):
@@ -1148,6 +1161,14 @@ class Handler(BaseHTTPRequestHandler):
         if len(segs) == 3 and segs[0] == "Users" and segs[2] == "Views" and method == "GET":
             return self._send_json(200, {"Items": [dict(v) for v in lib.views]})
 
+        # /Users/{uid}/Suggestions — a deterministic slice of the movie catalog, in the same
+        # `Items` envelope a listing answers (the popover converts rows through movie_from_dto).
+        if len(segs) == 3 and segs[0] == "Users" and segs[2] == "Suggestions" and method == "GET":
+            limit = int((query.get("Limit") or ["24"])[0] or 24)
+            pool = [lib.items[i] for i in lib.movies][:limit]
+            return self._send_json(200, {"Items": [wire_row(it) for it in pool],
+                                         "TotalRecordCount": len(pool)})
+
         # /Users/{uid}/Items…
         if len(segs) >= 3 and segs[0] == "Users" and segs[2] == "Items":
             tail = segs[3] if len(segs) > 3 else None
@@ -1226,6 +1247,12 @@ class Handler(BaseHTTPRequestHandler):
             limit = int((query.get("Limit") or ["12"])[0] or 12)
             rows = [wire_row(it) for it in lib.similar_for(item, limit)]
             return self._send_json(200, {"Items": rows, "TotalRecordCount": len(rows)})
+        if len(segs) == 3 and segs[0] == "Items" and segs[2] == "Collections" and method == "GET":
+            if segs[1] not in lib.items:
+                return self._send_json(404, {})
+            rows = [wire_row(lib.items[b]) for b in lib.boxsets
+                    if segs[1] in lib.items[b]["_members"]]
+            return self._send_json(200, {"Items": rows, "TotalRecordCount": len(rows)})
         if len(segs) == 3 and segs[0] == "Items" and segs[2] == "PlaybackInfo" \
                 and method == "POST":
             item = lib.items.get(segs[1])
@@ -1237,6 +1264,12 @@ class Handler(BaseHTTPRequestHandler):
                                   "SupportsTranscoding": True}],
                 "PlaySessionId": sid(lib.seed, "ps", segs[1]),
             })
+        if len(segs) == 3 and segs[0] == "Items" and segs[2] == "RemoteImages" \
+                and method == "GET":
+            return self.remote_images(lib, segs[1], query)
+        if len(segs) == 4 and segs[0] == "Items" and segs[2:] == ["RemoteImages", "Download"] \
+                and method == "POST":
+            return self.remote_image_download(lib, segs[1], path, query)
         if len(segs) >= 4 and segs[0] == "Items" and segs[2] == "Images" and method == "GET":
             return self.item_image(lib, segs[1], segs[3], query)
         if len(segs) == 3 and segs[0] == "Items" and segs[2] in ("LocalTrailers",
@@ -1263,6 +1296,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if len(segs) == 3 and segs[0] == "Videos" and segs[2] in ("stream", "stream.mp4"):
             return self.video_stream(lib, segs[1])
+
+        # The Play On receiver opens a WebSocket here on boot. This mock speaks plain HTTP, and a
+        # demo server that hands out no remote-control session is a legitimate state: the client
+        # logs one `play on: WebSocket connect failed` and backs off. Refusing the upgrade keeps
+        # that out of `unknown`, which every screenshot scene is graded on.
+        if path == "/socket":
+            return self._send_json(501, {})
 
         with self.server.lock:
             self.server.unknown.append("%s %s" % (method, path))
@@ -1302,10 +1342,16 @@ class Handler(BaseHTTPRequestHandler):
         kinds = [k for k in include.split(",") if k] or ["Movie", "Series"]
         start = int((query.get("StartIndex") or ["0"])[0] or 0)
         limit = int((query.get("Limit") or ["50"])[0] or 50)
-        sort_by = (query.get("SortBy") or ["SortName"])[0]
-        descending = (query.get("SortOrder") or ["Ascending"])[0] == "Descending"
+        # Both are comma lists on the wire (`SortBy=CommunityRating,SortName`, the client's
+        # tie-break); the primary key and its order are the first entries, and the mock's own
+        # sort already breaks ties by name.
+        sort_by = (query.get("SortBy") or ["SortName"])[0].split(",")[0]
+        descending = (query.get("SortOrder") or ["Ascending"])[0].split(",")[0] == "Descending"
         unwatched_only = any(v.lower() == "false" for v in query.get("IsPlayed", []))
+        favorite_only = "IsFavorite" in (query.get("Filters") or [""])[0].split(",")
         genre_ids = [g for v in query.get("GenreIds", []) for g in v.split(",") if g]
+        studio_ids = [s for v in query.get("StudioIds", []) for s in v.split(",") if s]
+        tags = {t for v in query.get("Tags", []) for t in v.split("|") if t}
         starts = (query.get("NameStartsWith") or [None])[0]
         terms = (query.get("searchTerm") or [None])[0]
         person_ids = [p for v in query.get("PersonIds", []) for p in v.split(",") if p]
@@ -1324,9 +1370,16 @@ class Handler(BaseHTTPRequestHandler):
             pool = [it for it in pool if terms.lower() in it["Name"].lower()]
         if unwatched_only:
             pool = [it for it in pool if not lib.played(it)]
+        if favorite_only:
+            pool = [it for it in pool if it.get("UserData", {}).get("IsFavorite")]
         if genre_ids:
             by_name = {lib.genres[g]["Name"] for g in genre_ids if g in lib.genres}
             pool = [it for it in pool if by_name.intersection(it.get("Genres", []))]
+        if studio_ids:
+            pool = [it for it in pool
+                    if any(sid(lib.seed, "studio", s) in studio_ids for s in it.get("_studios", []))]
+        if tags:
+            pool = [it for it in pool if tags.intersection(tags_of(it))]
         if starts:
             pool = [it for it in pool if it["Name"].lower().startswith(starts.lower())]
 
@@ -1349,9 +1402,15 @@ class Handler(BaseHTTPRequestHandler):
         if not item:
             return self._send_json(404, {})
         row = wire_row(item)
+        ids = {g["Name"]: g["Id"] for g in lib.genres.values()}
+        row["GenreItems"] = [{"Name": g, "Id": ids[g]} for g in item.get("Genres", []) if g in ids]
+        row["Studios"] = [{"Name": s, "Id": sid(lib.seed, "studio", s)}
+                          for s in item.get("_studios", [])]
+        row["Tags"] = tags_of(item)
         if "Trickplay" in (query.get("Fields") or [""])[0] and item["Type"] == "Movie":
-            # One tile-width entry, exactly the shape trickplay_info() parses.
-            row["Trickplay"] = {"320": {"0": {
+            # Jellyfin's own nesting: media source id, then thumbnail width.
+            source = (item.get("MediaSources") or [{"Id": item_id}])[0]["Id"]
+            row["Trickplay"] = {source: {"320": {
                 "Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10,
                 "ThumbnailCount": 100, "Interval": 10000, "Bandwidth": 123456}}}
         return self._send_json(200, row)
@@ -1417,8 +1476,52 @@ class Handler(BaseHTTPRequestHandler):
         kind = kind_path.split("/")[0]
         found = lib.image_bytes(item_id, kind)
         if found is None:
+            # A clearLogo the item does not have is a 404 on a real server, and the app says so in
+            # as many words (`app/adapters/poster.rs::logo_key`: "the fetch just 404s and the hero
+            # falls back to title text"). Answering 200 with the 1x1 instead handed every hero a
+            # one-white-pixel logotype, which the band then scaled into a blank white box over the
+            # title it was standing in for — visible in any capture of a scrolled detail page.
+            # The placeholder stays for the kinds seed mode advertises and has no bytes for.
+            if kind in ("Logo", "Art"):
+                return self._send_json(404, {})
             return self._send_bytes(200, JPEG_1X1, "image/jpeg")
         return self._send_bytes(200, found[1], found[0])
+
+    def remote_images(self, lib, item_id, query):
+        """What a metadata provider offers for *Edit images*: the OTHER films' artwork of that kind,
+        served by this same mock, so the picker has real pictures to show without the network."""
+        kind = (query.get("type") or ["Primary"])[0]
+        start = int((query.get("startIndex") or ["0"])[0] or 0)
+        limit = int((query.get("limit") or ["12"])[0] or 12)
+        # A thumbnail is a landscape still, which the demo library keeps as the backdrop.
+        source = "Backdrop" if kind == "Thumb" else kind
+        rows = []
+        for other in lib.movies:
+            if other == item_id or source not in getattr(lib, "images", {}).get(other, {}):
+                continue
+            url = "http://%s/Items/%s/Images/%s?api_key=%s" % (
+                self.headers.get("Host"), other, source, lib.token)
+            rows.append({"ProviderName": "Demo", "Url": url, "ThumbnailUrl": url, "Type": kind,
+                         "Width": 1000, "Height": 1500 if kind == "Primary" else 562})
+        return self._send_json(200, {"Images": rows[start:start + limit],
+                                     "TotalRecordCount": len(rows), "Providers": ["Demo"]})
+
+    def remote_image_download(self, lib, item_id, path, query):
+        """The server fetching a chosen picture: the item's own image of that kind changes, at the
+        address it already had."""
+        kind = (query.get("type") or ["Primary"])[0]
+        found = re.search(r"/Items/([^/]+)/Images/([A-Za-z]+)",
+                          (query.get("imageUrl") or [""])[0])
+        art = getattr(lib, "images", {}).get(found.group(1), {}).get(found.group(2)) \
+            if found else None
+        if art is None or item_id not in lib.images:
+            return self._send_json(404, {})
+        with self.server.lock:
+            lib.images[item_id] = dict(lib.images[item_id], **{kind: art})
+            if kind == "Primary":
+                lib.items[item_id]["ImageTags"] = {"Primary": sid(lib.seed, "img", found.group(1))}
+            self.server.write_log.append("POST %s" % path)
+        return self._send_json(204, None)
 
     def next_up(self, lib, query):
         limit = int((query.get("Limit") or ["1"])[0] or 1)
@@ -1566,7 +1669,7 @@ def selftest(catalog=None):
     assert detail["People"][0]["Type"] in ("Actor", "Director", "Writer")
     trickplay = request("GET", "/Users/%s/Items/%s?Fields=Trickplay" % (uid, movie["Id"]),
                         token=token)
-    sheet = trickplay["Trickplay"]["320"]["0"]
+    sheet = trickplay["Trickplay"][movie["MediaSources"][0]["Id"]]["320"]
     assert sheet["TileWidth"] == 10 and sheet["Interval"] == 10000
 
     series_id = lib.series[1]  # index 2 — a STARTED series
@@ -1589,6 +1692,10 @@ def selftest(catalog=None):
     similar = request("GET", "/Items/%s/Similar?UserId=%s&Limit=4" % (movie["Id"], uid),
                       token=token)
     assert len(similar["Items"]) == 4 and all(r["Type"] == "Movie" for r in similar["Items"])
+
+    box = lib.items[lib.boxsets[0]]
+    sets = request("GET", "/Items/%s/Collections?UserId=%s" % (box["_members"][0], uid), token=token)
+    assert box["Id"] in [r["Id"] for r in sets["Items"]]
 
     genres = request("GET", "/Genres?ParentId=%s&UserId=%s" % (movies_view, uid), token=token)
     assert genres["Items"][0]["Type"] == "Genre" and genres["Items"][0]["Id"]

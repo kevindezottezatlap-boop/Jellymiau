@@ -221,10 +221,6 @@ pub(crate) struct Adapters {
 /// Nothing here becomes `pub` — only as wide as the crate.
 pub(crate) struct App {
     last_input: u32,
-    /// The idle screen's clock position while it is up (`None` = not idle). Tracked so the clock's
-    /// once-a-minute relocation invalidates the present gate exactly when it moves, instead of
-    /// every frame (which would pin 60 fps on a screen that exists to save the panel).
-    idle_pos: Option<usize>,
     loop_t: u32,
     iters_ct: i32,
     loop_shown: i32,
@@ -491,26 +487,37 @@ fn finish_recording(rec: &mut recorder::Recplay, gate: &crate::ui::landgate::Gat
 
 /// Simulator tooling emits the entire typed contract, never a patched household auth file.
 #[cfg(feature = "hostsim")]
-pub fn synthetic_home_initial(seed: u32, port: u16, settings: Option<String>)
+pub fn synthetic_home_initial(seed: u32, port: u16, world: Option<String>)
     -> Result<String, &'static str> {
-    // The Jellyfin world's item ids are the server's own GUIDs, which nothing here can derive,
-    // so the harness names one: `flow12=<item id>` (a bare `flow12` invents nothing).
-    let flow12 = settings.as_deref().is_some_and(|v| v == "flow12" || v.starts_with("flow12="));
-    let detail = if flow12 {
-        let id = settings.as_deref().and_then(|v| v.strip_prefix("flow12=")).unwrap_or("");
-        if id.is_empty() {
-            return Err("the Jellyfin synthetic world needs flow12=<item id> — it cannot invent one");
-        }
-        id.to_string()
-    } else { "1001".to_string() };
+    synthetic_home_initial_for(seed, port, world)
+}
+
+/// `flow12=<item id>` boots on that item's page and presses OK on its first section.
+/// `show=<item id>` boots on the page and stops there: OK on a show plays an episode, which a
+/// controlled replay refuses. Anything else is the Settings surface to boot on.
+///
+/// The Jellyfin world's item ids are the server's own GUIDs, which nothing here can derive, so the
+/// harness names one and an empty id is refused rather than invented.
+#[cfg(any(test, feature = "hostsim"))]
+fn synthetic_home_initial_for(seed: u32, port: u16, world: Option<String>)
+    -> Result<String, &'static str> {
+    let content = match world.as_deref().and_then(|v| v.split_once('=')) {
+        Some(("flow12", id)) => Some((id.to_string(), true)),
+        Some(("show", id)) => Some((id.to_string(), false)),
+        _ if world.as_deref() == Some("flow12") => Some((String::new(), true)),
+        _ => None,
+    };
     let mut initial = bootstrap::Initial::synthetic_home(seed, port,
-        if flow12 { None } else { settings })?;
-    if flow12 {
-        initial.content = Some(bootstrap::ContentInitial { detail, detailsec:1,
-            detailok:true, filmography:true, personcredits:9, nowan:true });
-        for name in ["detail", "detailsec", "detailok", "filmography", "personcredits", "nowan"] {
+        if content.is_some() { None } else { world })?;
+    if let Some((detail, detailok)) = content {
+        if detail.is_empty() {
+            return Err("the Jellyfin synthetic world needs flow12=<item id> or show=<item id>: it cannot invent one");
+        }
+        initial.content = Some(bootstrap::ContentInitial { detail, detailsec:1, detailok, nowan:true });
+        for name in ["detail", "detailsec", "nowan"] {
             initial.triggers.push(format!("butaca-{name}"));
         }
+        if detailok { initial.triggers.push("butaca-detailok".into()); }
         initial.validate()?;
     }
     serde_json::to_string_pretty(&initial).map_err(|_| "cannot encode synthetic initial inputs")

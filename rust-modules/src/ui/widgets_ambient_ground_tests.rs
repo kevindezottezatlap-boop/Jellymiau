@@ -313,7 +313,13 @@ fn an_artwork_keyed_page_ground_leans_cool_and_stays_legible() {
         ground.key(Some([[0.4, 0.4, 0.4]; 4]), PageGround::CARD_W, 1.0 / 60.0);
     }
     for (i, corner) in ground.corners().iter().enumerate() {
-        assert!(corner[2] - corner[0] > 0.01, "corner {i} did not take the cool lean: {corner:?}");
+        // The surface base is the mockup's neutral #101010: the cool lean comes from the shared
+        // blue envelope, so it is clear where its weight is (top) and just not warm at the foot.
+        if i < 2 {
+            assert!(corner[2] - corner[0] > 0.01, "corner {i} did not take the cool lean: {corner:?}");
+        } else {
+            assert!(corner[2] >= corner[0], "corner {i} must not lean warm: {corner:?}");
+        }
         assert!(contrast(theme::TEXT_TERTIARY, [corner[0], corner[1], corner[2], 1.0]) >= 3.0,
             "corner {i} drops tertiary ink below the floor");
         assert!(contrast(theme::TEXT_PRIMARY, [corner[0], corner[1], corner[2], 1.0]) >= 7.0,
