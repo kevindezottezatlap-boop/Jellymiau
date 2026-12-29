@@ -2616,7 +2616,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "Butaca {} · webOS 4.10.2 · 43LM6300PVB · m3r · tv_pipeline",
+                "Jellymiau {} · webOS 4.10.2 · 43LM6300PVB · m3r · tv_pipeline",
                 crate::server::identity::VERSION
             )
         );
