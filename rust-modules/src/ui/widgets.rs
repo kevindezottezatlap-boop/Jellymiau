@@ -2311,9 +2311,9 @@ pub(crate) fn hero_ground(
     p.hero_ground(tex, r, art_a, ramp, hero_ground_wedge(strength));
 }
 
-/// **The Butaca wordmark, uploaded once.**
+/// **The Jellymiau wordmark, uploaded once.**
 ///
-/// The Litefin bar leads with the brand: the supplied `butaca-name.png` (1418x400, the wordmark
+/// The Litefin bar leads with the brand: the supplied `butaca-name.png` (1760x400, the wordmark
 /// with its violet-to-blue gradient) at [`WORDMARK_H`], on the header's 72px margin. The asset is
 /// decoded here rather than through `ui::tex`, which is keyed by server and reserved for the
 /// server's own artwork.
@@ -2340,9 +2340,9 @@ pub(crate) fn wordmark_tex() -> Option<(u32, f32, f32)> {
 
 /// The wordmark's drawn height: the reference's 44px brand mark, with the name inside it.
 pub(crate) const WORDMARK_H: f32 = 40.0;
-/// The supplied `butaca-name.png` aspect ratio (1418x400), so the bar can reserve the brand's
+/// The supplied `butaca-name.png` aspect ratio (1760x400), so the bar can reserve the brand's
 /// real width instead of an oversized box.
-const WORDMARK_ASPECT: f32 = 1418.0 / 400.0;
+const WORDMARK_ASPECT: f32 = 1760.0 / 400.0;
 /// The logo's drawn width at [`WORDMARK_H`].
 pub(crate) const WORDMARK_W: f32 = WORDMARK_H * WORDMARK_ASPECT;
 

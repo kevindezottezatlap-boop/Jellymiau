@@ -796,7 +796,7 @@ pub(crate) unsafe fn construct(
     // the first thing a desktop shows, so the two builds spell it differently: the device keeps
     // the process-shaped name every log, `pidof` recipe and skill already uses.
     #[cfg(feature = "hostsim")]
-    let title = c"Butaca";
+    let title = c"Jellymiau";
     #[cfg(not(feature = "hostsim"))]
     let title = c"butaca";
     log(&format!("boot: creating window {ww_req}x{wh_req} flags=0x{SDL_WINDOW_FLAGS:x}"));

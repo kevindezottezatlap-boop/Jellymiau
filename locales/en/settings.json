@@ -212,7 +212,7 @@
   "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_scope"
  },
  "settings.consent.settings_copy": {
-  "value": "Control optional reporting, review exactly what may be shared, and manage data stored by Butaca on this television.",
+  "value": "Control optional reporting, review exactly what may be shared, and manage data stored by Jellymiau on this television.",
   "description": "Settings, account, onboarding or privacy UI: settings.consent.settings_copy"
  },
  "settings.consent.reporting": {
@@ -236,7 +236,7 @@
   "description": "Settings, account, onboarding or privacy UI: settings.consent.preview_usage"
  },
  "settings.consent.preview_policy": {
-  "value": "The complete Butaca privacy policy for this build.",
+  "value": "The complete Jellymiau privacy policy for this build.",
   "description": "Settings, account, onboarding or privacy UI: settings.consent.preview_policy"
  },
  "settings.consent.preview_errors_id": {
@@ -248,7 +248,7 @@
   "description": "Settings, account, onboarding or privacy UI: settings.consent.preview_analytics_id"
  },
  "settings.consent.delete_detail": {
-  "value": "Sign out and remove Butaca data from this TV.",
+  "value": "Sign out and remove Jellymiau data from this TV.",
   "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_detail"
  },
  "settings.consent.errors_subtitle": {
@@ -494,7 +494,7 @@
   "description": "Settings, consent or sign-in UI: settings.audio.forced_subtitles"
  },
  "settings.playback.force_body": {
-  "value": "Bypasses playback compatibility checks and always uses original quality. Playback may have no sound, display incorrectly, freeze, or crash the app. Butaca will not automatically switch to compatible playback and may not recover gracefully.\n\nEnable this only if you understand these risks and know how to restart the app and return Direct Play to Auto.",
+  "value": "Bypasses playback compatibility checks and always uses original quality. Playback may have no sound, display incorrectly, freeze, or crash the app. Jellymiau will not automatically switch to compatible playback and may not recover gracefully.\n\nEnable this only if you understand these risks and know how to restart the app and return Direct Play to Auto.",
   "description": "Settings, consent or sign-in UI: settings.playback.force_body"
  },
  "settings.playback.force_note": {
@@ -908,11 +908,11 @@
   "description": "Settings, account, onboarding or privacy UI: the privacy row's detail line."
  },
  "settings.privacy.lan.copy": {
-  "value": "How Butaca treats your data.",
+  "value": "How Jellymiau treats your data.",
   "description": "Settings, account, onboarding or privacy UI: the privacy page's subtitle."
  },
  "settings.privacy.lan.body": {
-  "value": "Nothing leaves your local network. Butaca has no account, no telemetry and no analytics. Your credentials live only on this television. The only server the app talks to is the one you configured.",
+  "value": "Nothing leaves your local network. Jellymiau has no account, no telemetry and no analytics. Your credentials live only on this television. The only server the app talks to is the one you configured.",
   "description": "Settings, account, onboarding or privacy UI: the Jellyfin flavor's self-contained privacy statement."
  },
  "settings.root.jellyfin_copy": {
@@ -920,7 +920,7 @@
   "description": "Settings root left-column intro on the Jellyfin flavor: settings.root.jellyfin_copy"
  },
  "settings.root.subtitle": {
-  "value": "Profile: {profile} · Butaca {version} · No telemetry: the app only talks to your server",
+  "value": "Profile: {profile} · Jellymiau {version} · No telemetry: the app only talks to your server",
   "args": {
    "profile": "str",
    "version": "str"
@@ -1176,7 +1176,7 @@
   "description": "About section: the app version."
  },
  "settings.about.app": {
-  "value": "Butaca",
+  "value": "Jellymiau",
   "description": "About section: the application's name."
  }
 }

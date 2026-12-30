@@ -37,7 +37,7 @@ impl Failure {
     #[allow(dead_code)]
     pub(crate) const fn message(self) -> &'static str {
         match self {
-            Self::StartFailed => "Could not start the repair. Close and reopen Butaca to try again.",
+            Self::StartFailed => "Could not start the repair. Close and reopen Jellymiau to try again.",
             Self::HbcUnavailable => "Homebrew Channel service is unavailable.",
             Self::NotRoot => "Homebrew Channel service is not running as root.",
             Self::CommandFailed => "The sandbox repair command failed.",
